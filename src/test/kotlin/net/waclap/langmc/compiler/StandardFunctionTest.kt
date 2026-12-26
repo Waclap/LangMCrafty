@@ -22,8 +22,8 @@ class StandardFunctionTest {
 	fun `print の引数の数が違うと、エラーにする`() {
 		assertEquals(
 			listOf(
-				error(1, ErrorKind.WRONG_ARGUMENT_COUNT, "print", "1", "0"),
-				error(2, ErrorKind.WRONG_ARGUMENT_COUNT, "print", "1", "2"),
+				error(1, ErrorKind.MISSING_ARGUMENT, "print", "value"),
+				error(2, ErrorKind.TOO_MANY_ARGUMENTS, "print", "1", "2"),
 			),
 			compileErrors("\$ print()\n\$ print(1, 2)"),
 		)
@@ -166,15 +166,42 @@ class StandardFunctionTest {
 	}
 
 	@Test
+	fun `標準関数にも、引数の名前を指定して渡せる`() {
+		val kit = run(
+			"""
+			§ print(value = 1)
+			§ print(value = "a")
+			§ print(run(command = "return 5"))
+			§ print(runOrThrow(command = "return 6"))
+			§ print(test(condition = "return 0"))
+			""",
+		)
+
+		assertEquals(listOf("1", "a", "5", "6", "false"), kit.printed)
+		assertEquals(listOf("return 5", "return 6", "execute if return 0"), kit.commands)
+		assertEquals(
+			listOf(
+				error(1, ErrorKind.UNKNOWN_ARGUMENT, "print", "text"),
+				error(2, ErrorKind.DUPLICATE_ARGUMENT, "run", "command"),
+				error(3, ErrorKind.TYPE_MISMATCH, "string", "int"),
+				error(4, ErrorKind.TOO_MANY_ARGUMENTS, "print", "1", "2"),
+			),
+			compileErrors(
+				"\$ print(text = 1)\n\$ run(command = \"a\", command = \"b\")\n\$ test(condition = 1)\n\$ print(1, value = 2)",
+			),
+		)
+	}
+
+	@Test
 	fun `コマンドの関数の引数の間違いをエラーにする`() {
 		assertEquals(
 			listOf(
 				error(1, ErrorKind.TYPE_MISMATCH, "string", "int"),
 				error(2, ErrorKind.TYPE_MISMATCH, "string", "char"),
 				error(3, ErrorKind.TYPE_MISMATCH, "string", "bool"),
-				error(4, ErrorKind.WRONG_ARGUMENT_COUNT, "run", "1", "0"),
-				error(5, ErrorKind.WRONG_ARGUMENT_COUNT, "runOrThrow", "1", "2"),
-				error(6, ErrorKind.WRONG_ARGUMENT_COUNT, "test", "1", "2"),
+				error(4, ErrorKind.MISSING_ARGUMENT, "run", "command"),
+				error(5, ErrorKind.TOO_MANY_ARGUMENTS, "runOrThrow", "1", "2"),
+				error(6, ErrorKind.TOO_MANY_ARGUMENTS, "test", "1", "2"),
 				error(7, ErrorKind.UNKNOWN_VARIABLE, "x"),
 				error(8, ErrorKind.TYPE_MISMATCH, "string", "int"),
 				error(9, ErrorKind.TYPE_MISMATCH, "int", "bool"),

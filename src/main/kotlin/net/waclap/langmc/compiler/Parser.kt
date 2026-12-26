@@ -505,7 +505,9 @@ private class StatementParser(
 		val parameters = mutableListOf<Parameter>()
 		if (!accept(")")) {
 			do parameters += parseParameter() while (accept(","))
-			if (!accept(")")) fail(UNSUPPORTED_PARAMETER_SUFFIXES)
+			if (!accept(")")) {
+				if (parameters.last().default == null) fail(UNSUPPORTED_TYPE_SUFFIXES) else fail()
+			}
 		}
 		val returnType = if (accept("->")) parseType() else Type.NONE
 		if (current is Token.End) throw missingBlockColon()
@@ -520,7 +522,8 @@ private class StatementParser(
 		checkName(name)
 		index++
 		if (!accept(":")) fail(emptySet())
-		return Parameter(name.line, name.text, parseType())
+		val type = parseType()
+		return Parameter(name.line, name.text, type, if (accept("=")) parseExpression() else null)
 	}
 
 	/** 間違いのある `fun` の行 [line] から、読み取れる名前だけを集める。 */
@@ -543,7 +546,7 @@ private class StatementParser(
 				if (depth == 0) break
 				val isName = token is Token.Name && token.text !in INVALID_NAMES
 				if (depth == 1 && isName && (previous.text == "(" || previous.text == ",")) {
-					parameters += Parameter(token.line, token.text, Type.UNKNOWN)
+					parameters += Parameter(token.line, token.text, Type.UNKNOWN, default = null)
 				}
 			}
 		}
@@ -793,7 +796,7 @@ private class StatementParser(
 	}
 
 	/** `(` の次から `)` までを読む。 */
-	private fun parseArguments(): List<Expression> {
+	private fun parseArguments(): List<Argument> {
 		if (accept(")")) return emptyList()
 
 		val arguments = mutableListOf(parseArgument())
@@ -802,10 +805,13 @@ private class StatementParser(
 		return arguments
 	}
 
-	private fun parseArgument(): Expression {
-		// 名前付き引数。代入の式は、括弧で囲めば渡せる。
-		if (current is Token.Name && tokens[index + 1].text == "=") unsupported(tokens[index + 1])
-		return parseExpression()
+	private fun parseArgument(): Argument {
+		val name = current
+		// 代入の式は、括弧で囲めば渡せる。
+		if (name !is Token.Name || tokens[index + 1].text != "=") return Argument(name.line, null, parseExpression())
+		checkName(name)
+		index += 2
+		return Argument(name.line, name.text, parseExpression())
 	}
 
 	private fun accept(symbol: String): Boolean {
@@ -858,9 +864,6 @@ private class StatementParser(
 
 		/** 拡張関数の型の名前の後に続く記号。 */
 		val UNSUPPORTED_RECEIVER_SUFFIXES = setOf(".", "?.", "?", "[", "<")
-
-		/** 引数の型の後に続くもののうち、まだ対応していないものの最初の記号。 */
-		val UNSUPPORTED_PARAMETER_SUFFIXES = UNSUPPORTED_TYPE_SUFFIXES + "="
 
 		/** 戻り値の型の後に続くもののうち、まだ対応していないものの最初の記号。`?:` は、nullable 型とブロックの始まり。 */
 		val UNSUPPORTED_RETURN_SUFFIXES = UNSUPPORTED_TYPE_SUFFIXES + setOf(",", "?:")

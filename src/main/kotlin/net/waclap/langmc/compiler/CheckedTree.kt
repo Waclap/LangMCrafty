@@ -4,10 +4,18 @@
 package net.waclap.langmc.compiler
 
 /** 呼び出せる関数。[returnType] は、戻り値が無ければ [Type.NONE]。 */
-internal class Function(val name: String, val parameterTypes: List<Type>, val returnType: Type) {
+internal class Function(val name: String, val parameters: List<FunctionParameter>, val returnType: Type) {
 	/** VM に登録するシグネチャ。 */
-	val signature = "$name(${parameterTypes.joinToString(";") { it.signature }})${returnType.signature}"
+	val signature = "$name(${parameters.joinToString(";") { it.type?.signature.orEmpty() }})${returnType.signature}"
 }
+
+/**
+ * 呼び出すときに値を渡す引数。
+ *
+ * @property type どの型の値も渡せる標準関数の引数では null。
+ * @property default 引数が省略されたときに呼び出し、デフォルト値を計算する関数。省略できなければ null。
+ */
+internal class FunctionParameter(val name: String, val type: Type?, val default: Function? = null)
 
 /** 検査済みの関数。[line] は定義の行。[locals] は、引数の値を入れる [parameters] も含む。 */
 internal class CheckedFunction(
@@ -195,13 +203,22 @@ internal sealed interface CheckedExpression {
 		override val type = Type.STRING
 	}
 
-	/** [function] の呼び出し。[arguments] の型は、[Function.parameterTypes] と同じ。 */
+	/** [function] の呼び出し。[arguments] の型は、[Function.parameters] と同じ。 */
 	class Call(
 		override val line: Int,
 		val function: Function,
 		val arguments: List<CheckedExpression>,
 	) : CheckedExpression {
 		override val type = function.returnType
+	}
+
+	/** [temporaries] を順に計算して一時変数に入れてから、それを使う [value] を計算する。値が無いこともある。 */
+	class WithTemporaries(
+		override val line: Int,
+		val temporaries: List<Assign>,
+		val value: CheckedExpression,
+	) : CheckedExpression {
+		override val type = value.type
 	}
 
 	/** `string` の [command] をコマンドとして実行した結果。失敗すれば 0。[text] は、[command] の値を置く一時変数。 */

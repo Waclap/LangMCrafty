@@ -18,6 +18,9 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	/** 調べている関数の引数。 */
 	private var parameters = emptyList<LocalVariable>()
 
+	/** 調べているデフォルト値から使えない、同じ関数の引数の名前。デフォルト値の外では空。 */
+	private var unusableParameters = emptySet<String>()
+
 	private var locals = Locals()
 
 	/** 関数の中から使えない、トップレベルの変数。トップレベルのコードを調べ終わるまでは空。 */
@@ -43,7 +46,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		// トップレベルの定数は、宣言の位置によらず、すべての関数で使える。
 		topLevelVariables = variables
 		val topLevelConstants = constants
-		return listOf(main) + script.functions.map { declaration ->
+		return listOf(main) + script.functions.flatMap { declaration ->
 			variables = mutableMapOf()
 			constants = topLevelConstants.toMutableMap()
 			checkFunction(declaration)
@@ -60,15 +63,31 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		} else if (isDuplicate) {
 			report(declaration.line, ErrorKind.DUPLICATE_FUNCTION, name)
 		}
-		// どの定義を呼び出すつもりか分からないときは、呼び出しの間違いを報告しない。
-		val isUnknown = isReserved || isDuplicate || header.returnType == Type.UNKNOWN
-		functions[name] = if (isUnknown) null else Function(name, header.parameters.map { it.type }, header.returnType)
+		val required = header.parameters.dropWhile { it.default == null }.find { it.default == null }
+		if (required != null) report(required.line, ErrorKind.MISSING_DEFAULT_VALUE, required.name)
+		val hasDuplicateParameter = header.parameters.distinctBy { it.name }.size < header.parameters.size
+		// どの定義や引数のつもりか分からないときは、呼び出しの間違いを報告しない。
+		val isUnknown = isReserved || isDuplicate || header.returnType == Type.UNKNOWN ||
+			required != null || hasDuplicateParameter
+		functions[name] = if (isUnknown) null else createFunction(header)
 	}
 
-	private fun checkFunction(declaration: FunctionDeclaration): CheckedFunction {
+	private fun createFunction(header: FunctionHeader): Function {
+		val name = header.name.orEmpty()
+		val parameters = header.parameters.map { parameter ->
+			// `:` は言語の名前に使えないので、スクリプトの関数と重ならない。
+			val default = parameter.default?.let { Function("$name:${parameter.name}", emptyList(), parameter.type) }
+			FunctionParameter(parameter.name, parameter.type, default)
+		}
+		return Function(name, parameters, header.returnType)
+	}
+
+	/** [declaration] の関数と、そのデフォルト値を計算する関数を調べる。 */
+	private fun checkFunction(declaration: FunctionDeclaration): List<CheckedFunction> {
 		val header = declaration.header
 		val name = header.name.orEmpty()
-		val checked = Function(name, header.parameters.map { it.type }, header.returnType)
+		val checked = createFunction(header)
+		val defaults = checkDefaults(header, checked)
 		function = checked
 		locals = Locals()
 		parameters = header.parameters.map { parameter ->
@@ -86,7 +105,26 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		if (needsReturn && assignmentChecker.isEndReached && !declaration.hasSyntaxError) {
 			report(declaration.line, ErrorKind.MISSING_RETURN, name)
 		}
-		return CheckedFunction(declaration.line, checked, parameters, statements, locals)
+		return defaults + CheckedFunction(declaration.line, checked, parameters, statements, locals)
+	}
+
+	/**
+	 * [header] のデフォルト値を、1 つずつ別の関数として調べる。
+	 *
+	 * 呼び出し元に式を展開すると、デフォルト値の中の呼び出しがさらにデフォルト値を使うときに、コードの量が際限なく増える。
+	 */
+	private fun checkDefaults(header: FunctionHeader, function: Function): List<CheckedFunction> {
+		unusableParameters = header.parameters.map { it.name }.toSet()
+		val defaults = header.parameters.zip(function.parameters).mapNotNull { (declaration, parameter) ->
+			val expression = declaration.default ?: return@mapNotNull null
+			val default = parameter.default ?: return@mapNotNull null
+			locals = Locals()
+			val value = checkValue(expression, declaration.type)
+			val statement = CheckedStatement.Return(expression.line, value)
+			CheckedFunction(expression.line, default, emptyList(), listOf(statement), locals)
+		}
+		unusableParameters = emptySet()
+		return defaults
 	}
 
 	/** [statements] を調べ、その中で宣言された変数と定数を、使えない状態に戻す。 */
@@ -237,6 +275,10 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	private fun findVariable(line: Int, name: String): LocalVariable? {
 		val variable = variables[name]
 		if (variable != null) return variable
+		if (name in unusableParameters) {
+			report(line, ErrorKind.PARAMETER_IN_DEFAULT_VALUE, name)
+			return null
+		}
 
 		val topLevelVariable = topLevelVariables[name]
 		// 間違いのある宣言は、関数の中でも使える定数のつもりだったかもしれない。
@@ -507,18 +549,20 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		return when (call.name) {
 			in functions -> {
 				val function = functions[call.name] ?: return CheckedExpression.Invalid(line, checkUnknownArguments(call))
-				checkArguments(call, function.parameterTypes) { CheckedExpression.Call(line, function, it) }
+				checkArguments(call, function.parameters) { CheckedExpression.Call(line, function, it) }
 			}
-			"print" -> checkArguments(call, listOf(null)) { (value) ->
+			"print" -> checkArguments(call, listOf(FunctionParameter("value", type = null))) { (value) ->
 				CheckedExpression.Print(line, CheckedExpression.ToText(value.line, value))
 			}
-			"run" -> checkArguments(call, listOf(Type.STRING)) { (command) ->
+			"run" -> checkArguments(call, listOf(FunctionParameter("command", Type.STRING))) { (command) ->
 				CheckedExpression.Run(line, command, locals.commandText)
 			}
-			"runOrThrow" -> checkArguments(call, listOf(Type.STRING)) { (command) ->
+			"runOrThrow" -> checkArguments(call, listOf(FunctionParameter("command", Type.STRING))) { (command) ->
 				CheckedExpression.RunOrThrow(line, command)
 			}
-			"test" -> checkArguments(call, listOf(Type.STRING)) { (condition) -> checkTest(line, condition) }
+			"test" -> checkArguments(call, listOf(FunctionParameter("condition", Type.STRING))) { (condition) ->
+				checkTest(line, condition)
+			}
 			else -> {
 				val kind = if (call.name in STANDARD_FUNCTIONS) ErrorKind.UNSUPPORTED_SYNTAX else ErrorKind.UNKNOWN_FUNCTION
 				invalid(line, kind, call.name, parts = checkUnknownArguments(call))
@@ -534,23 +578,80 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		return CheckedExpression.Binary(line, BinaryOperator.NOT_EQUAL, result, zero)
 	}
 
-	/** 引数を [types] の型の値にして、[create] に渡す。どの型でもよい引数は null。数が違えば、エラーを報告する。 */
+	/** 引数を [parameters] の型の値にして、[parameters] の順に [create] に渡す。当てはめられなければ、エラーを報告する。 */
 	private fun checkArguments(
 		call: Expression.Call,
-		types: List<Type?>,
+		parameters: List<FunctionParameter>,
 		create: (List<CheckedExpression>) -> CheckedExpression,
 	): CheckedExpression {
-		val arguments = call.arguments
-		if (arguments.size == types.size) return create(arguments.zip(types) { argument, type -> checkValue(argument, type) })
-		return invalid(
-			call.line, ErrorKind.WRONG_ARGUMENT_COUNT, call.name, "${types.size}", "${arguments.size}",
-			parts = checkUnknownArguments(call),
-		)
+		val line = call.line
+		val matched = matchArguments(call, parameters)
+			?: return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+
+		// 計算する順に並べる。デフォルト値は、書かれた引数の後に計算する。
+		val values = linkedMapOf<FunctionParameter, CheckedExpression>()
+		for (argument in call.arguments) {
+			val parameter = matched.getValue(argument)
+			values[parameter] = checkValue(argument.value, parameter.type)
+		}
+		for (parameter in parameters) {
+			if (parameter in values || parameter.default == null) continue
+			values[parameter] = CheckedExpression.Call(line, parameter.default, emptyList())
+		}
+
+		// 定数は、いつ計算しても結果が変わらない。
+		val ordered = values.keys.filter { values[it] !is CheckedExpression.Constant }
+		if (ordered == parameters.filter { it in ordered }) return create(parameters.map(values::getValue))
+
+		val temporaries = ordered.map { parameter ->
+			val value = values.getValue(parameter)
+			val variable = locals.add(value.type, isReadOnly = true)
+			values[parameter] = CheckedExpression.Variable(value.line, variable)
+			CheckedExpression.Assign(value.line, variable, value)
+		}
+		return CheckedExpression.WithTemporaries(line, temporaries, create(parameters.map(values::getValue)))
+	}
+
+	/** 名前付きの引数を先に、残りを順に、[parameters] に当てはめる。間違いがあれば、報告して null を返す。 */
+	private fun matchArguments(
+		call: Expression.Call,
+		parameters: List<FunctionParameter>,
+	): Map<Argument, FunctionParameter>? {
+		val errorCount = errors.size
+		val matched = mutableMapOf<Argument, FunctionParameter>()
+		val (positional, named) = call.arguments.partition { it.name == null }
+		for (argument in named) {
+			val name = argument.name.orEmpty()
+			val parameter = parameters.find { it.name == name }
+			if (parameter == null) {
+				report(argument.line, ErrorKind.UNKNOWN_ARGUMENT, call.name, name)
+			} else if (parameter in matched.values) {
+				report(argument.line, ErrorKind.DUPLICATE_ARGUMENT, call.name, name)
+			} else {
+				matched[argument] = parameter
+			}
+		}
+
+		val rest = parameters - matched.values.toSet()
+		val extra = positional.getOrNull(rest.size)
+		if (extra != null) {
+			report(
+				extra.line, ErrorKind.TOO_MANY_ARGUMENTS,
+				call.name, "${parameters.size}", "${call.arguments.size}",
+			)
+		}
+		matched += positional.zip(rest)
+		val missing = rest.drop(positional.size).filter { it.default == null }
+		// 名前の間違いがあれば、その引数に渡すつもりだったかもしれない。
+		if (missing.isNotEmpty() && errors.size == errorCount) {
+			report(call.line, ErrorKind.MISSING_ARGUMENT, call.name, missing.joinToString { it.name })
+		}
+		return matched.takeIf { errors.size == errorCount }
 	}
 
 	/** どの引数に渡す値か分からない式を調べる。 */
 	private fun checkUnknownArguments(call: Expression.Call): List<CheckedExpression> =
-		call.arguments.map { checkValue(it, Type.UNKNOWN) }
+		call.arguments.map { checkValue(it.value, Type.UNKNOWN) }
 
 	/** エラーを報告する。[parts] は [CheckedExpression.Invalid.parts] になる。 */
 	private fun invalid(
@@ -701,6 +802,10 @@ private class AssignmentChecker(private val report: (line: Int, kind: ErrorKind,
 			is CheckedExpression.ToText -> checkExpression(expression.value)
 			is CheckedExpression.Template -> for (part in expression.parts) checkExpression(part)
 			is CheckedExpression.Call -> for (argument in expression.arguments) checkExpression(argument)
+			is CheckedExpression.WithTemporaries -> {
+				for (temporary in expression.temporaries) checkExpression(temporary)
+				checkExpression(expression.value)
+			}
 			is CheckedExpression.Run -> checkExpression(expression.command)
 			is CheckedExpression.RunOrThrow -> checkExpression(expression.command)
 			is CheckedExpression.Print -> checkExpression(expression.text)

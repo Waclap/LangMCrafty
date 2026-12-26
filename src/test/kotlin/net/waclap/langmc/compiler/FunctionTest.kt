@@ -218,6 +218,306 @@ class FunctionTest {
 	}
 
 	@Test
+	fun `省略した引数にデフォルト値を使い、名前を指定して渡す`() {
+		val kit = run(
+			"""
+			fun say(message: string, selector: string = "@s"):
+			    say §selector §message
+
+			§ say("self")
+			§ say("all", "@a")
+			§ say(selector = "@a", "hello, everyone")
+			§ say("named", selector = "@p")
+			§ say(selector = "@r", message = "both")
+			§ say(message = "omitted")
+			""",
+		)
+
+		assertEquals(
+			listOf("say @s self", "say @a all", "say @a hello, everyone", "say @p named", "say @r both", "say @s omitted"),
+			kit.commands,
+		)
+	}
+
+	@Test
+	fun `名前付きの引数を先に当てはめ、残りを順に当てはめる`() = assertPrinted(
+		"""
+		fun f(a: int, b: int, c: int = 30, d: int = 40) -> string:
+		    return "§a §b §c §d"
+		§ print(f(1, 2))
+		§ print(f(1, 2, d = 4))
+		§ print(f(a = 1, 2, 3))
+		§ print(f(2, a = 1, 3))
+		§ print(f(1, c = 3, 2, 4))
+		§ print(f(d = 4, c = 3, b = 2, a = 1))
+		§ print(f(
+		    b = 2,
+		    // comment
+		    a = 1
+		))
+		""",
+		"1 2 30 40", "1 2 30 4", "1 2 3 40", "1 2 3 40", "1 2 3 4", "1 2 3 4", "1 2 30 40",
+	)
+
+	@Test
+	fun `引数を書かれた順に計算し、デフォルト値はその後に計算する`() {
+		val kit = run(
+			"""
+			fun i(x: int) -> int:
+			    say i§x
+			    return x
+			fun l(x: long) -> long:
+			    say l§x
+			    return x
+			fun d(x: double) -> double:
+			    say d§x
+			    return x
+			fun t(x: string) -> string:
+			    say t§x
+			    return x
+			fun f(a: int, b: long, c: string, d: double = d(0.5), e: string = t("E"), f: bool = i(9) == 9) -> string:
+			    return "§a §b §c §d §e §f"
+
+			§ print("<" + f(c = t("C"), i(1), b = l(2l)) + ">")
+			say next
+			§ print(f(e = t("e"), d = d(4), 1, 2l, t("c")))
+			say next
+			§ print(f(i(1), l(2l), t("c"), d(1), t("e"), i(0) == 1))
+			""",
+		)
+
+		assertEquals(listOf("<1 2 C 0.5 E true>", "1 2 c 4.0 e true", "1 2 c 1.0 e false"), kit.printed)
+		assertEquals(
+			listOf(
+				"say tC", "say i1", "say l2", "say d0.5", "say tE", "say i9", "say next",
+				"say te", "say d4.0", "say tc", "say i9", "say next",
+				"say i1", "say l2", "say tc", "say d1.0", "say te", "say i0",
+			),
+			kit.commands,
+		)
+	}
+
+	@Test
+	fun `順を入れ替えた引数の中で、変数の変更と呼び出しの入れ子を正しく扱う`() = assertPrinted(
+		"""
+		fun f(a: int, b: int = 5) -> int:
+		    return a * 10 + b
+		fun g(n: int, s: string = "s", l: long = 1l) -> string:
+		    if n == 0:
+		        return ""
+		    return g(l = l * 2l, s = s + "§n", n = n - 1) + "§n§s§l;"
+		var x = 1
+		§ print(f(b = x++, a = x))
+		§ print(f(b = x, a = x++))
+		§ print(1 + f(b = f(b = 1, a = 2), a = f(b = 3, a = 4)) * 2)
+		§ print(100l - (long) f(b = f(1), a = f(b = f(2), 3)))
+		§ print("<§{1l}§{"a"}§{g(l = 3l, s = "x", n = 3)}§{2l}>")
+		val y: int
+		§ print(f(b = (y = 3), a = y))
+		§ print(f(b = 1, a = (x = 7)))
+		""",
+		"21", "22", "903", "-465", "<1a1x3212;2x36;3x3;2>", "33", "71",
+	)
+
+	@Test
+	fun `何度呼び出しても、入れ替えた引数とデフォルト値をスタックに残さない`() {
+		val types = mapOf("int" to "1", "long" to "1l", "double" to "1.5d", "string" to "\"a\"", "bool" to "true")
+		for ((type, value) in types) {
+			val source = "fun v() -> $type:\n    return $value\nfun f(a: $type, b: $type, c: $type = v()):\n    pass\n" +
+				"var i = 0\nwhile i < 1100:\n    § f(b = v(), a = v())\n    § i++\n§ print(i)"
+			assertEquals(listOf("1100"), run(source).printed, type)
+		}
+	}
+
+	@Test
+	fun `デフォルト値を、省略した呼び出しのたびに計算する`() {
+		val kit = run(
+			"""
+			§ print(f())
+			fun f(a: int = next(), b: double = SCALE, c: float = 1, d: string = "§SCALE §{next(2)}", e: int = SCALE > 1 ? 7 : next()) -> string:
+			    val x = a
+			    return "§x §b §c §d §e"
+			fun next(x: int = 5) -> int:
+			    § run("next §x")
+			    return x
+			const SCALE = 2
+			§ print(f(1, d = ""))
+			§ print(f(1, 0.1, 2, "d", 3))
+			""",
+		)
+
+		assertEquals(listOf("5 2.0 1.0 2 2 7", "1 2.0 1.0  7", "1 0.1 2.0 d 3"), kit.printed)
+		assertEquals(listOf("next 5", "next 2"), kit.commands)
+	}
+
+	@Test
+	fun `すべての型のデフォルト値を、引数の型の値として読む`() {
+		val values = mapOf(
+			"bool" to ("true" to "true"), "char" to ("'a'" to "a"), "byte" to ("-1b" to "-1"), "short" to ("2s" to "2"),
+			"int" to ("-3" to "-3"), "long" to ("4l" to "4"), "float" to ("5" to "5.0"), "double" to ("0.1" to "0.1"),
+			"string" to ("\"s\"" to "s"),
+		)
+		for ((type, value) in values) {
+			assertPrinted("fun f(a: int, x: $type = ${value.first}):\n    § print(x)\n§ f(1)", value.second)
+		}
+	}
+
+	@Test
+	fun `デフォルト値の中で、同じ関数を呼び出す`() {
+		assertPrinted("fun f(n: int = f(1)) -> int:\n    return n + 1\n§ print(f())", "3")
+		val endless = mapOf(
+			"fun f(a: int = f()) -> int:\n    return a\nsay a\n§ f()" to 1,
+			"say a\nfun f(a: int = g() + g()) -> int:\n    return a\nfun g(a: int = f() + f()) -> int:\n    return a\n§ f()" to null,
+		)
+		for ((source, line) in endless) {
+			val kit = ScriptTestKit()
+			kit.load(source.withDollars())
+			val error = kit.runError()
+			assertEquals("StackOverflowException", error.kind)
+			if (line != null) assertEquals(line, error.line)
+		}
+	}
+
+	@Test
+	fun `デフォルト値を使うデフォルト値が続いても、短い時間でコンパイルする`() {
+		val functions = (1..60).joinToString("\n") { "fun f$it(a: int = f${it - 1}() + f${it - 1}()) -> int:\n    return a" }
+		assertCompiles("fun f0() -> int:\n    return 1\n$functions\n§ f60()")
+	}
+
+	@Test
+	fun `デフォルト値の中で起きた例外と警告に、デフォルト値の行を付ける`() {
+		val kit = ScriptTestKit()
+		kit.load(
+			"say a\nfun f(\n    a: int = run(\"invalid\"),\n    b: int = 1 / a0()\n):\n    say f\nfun a0() -> int:\n    return 0\nsay §{g()}\nfun g() -> int:\n    § f()\n    return 1"
+				.withDollars(),
+		)
+
+		assertEquals(ScriptError("ArithmeticException", "division by zero", "Test.lmc", 4), kit.runError())
+		assertEquals(listOf(Warning("Test.lmc", 3, "unknown command: invalid")), kit.warnings)
+		assertEquals(listOf("say a", "invalid"), kit.commands)
+	}
+
+	@Test
+	fun `引数の計算で起きた例外に、その引数の行を付ける`() {
+		val kit = ScriptTestKit()
+		kit.load("fun f(a: int, b: int):\n    pass\nvar x = 0\n§ f(\n    b = x,\n    a = 1 / x\n)".withDollars())
+
+		assertEquals(6, kit.runError().line)
+	}
+
+	@Test
+	fun `デフォルト値の無い引数を、デフォルト値のある引数の後に書くと、エラーにする`() = assertErrors(
+		"fun f(\n    a: int = 1,\n    b: int,\n    c: int):\n    return b\n§ f(1)\n§ f(b = 1, x = 2)",
+		error(3, ErrorKind.MISSING_DEFAULT_VALUE, "b"),
+		error(5, ErrorKind.WRONG_RETURN_COUNT, "f", "0", "1"),
+	)
+
+	@Test
+	fun `デフォルト値の間違いを、呼び出しの数によらず 1 回だけ、定義の行のエラーにする`() {
+		val errors = mapOf(
+			"int = \"a\"" to error(2, ErrorKind.TYPE_MISMATCH, "int", "string"),
+			"int = 9999999999" to error(2, ErrorKind.NUMBER_OUT_OF_RANGE, "9999999999", "int"),
+			"int = p" to error(2, ErrorKind.PARAMETER_IN_DEFAULT_VALUE, "p"),
+			"int = a" to error(2, ErrorKind.PARAMETER_IN_DEFAULT_VALUE, "a"),
+			"int = q" to error(2, ErrorKind.PARAMETER_IN_DEFAULT_VALUE, "q"),
+			"int = (p = 1)" to error(2, ErrorKind.PARAMETER_IN_DEFAULT_VALUE, "p"),
+			"int = p++" to error(2, ErrorKind.PARAMETER_IN_DEFAULT_VALUE, "p"),
+			"int = top" to error(2, ErrorKind.TOP_LEVEL_VARIABLE, "top"),
+			"int = local" to error(2, ErrorKind.UNKNOWN_VARIABLE, "local"),
+			"int = (C = 1)" to error(2, ErrorKind.CONSTANT_ASSIGNMENT, "C"),
+			"int = missing()" to error(2, ErrorKind.UNKNOWN_FUNCTION, "missing"),
+			"int = nothing()" to error(2, ErrorKind.NO_RETURN_VALUE),
+			"int = f()" to error(2, ErrorKind.MISSING_ARGUMENT, "f", "p"),
+			"int = " to error(2, ErrorKind.UNEXPECTED_TOKEN, ","),
+			"int = 1 2" to error(2, ErrorKind.UNEXPECTED_TOKEN, "2"),
+			"int = when 1:" to error(2, ErrorKind.WHEN_NOT_AT_LINE_END),
+			"int = C[0]" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "["),
+			"int? = null" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "?"),
+		)
+		for ((default, expected) in errors) {
+			assertErrors(
+				"fun f(p: int,\n    a: $default, q: int = 1) -> int:\n    val local = a + q\n    return local\n" +
+					"fun nothing():\n    pass\nval top = 1\nconst C = 1\n§ f(1)\n§ f(1)\n§ f(1, q = 2)\nval x: int = f(1, 2)",
+				expected,
+			)
+		}
+	}
+
+	@Test
+	fun `引数の過不足、存在しない名前、重複した指定を、その引数の行のエラーにする`() = assertErrors(
+		"""
+		fun f(a: int, b: string, c: int = 1) -> int:
+		    return a
+		§ f(c = 1)
+		§ f(1,
+		    "a",
+		    2,
+		    3)
+		§ f(
+		    1,
+		    x = 2,
+		    y = 3)
+		§ f(1, "a",
+		    c = 2,
+		    c = 3)
+		§ f(1, "a", a = 2,
+		    3)
+		§ f(b = "a",
+		    c = "c",
+		    a = 1l)
+		§ f(d = missing(),
+		    1, "a")
+		const C = f(b = "a", a = 1)
+		var z = 1
+		§ f(z = 2, 1, "a")
+		§ f((z = 2), "a")
+		§ missing(a = q)
+		val u: int
+		§ f(b = "§u", a = (u = 1))
+		""".trimIndent(),
+		error(3, ErrorKind.MISSING_ARGUMENT, "f", "a, b"),
+		error(7, ErrorKind.TOO_MANY_ARGUMENTS, "f", "3", "4"),
+		error(10, ErrorKind.UNKNOWN_ARGUMENT, "f", "x"),
+		error(11, ErrorKind.UNKNOWN_ARGUMENT, "f", "y"),
+		error(14, ErrorKind.DUPLICATE_ARGUMENT, "f", "c"),
+		error(16, ErrorKind.TOO_MANY_ARGUMENTS, "f", "3", "4"),
+		error(18, ErrorKind.TYPE_MISMATCH, "int", "string"),
+		error(19, ErrorKind.TYPE_MISMATCH, "int", "long"),
+		error(20, ErrorKind.UNKNOWN_ARGUMENT, "f", "d"),
+		error(20, ErrorKind.UNKNOWN_FUNCTION, "missing"),
+		error(22, ErrorKind.NOT_CONSTANT),
+		error(24, ErrorKind.UNKNOWN_ARGUMENT, "f", "z"),
+		error(26, ErrorKind.UNKNOWN_VARIABLE, "q"),
+		error(26, ErrorKind.UNKNOWN_FUNCTION, "missing"),
+		error(28, ErrorKind.UNASSIGNED_VARIABLE, "u"),
+	)
+
+	@Test
+	fun `名前付き引数の書き方の間違いをエラーにする`() {
+		val errors = mapOf(
+			"f(a = )" to error(3, ErrorKind.UNEXPECTED_TOKEN, ")"),
+			"f(if = 1)" to error(3, ErrorKind.INVALID_NAME, "if"),
+			"f(_ = 1)" to error(3, ErrorKind.INVALID_NAME, "_"),
+			"f(1 = 1)" to error(3, ErrorKind.INVALID_ASSIGNMENT_TARGET, "="),
+			"f(a = 1 b = 2)" to error(3, ErrorKind.UNEXPECTED_TOKEN, "b"),
+			"f(a = 1, )" to error(3, ErrorKind.UNEXPECTED_TOKEN, ")"),
+			"f(a = " to error(3, ErrorKind.UNCLOSED_BRACKET, "("),
+		)
+		for ((call, expected) in errors) assertErrors("fun f(a: int, b: int = 1):\n    pass\n§ $call", expected)
+	}
+
+	@Test
+	fun `デフォルト値の型が引数の型に変換できないと、エラーにする`() = assertErrors(
+		"fun f(a: byte = 1,\n  b: float = 0.1d):\n    pass\n§ f()\n§ f(1b)",
+		error(1, ErrorKind.TYPE_MISMATCH, "byte", "int"),
+		error(2, ErrorKind.TYPE_MISMATCH, "float", "double"),
+	)
+
+	@Test
+	fun `引数の名前が重複した関数の呼び出しには、エラーを追加しない`() =
+		assertErrors("fun f(a: int, a: int = 1):\n    pass\n§ f(a = 1)", error(1, ErrorKind.DUPLICATE_VARIABLE, "a"))
+
+	@Test
 	fun `何度呼び出しても、捨てた戻り値や例外を捕まえる範囲を残さない`() {
 		val types = mapOf("int" to "1", "long" to "1l", "double" to "1.5d", "string" to "\"a\"", "bool" to "true")
 		for ((type, value) in types) {
@@ -430,9 +730,9 @@ class FunctionTest {
 		val a = missing(x) + 1
 		""".trimIndent(),
 		error(5, ErrorKind.UNKNOWN_FUNCTION, "missing"),
-		error(6, ErrorKind.WRONG_ARGUMENT_COUNT, "f", "2", "1"),
-		error(7, ErrorKind.WRONG_ARGUMENT_COUNT, "f", "2", "3"),
-		error(8, ErrorKind.WRONG_ARGUMENT_COUNT, "g", "0", "1"),
+		error(6, ErrorKind.MISSING_ARGUMENT, "f", "b"),
+		error(7, ErrorKind.TOO_MANY_ARGUMENTS, "f", "2", "3"),
+		error(8, ErrorKind.TOO_MANY_ARGUMENTS, "g", "0", "1"),
 		error(9, ErrorKind.TYPE_MISMATCH, "int", "string"),
 		error(9, ErrorKind.TYPE_MISMATCH, "string", "int"),
 		error(10, ErrorKind.TYPE_MISMATCH, "int", "long"),
@@ -493,7 +793,6 @@ class FunctionTest {
 	@Test
 	fun `まだ対応していない関数の書き方を、呼び出しや中身にエラーを追加せずに報告する`() {
 		val headers = mapOf(
-			"fun f(a: int = 1):" to "=",
 			"fun f() -> int, int:" to ",",
 			"fun f(a: Player):" to "Player",
 			"fun f(a: int?):" to "?",
@@ -514,9 +813,8 @@ class FunctionTest {
 			assertErrors("$header\n    return this.x, y\n§ f(1, 2)\n§ 1 2", error(1, ErrorKind.UNSUPPORTED_SYNTAX, text), error(4, ErrorKind.UNEXPECTED_TOKEN, "2"))
 		}
 		assertErrors(
-			"fun f(a: int):\n    return a, a\n§ f(a = 1)\nval x, y = f(1)",
+			"fun f(a: int):\n    return a, a\n§ f(1)\nval x, y = f(1)",
 			error(2, ErrorKind.UNSUPPORTED_SYNTAX, ","),
-			error(3, ErrorKind.UNSUPPORTED_SYNTAX, "="),
 			error(4, ErrorKind.UNSUPPORTED_SYNTAX, ","),
 		)
 		assertErrors("§ max(1, 2)", error(1, ErrorKind.UNSUPPORTED_SYNTAX, "max"))

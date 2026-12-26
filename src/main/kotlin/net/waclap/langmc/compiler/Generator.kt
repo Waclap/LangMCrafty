@@ -256,6 +256,13 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 			for (argument in expression.arguments) appendExpression(argument, output)
 			appendCall(output.className, expression.function.signature)
 		}
+		is CheckedExpression.WithTemporaries -> {
+			for (temporary in expression.temporaries) {
+				appendExpression(temporary.value, output)
+				appendStore(temporary.variable)
+			}
+			appendExpression(expression.value, output)
+		}
 		is CheckedExpression.Run -> {
 			appendExpression(expression.command, output)
 			appendStore(expression.text)

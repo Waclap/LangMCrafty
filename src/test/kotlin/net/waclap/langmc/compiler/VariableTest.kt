@@ -278,8 +278,6 @@ class VariableTest {
 			"val l2 = null" to "null",
 			"val m = this" to "this",
 			"val n = (Player) 1" to "(Player)",
-			// 名前付き引数。
-			"\$ print(r = 1)" to "=",
 			"\$ r === 1" to "===",
 			"\$ r.x = 1" to ".",
 			"\$ ++r.x" to ".",

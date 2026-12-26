@@ -21,8 +21,11 @@ internal class FunctionDeclaration(
  */
 internal class FunctionHeader(val name: String?, val parameters: List<Parameter>, val returnType: Type)
 
-/** 関数の引数。間違いがあって型を読み取れなければ、[type] は [Type.UNKNOWN]。 */
-internal class Parameter(val line: Int, val name: String, val type: Type)
+/** 関数の引数。[default] は、デフォルト値が無ければ null。間違いがあって型を読み取れなければ、[type] は [Type.UNKNOWN]。 */
+internal class Parameter(val line: Int, val name: String, val type: Type, val default: Expression?)
+
+/** 呼び出しに書かれた引数。[name] は、名前の指定が無ければ null。[line] は、引数の最初の行。 */
+internal class Argument(val line: Int, val name: String?, val value: Expression)
 
 /** 構文木の文。 */
 internal sealed interface Statement {
@@ -129,7 +132,7 @@ internal sealed interface Expression {
 
 	class Variable(override val line: Int, val name: String) : Expression
 
-	class Call(override val line: Int, val name: String, val arguments: List<Expression>) : Expression
+	class Call(override val line: Int, val name: String, val arguments: List<Argument>) : Expression
 
 	/** [line] は、演算子のある行。 */
 	class Unary(override val line: Int, val operator: UnaryOperator, val value: Expression) : Expression
