@@ -20,10 +20,12 @@
   "langmc.error.type_mismatch": "Type mismatch. `%s` is required, but this is `%s`",
   "langmc.error.invalid_operand": "`%s` cannot be applied to `%s`",
   "langmc.error.invalid_operands": "`%s` cannot be applied to `%s` and `%s`. If they are different numeric types, cast one of them",
+  "langmc.error.chained_comparison": "`%s` cannot follow another comparison directly. Use parentheses, or combine the comparisons with `&&`",
   "langmc.error.invalid_cast": "`%s` cannot be cast to `%s`",
   "langmc.error.invalid_name": "`%s` cannot be used as a name",
   "langmc.error.unknown_variable": "There is no variable `%s` that can be used here. Declare it before this line, in this block or an outer one",
   "langmc.error.duplicate_variable": "A variable `%s` can already be used here. Choose another name",
   "langmc.error.read_only_variable": "`%s` is declared with `val`, so it cannot be reassigned. Declare it with `var` to change its value",
+  "langmc.error.invalid_assignment_target": "`%s` can only change the value of a variable",
   "langmc.error.missing_type_and_value": "`%s` needs a type or an initial value"
 }

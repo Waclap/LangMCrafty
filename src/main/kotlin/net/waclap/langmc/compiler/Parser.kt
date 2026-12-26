@@ -120,7 +120,7 @@ private class StatementParser(private val line: SourceLine, private val tokens: 
 		get() = tokens[index]
 
 	fun parse(): Statement {
-		val statement = if (line.head == "$") parseEvaluate() else parseDeclare()
+		val statement = if (line.head == "$") Statement.Evaluate(line.number, parseExpression()) else parseDeclare()
 		if (current !is Token.End) fail()
 		return statement
 	}
@@ -130,16 +130,6 @@ private class StatementParser(private val line: SourceLine, private val tokens: 
 		.takeWhile { it is Token.Name || it.text == "," || it.text == "(" }
 		.filter { it is Token.Name && it.text !in INVALID_NAMES }
 		.map { it.text }
-
-	private fun parseEvaluate(): Statement {
-		val name = current
-		if (name !is Token.Name || tokens[index + 1].text != "=") {
-			return Statement.Evaluate(line.number, parseExpression())
-		}
-		checkName(name)
-		index += 2
-		return Statement.Assign(line.number, name.text, parseExpression())
-	}
 
 	private fun parseDeclare(): Statement {
 		val name = current
@@ -180,20 +170,54 @@ private class StatementParser(private val line: SourceLine, private val tokens: 
 	}
 
 	/** 優先順位が [weakestRank] かそれより強い演算子だけを、1 つの式として読む。 */
-	private fun parseExpression(weakestRank: Int = Int.MAX_VALUE): Expression {
+	private fun parseExpression(weakestRank: Int = ASSIGNMENT_RANK): Expression {
 		var left = parseOperand()
+		var previous: BinaryOperator? = null
 		while (true) {
 			val token = current
+			if (token.text in ASSIGNMENTS && weakestRank >= ASSIGNMENT_RANK) {
+				val target = checkTarget(left, token)
+				index++
+				return Expression.Assign(token.line, target, ASSIGNMENTS[token.text], parseExpression())
+			}
 			val operator = BinaryOperator.entries.find { it.symbol == token.text }
 			if (operator == null || operator.rank > weakestRank) return left
+			if (operator.isComparison && operator.rank == previous?.rank) {
+				throw SyntaxException(token.line, ErrorKind.CHAINED_COMPARISON, token.text)
+			}
+			previous = operator
 			index++
 			val right = parseExpression(if (operator.isRightAssociative) operator.rank else operator.rank - 1)
 			left = Expression.Binary(token.line, operator, left, right)
 		}
 	}
 
-	/** 前置の演算子とキャストも含めて、二項演算子の片側を読む。 */
+	/** [operator] で値を変える対象の [expression] が変数なら、その変数を返す。 */
+	private fun checkTarget(expression: Expression, operator: Token): Expression.Variable =
+		expression as? Expression.Variable
+			?: throw SyntaxException(operator.line, ErrorKind.INVALID_ASSIGNMENT_TARGET, operator.text)
+
+	/** 前置と後置の演算子とキャストも含めて、二項演算子の片側を読む。 */
 	private fun parseOperand(): Expression {
+		val prefix = current
+		val prefixOperator = INCREMENTS[prefix.text]
+		if (prefixOperator != null) {
+			index++
+			val target = checkTarget(parseOperand(), prefix)
+			return Expression.Increment(prefix.line, target, prefixOperator, isPostfix = false)
+		}
+
+		var operand = parsePrefixed()
+		while (true) {
+			val postfix = current
+			val operator = INCREMENTS[postfix.text] ?: return operand
+			operand = Expression.Increment(postfix.line, checkTarget(operand, postfix), operator, isPostfix = true)
+			index++
+		}
+	}
+
+	/** [INCREMENTS] を除く前置の演算子とキャストも含めて、1 つの値を読む。 */
+	private fun parsePrefixed(): Expression {
 		val token = current
 		val operator = UnaryOperator.entries.find { it.symbol == token.text }
 		return when {
@@ -261,6 +285,7 @@ private class StatementParser(private val line: SourceLine, private val tokens: 
 
 	private fun parseName(name: Token.Name): Expression {
 		index++
+		if (current.text == "=") checkName(name)
 		if (name.text == "true" || name.text == "false") {
 			return Expression.BoolLiteral(name.line, name.text == "true")
 		}
@@ -277,10 +302,16 @@ private class StatementParser(private val line: SourceLine, private val tokens: 
 	private fun parseArguments(): List<Expression> {
 		if (accept(")")) return emptyList()
 
-		val arguments = mutableListOf(parseExpression())
-		while (accept(",")) arguments += parseExpression()
+		val arguments = mutableListOf(parseArgument())
+		while (accept(",")) arguments += parseArgument()
 		expect(")")
 		return arguments
+	}
+
+	private fun parseArgument(): Expression {
+		// 名前付き引数。代入の式は、括弧で囲めば渡せる。
+		if (current is Token.Name && tokens[index + 1].text == "=") unsupported(tokens[index + 1])
+		return parseExpression()
 	}
 
 	private fun accept(symbol: String): Boolean {
@@ -298,6 +329,8 @@ private class StatementParser(private val line: SourceLine, private val tokens: 
 		val token = current
 		if (token is Token.End) throw SyntaxException(token.line, ErrorKind.UNEXPECTED_END)
 		if (token.text in unsupported) unsupported(token)
+		// `!in` と `!is`。
+		if (token.text == "!" && tokens[index + 1].text in unsupported) unsupported(token)
 		throw SyntaxException(token.line, ErrorKind.UNEXPECTED_TOKEN, token.text)
 	}
 
@@ -306,15 +339,19 @@ private class StatementParser(private val line: SourceLine, private val tokens: 
 
 	private companion object {
 		const val CAST_RANK = 4
+		const val ASSIGNMENT_RANK = 15
+
+		/** 代入の記号と、複合代入で計算に使う演算子。 */
+		val ASSIGNMENTS: Map<String, BinaryOperator?> =
+			mapOf("=" to null) + BinaryOperator.entries.filter { it.rank <= BinaryOperator.OR.rank }.associateBy { "${it.symbol}=" }
+
+		val INCREMENTS = mapOf("++" to BinaryOperator.ADD, "--" to BinaryOperator.SUBTRACT)
 
 		/** 式の後に続くもののうち、まだ対応していないものの最初の記号または語。 */
-		val UNSUPPORTED_OPERATORS = setOf(
-			"=", "+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>=", ">>>=", "==", "!=", "===", "!==",
-			"<", "<=", ">", ">=", "&&", "||", "++", "--", "?", ".", "[", "{", "!", "in", "is",
-		)
+		val UNSUPPORTED_OPERATORS = setOf("===", "!==", "?", ".", "[", "{", "in", "is")
 
 		/** 式を始めるもののうち、まだ対応していないものの最初の記号。 */
-		val UNSUPPORTED_PREFIXES = setOf("!", "++", "--", "#", "[", "{", ":")
+		val UNSUPPORTED_PREFIXES = setOf("#", "[", "{", ":")
 
 		/** 型の名前の後に続くもののうち、まだ対応していないものの最初の記号。 */
 		val UNSUPPORTED_TYPE_SUFFIXES = setOf("?", "[")

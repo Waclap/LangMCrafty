@@ -24,8 +24,6 @@ internal sealed interface Statement {
 
 	/** 間違いがあって読み取れなかった宣言。[names] を使う後の行で、エラーを追加しないために残す。 */
 	class InvalidDeclare(override val line: Int, val names: List<String>) : Statement
-
-	class Assign(override val line: Int, val name: String, val value: Expression) : Statement
 }
 
 /** 構文木の式。 */
@@ -62,11 +60,28 @@ internal sealed interface Expression {
 	) : Expression
 
 	class Cast(override val line: Int, val type: Type, val value: Expression) : Expression
+
+	/** [operator] は、複合代入で計算に使う演算子。`=` では null。[line] は、`=` や `+=` のある行。 */
+	class Assign(
+		override val line: Int,
+		val target: Variable,
+		val operator: BinaryOperator?,
+		val value: Expression,
+	) : Expression
+
+	/** `++` と `--`。[operator] は、`++` なら [BinaryOperator.ADD]、`--` なら [BinaryOperator.SUBTRACT]。 */
+	class Increment(
+		override val line: Int,
+		val target: Variable,
+		val operator: BinaryOperator,
+		val isPostfix: Boolean,
+	) : Expression
 }
 
 /** 前置の演算子。[rank] は優先順位で、小さいほど強く結び付く。 */
 internal enum class UnaryOperator(val symbol: String, val rank: Int) {
 	COMPLEMENT("~", 2),
+	NOT("!", 2),
 	NEGATE("-", 4),
 	PLUS("+", 4),
 }
@@ -84,8 +99,20 @@ internal enum class BinaryOperator(val symbol: String, val rank: Int) {
 	SUBTRACT("-", 6),
 	AND("&", 7),
 	XOR("^", 8),
-	OR("|", 9);
+	OR("|", 9),
+	LESS("<", 10),
+	LESS_OR_EQUAL("<=", 10),
+	GREATER(">", 10),
+	GREATER_OR_EQUAL(">=", 10),
+	EQUAL("==", 11),
+	NOT_EQUAL("!=", 11),
+	LOGICAL_AND("&&", 12),
+	LOGICAL_OR("||", 13);
 
 	val isRightAssociative: Boolean
 		get() = this == POWER
+
+	/** 結果が `bool` になる比較か。同じ順位の比較は、続けて書けない。 */
+	val isComparison: Boolean
+		get() = rank == 10 || rank == 11
 }

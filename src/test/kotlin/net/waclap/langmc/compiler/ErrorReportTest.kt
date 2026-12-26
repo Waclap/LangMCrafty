@@ -58,7 +58,7 @@ class ErrorReportTest {
 	@Test
 	fun `まだ対応していない構文は、コマンドとして実行せずにエラーにする`() {
 		val expectedKinds = mapOf(
-			"\$ count++" to ErrorKind.UNSUPPORTED_SYNTAX,
+			"\$ count === 1" to ErrorKind.UNSUPPORTED_SYNTAX,
 			"as(\"@a\"):" to ErrorKind.UNSUPPORTED_LINE,
 			"data(message: string)" to ErrorKind.UNSUPPORTED_LINE,
 			"say \$name" to ErrorKind.UNSUPPORTED_EMBEDDING,

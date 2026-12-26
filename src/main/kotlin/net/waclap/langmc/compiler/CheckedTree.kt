@@ -41,13 +41,6 @@ internal sealed interface CheckedStatement {
 
 	/** 式を実行し、値を捨てる。 */
 	class Evaluate(override val line: Int, val expression: CheckedExpression) : CheckedStatement
-
-	/** 初期値の代入も含む。[value] の型は、[variable] の型と同じ。 */
-	class Assign(
-		override val line: Int,
-		val variable: LocalVariable,
-		val value: CheckedExpression,
-	) : CheckedStatement
 }
 
 /** 検査済みの木の式。 */
@@ -71,14 +64,28 @@ internal sealed interface CheckedExpression {
 		override val type = value.type
 	}
 
-	/** [left] の型は [type] と同じ。[right] の型も、`int` になるシフトを除いて同じ。 */
+	/** [right] の型は、`int` になるシフトを除いて [left] と同じ。[type] も、`bool` になる比較を除いて同じ。 */
 	class Binary(
 		override val line: Int,
 		val operator: BinaryOperator,
 		val left: CheckedExpression,
 		val right: CheckedExpression,
 	) : CheckedExpression {
-		override val type = left.type
+		override val type = if (operator.isComparison) Type.BOOL else left.type
+	}
+
+	/**
+	 * 変数の初期化、代入、増減。[value] の型は、[variable] の型と同じ。
+	 *
+	 * 式の値は、代入した後の [variable] の値。[isPostfix] が true なら、[value] を計算する前の値。
+	 */
+	class Assign(
+		override val line: Int,
+		val variable: LocalVariable,
+		val value: CheckedExpression,
+		val isPostfix: Boolean = false,
+	) : CheckedExpression {
+		override val type = variable.type
 	}
 
 	/** [value] を [type] に変換する。 */

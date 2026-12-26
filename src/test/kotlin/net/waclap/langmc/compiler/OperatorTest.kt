@@ -392,18 +392,10 @@ class OperatorTest {
 
 	@Test
 	fun `まだ対応していない演算子を、そのことを示すエラーにする`() {
-		val binary = listOf(
-			"==", "!=", "===", "!==", "<", "<=", ">", ">=", "&&", "||", "=", "+=", "-=", "*=", "/=", "%=", "**=",
-			"&=", "|=", "^=", "<<=", ">>=", ">>>=", "in", "is",
-		)
-		val prefix = listOf("!", "++", "--", "#")
-
-		for (operator in binary) {
-			assertErrors("\$ 1 $operator 1", error(1, ErrorKind.UNSUPPORTED_SYNTAX, operator))
+		for (operator in listOf("===", "!==", "in", "is", "?", "!in", "!is")) {
+			assertErrors("\$ 1 $operator 1", error(1, ErrorKind.UNSUPPORTED_SYNTAX, operator.takeWhile { it != 'i' }.ifEmpty { operator }))
 		}
-		for (operator in prefix) {
-			assertErrors("\$ 1 + $operator 1", error(1, ErrorKind.UNSUPPORTED_SYNTAX, operator))
-		}
+		assertErrors("\$ 1 + # 1", error(1, ErrorKind.UNSUPPORTED_SYNTAX, "#"))
 	}
 
 	@Test
@@ -421,11 +413,18 @@ class OperatorTest {
 			return when (operator) {
 				"<<", ">>", ">>>" -> left in integers && right == "int"
 				"&", "|", "^" -> left in integers && left == right
+				"&&", "||" -> left == "bool" && right == "bool"
+				"==", "!=" -> converts
+				"<", "<=", ">", ">=" -> converts && left != "bool" && left != "string"
 				else -> left in numbers && right in numbers && converts || operator == "+" && left == "string" && right == "string"
 			}
 		}
 
-		for (operator in listOf("+", "-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>", ">>>")) {
+		val operators = listOf(
+			"+", "-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>", ">>>",
+			"==", "!=", "<", "<=", ">", ">=", "&&", "||",
+		)
+		for (operator in operators) {
 			for ((left, leftValue) in values) {
 				for ((right, rightValue) in values) {
 					val source = "\$ $leftValue $operator $rightValue"
@@ -438,9 +437,9 @@ class OperatorTest {
 			}
 		}
 		for ((type, value) in values) {
-			for (operator in listOf("-", "+", "~")) {
+			for ((operator, allowed) in mapOf("-" to numbers, "+" to numbers, "~" to integers, "!" to setOf("bool"))) {
 				val source = "\$ $operator($value)"
-				if (type in if (operator == "~") integers else numbers) {
+				if (type in allowed) {
 					ScriptTestKit().load(source)
 				} else {
 					assertErrors(source, error(1, ErrorKind.INVALID_OPERAND, operator, type))
@@ -510,7 +509,11 @@ class OperatorTest {
 
 	@Test
 	fun `計算した値を捨てても、スタックに残らない`() {
-		for (expression in listOf("1b >>> 1", "2 ** 3", "1l << 2", "1.5d % 1", "(int) 1l", "(double) 1", "\"a\" + \"b\"")) {
+		val expressions = listOf(
+			"1b >>> 1", "2 ** 3", "1l << 2", "1.5d % 1", "(int) 1l", "(double) 1", "\"a\" + \"b\"", "1 < 2", "1l == 2l",
+			"\"a\" != \"b\"", "!true", "true && false", "true || false",
+		)
+		for (expression in expressions) {
 			val kit = ScriptTestKit()
 			// 値がスタックに残っていれば、1,024 個の上限を超えて例外になる。
 			kit.load("\$ $expression\n".repeat(2000) + "\$ print(1)")
@@ -518,6 +521,281 @@ class OperatorTest {
 			kit.run()
 
 			assertEquals(listOf("1"), kit.printed, expression)
+		}
+	}
+
+	@Test
+	fun `数値、char、bool、文字列を比べる`() {
+		// 左が小さい、等しい、大きい場合の値。
+		val values = listOf(
+			listOf("-1b", "2b"), listOf("-1s", "2s"), listOf("-2147483648", "2147483647"),
+			listOf("-9223372036854775808l", "9223372036854775807l"), listOf("-0.5", "0.25"),
+			listOf("-0.5d", "0.25d"), listOf("'a'", "'あ'"), listOf("1", "1.5"), listOf("1.5", "2.5d"),
+			listOf("-1", "0.5d"),
+		)
+		for ((small, large) in values) {
+			assertPrinted(
+				"$small < $large" to "true", "$small < $small" to "false", "$large < $small" to "false",
+				"$small <= $large" to "true", "$small <= $small" to "true", "$large <= $small" to "false",
+				"$small > $large" to "false", "$small > $small" to "false", "$large > $small" to "true",
+				"$small >= $large" to "false", "$small >= $small" to "true", "$large >= $small" to "true",
+				"$small == $large" to "false", "$small == $small" to "true",
+				"$small != $large" to "true", "$small != $small" to "false",
+			)
+		}
+		for ((first, second) in listOf("true" to "false", "\"a\"" to "\"A\"", "\"\"" to "\"b\"")) {
+			assertPrinted(
+				"$first == $first" to "true", "$first == $second" to "false", "$second == $first" to "false",
+				"$first != $first" to "false", "$first != $second" to "true",
+			)
+		}
+		assertPrinted(
+			"val ab = \"ab\"\nval d = 0.1d\nval f = 0.1\nval big = 16777217\n",
+			// 別々に作った文字列も、内容で比べる。
+			"\"a\" + \"b\" == ab" to "true",
+			"d == 0.1" to "true",
+			"0.1 == d" to "true",
+			"d == f" to "false",
+			"big == 16777216.0" to "true",
+			"big == 16777216.0d" to "false",
+			"0.0 == -0.0" to "true",
+			"-0.0d < 0.0d" to "false",
+			"(1b == 1b) == true" to "true",
+		)
+	}
+
+	@Test
+	fun `NaN との比較は、!= だけが true になる`() {
+		val prelude = "val f = 0.0 / 0.0\nval d = 0.0d / 0.0d\nval inf = 1.0 / 0.0\n"
+		for ((left, right) in listOf("f" to "f", "f" to "1", "1.0" to "f", "d" to "d", "d" to "1.0", "2" to "d", "f" to "d", "f" to "inf")) {
+			assertPrinted(
+				prelude,
+				"$left == $right" to "false", "$left != $right" to "true",
+				"$left < $right" to "false", "$left <= $right" to "false",
+				"$left > $right" to "false", "$left >= $right" to "false",
+				"!($left < $right)" to "true",
+			)
+		}
+	}
+
+	@Test
+	fun `bool の否定、かつ、またはを計算する`() = assertPrinted(
+		"!true" to "false", "!false" to "true", "!!true" to "true",
+		"true && true" to "true", "true && false" to "false", "false && true" to "false", "false && false" to "false",
+		"true || true" to "true", "true || false" to "true", "false || true" to "true", "false || false" to "false",
+	)
+
+	@Test
+	fun `&& と 二重の縦線は、必要なときだけ右側を計算する`() {
+		assertPrinted(
+			"var n = 0\n",
+			"false && 1 / 0 == 0" to "false",
+			"true || 1 / 0 == 0" to "true",
+			"false && 1 / 0 == 0 || true" to "true",
+			"(true || 1 / 0 == 0) && (false || true)" to "true",
+			"false && ++n == 1" to "false",
+			"n" to "0",
+			"true && ++n == 1" to "true",
+			"false || ++n == 2" to "true",
+			"true || ++n == 3" to "true",
+			"n" to "2",
+		)
+		for (expression in listOf("true && 1 / 0 == 0", "false || 1 / 0 == 0")) {
+			val kit = ScriptTestKit()
+			kit.load("\$ $expression")
+			assertFailsWith<McvmRuntimeException>(expression) { kit.run() }
+		}
+	}
+
+	@Test
+	fun `比較、論理演算、代入の優先順位と結合性に従って計算する`() {
+		assertPrinted(
+			"var x = 1\nvar y = 2\nvar b = false\n",
+			"1 | 2 < 4" to "true",
+			"6 & 3 == 2" to "true",
+			"1 + 1 == 2" to "true",
+			"x < y == y > x" to "true",
+			"!b == true" to "true",
+			"!b && b" to "false",
+			"true || true && false" to "true",
+			"false && false || true" to "true",
+			"false == false && true" to "true",
+			"(b = x == 1 || false)" to "true",
+			"b" to "true",
+			"x+++y" to "3",
+			"x---y" to "0",
+			"-x++" to "-1",
+			"x" to "2",
+			"- -x" to "2",
+			"-++x" to "-3",
+			"~x++" to "-4",
+			"~x**2" to "25",
+			"--x ** 2" to "9",
+			"x++ ** 2" to "9",
+			"2 ** --x" to "8",
+			"(int) x++ * 2" to "6",
+			"x - --x" to "1",
+			"(x=-1)" to "-1",
+			"(x) - 1" to "-2",
+		)
+	}
+
+	@Test
+	fun `続けて書いた比較をエラーにする`() {
+		val errors = mapOf(
+			"1 < 2 < 3" to "<", "1 < 2 >= 3" to ">=", "1 == 1 == true" to "==", "1 != 2 == true" to "==",
+			"1 == 2 < 3 != true" to "!=", "true && 1 > 2 <= 3" to "<=",
+		)
+		for ((expression, operator) in errors) {
+			assertErrors("\$ $expression", error(1, ErrorKind.CHAINED_COMPARISON, operator))
+		}
+		assertPrinted("(1 < 2) == true" to "true", "true == (1 == 1)" to "true", "1 < 2 && 2 < 3" to "true")
+	}
+
+	@Test
+	fun `代入した値を、式の値として使う`() = assertPrinted(
+		"var x = 0\nvar y = 0\nvar l = 0l\nvar f = 0.0\nvar d = 0d\nvar s = \"\"\nvar b = false\nvar c = 'a'\n",
+		"(x = 5)" to "5",
+		"(x = y = 3) + x + y" to "9",
+		"(l = 4l)" to "4",
+		"(d = f = 0.1)" to "0.10000000149011612",
+		"(d = 0.1)" to "0.1",
+		"(f = 2)" to "2.0",
+		"(s = \"a\") + s" to "aa",
+		"(b = true)" to "true",
+		"(c = 'b')" to "b",
+		"(x) = 8" to "8",
+		"x" to "8",
+		"x += y += 2" to "13",
+		"y" to "5",
+	)
+
+	@Test
+	fun `複合代入を、すべての演算子で計算する`() {
+		assertPrinted(
+			"var x = 7\n",
+			"x += 5" to "12", "x -= 2" to "10", "x *= 3" to "30", "x /= 4" to "7", "x %= 4" to "3", "x **= 3" to "27",
+			"x &= 26" to "26", "x |= 5" to "31", "x ^= 16" to "15", "x <<= 2" to "60", "x >>= 1" to "30",
+			"(x = -1)" to "-1", "x >>>= 28" to "15", "x -= 1 + 2" to "12", "x" to "12",
+		)
+		assertPrinted(
+			"var b = 127b\nvar t = 1s\nvar l = 1l\nvar f = 0.5\nvar d = 0.5d\nvar s = \"a\"\nval i = 2\n",
+			"b += 1b" to "-128", "b >>>= 7" to "1", "b <<= i" to "4", "t -= 2s" to "-1", "l <<= 40" to "1099511627776",
+			"l += 1l" to "1099511627777",
+			"f += 1" to "1.5", "f *= i" to "3.0", "d += i" to "2.5", "d += f" to "5.5", "(d = 0)" to "0.0",
+			"d += 0.1" to "0.1", "d -= -0.1" to "0.2", "s += \"b\"" to "ab", "s += s" to "abab",
+		)
+	}
+
+	@Test
+	fun `自動で変換できない複合代入をエラーにする`() {
+		val mismatches = mapOf(
+			"i += 1.0" to listOf("int", "float"), "i *= 1d" to listOf("int", "double"), "f += 0.1d" to listOf("float", "double"),
+		)
+		val operands = mapOf(
+			"b += 1" to listOf("+", "byte", "int"), "l -= 1" to listOf("-", "long", "int"), "i <<= 1l" to listOf("<<", "int", "long"),
+			"f &= 1" to listOf("&", "float", "int"), "s += 1" to listOf("+", "string", "int"), "s -= \"a\"" to listOf("-", "string", "string"),
+			"o &= true" to listOf("&", "bool", "bool"), "c += 'a'" to listOf("+", "char", "char"),
+		)
+		val prelude = "var i = 1;var b = 1b;var l = 1l;var f = 1.0;var s = \"\";var o = true;var c = 'a';".replace(';', '\n')
+
+		for ((assignment, types) in mismatches) {
+			assertErrors("$prelude\$ $assignment", error(8, ErrorKind.TYPE_MISMATCH, *types.toTypedArray()))
+		}
+		for ((assignment, args) in operands) {
+			assertErrors("$prelude\$ $assignment", error(8, ErrorKind.INVALID_OPERANDS, *args.toTypedArray()))
+		}
+		assertErrors("${prelude}val x: bool = i = 1", error(8, ErrorKind.TYPE_MISMATCH, "bool", "int"))
+		assertErrors("$prelude\$ i = 3000000000", error(8, ErrorKind.NUMBER_OUT_OF_RANGE, "3000000000", "int"))
+		assertErrors("$prelude\$ i += print(1)", error(8, ErrorKind.NO_RETURN_VALUE))
+	}
+
+	@Test
+	fun `すべての数値型の変数を増減し、前置と後置の値を返す`() {
+		val ranges = listOf(
+			listOf("127b", "127", "-128"), listOf("32767s", "32767", "-32768"),
+			listOf("2147483647", "2147483647", "-2147483648"),
+			listOf("9223372036854775807l", "9223372036854775807", "-9223372036854775808"),
+			listOf("0.5", "0.5", "1.5"), listOf("-0.25d", "-0.25", "0.75"),
+		)
+		for ((value, before, after) in ranges) {
+			assertPrinted("var x = $value\n", "x++" to before, "x" to after)
+			assertPrinted("var x = $value\n", "++x" to after, "x" to after)
+			assertPrinted("var x = $value\n\$ x++\n", "x--" to after, "x" to before)
+			assertPrinted("var x = $value\n\$ ++x\n", "--x" to before, "x" to before, "(x)++" to before)
+		}
+	}
+
+	@Test
+	fun `増減できない値をエラーにする`() {
+		for ((type, value) in mapOf("bool" to "true", "char" to "'a'", "string" to "\"\"")) {
+			assertErrors("var x = $value\n\$ x++\n\$ --x", error(2, ErrorKind.INVALID_OPERAND, "++", type), error(3, ErrorKind.INVALID_OPERAND, "--", type))
+		}
+		assertErrors(
+			"val x = 1\n\$ x++\n\$ --x\n\$ x += 1\n\$ print(1 + (x = 2))\n\$ y++\n\$ y += z",
+			error(2, ErrorKind.READ_ONLY_VARIABLE, "x"),
+			error(3, ErrorKind.READ_ONLY_VARIABLE, "x"),
+			error(4, ErrorKind.READ_ONLY_VARIABLE, "x"),
+			error(5, ErrorKind.READ_ONLY_VARIABLE, "x"),
+			error(6, ErrorKind.UNKNOWN_VARIABLE, "y"),
+			error(7, ErrorKind.UNKNOWN_VARIABLE, "y"),
+			error(7, ErrorKind.UNKNOWN_VARIABLE, "z"),
+		)
+		assertErrors("var x = 1 2\n\$ x++\n\$ x += \"a\"\n\$ x && !x < 1", error(1, ErrorKind.UNEXPECTED_TOKEN, "2"))
+	}
+
+	@Test
+	fun `変数以外への代入と増減を、専用のエラーにする`() {
+		val errors = mapOf(
+			"1 = 2" to "=", "1 += 2" to "+=", "f() = 1" to "=", "x + 1 = 2" to "=", "-x = 1" to "=", "(int) x = 1" to "=",
+			"\"a\" = 1" to "=", "x == 1 = true" to "=", "true || b = true" to "=", "!b = true" to "=", "(x = 1) = 2" to "=", "true >>>= 1" to ">>>=",
+			"1++" to "++", "--1" to "--", "f()--" to "--", "x++++" to "++", "++x++" to "++", "++-x" to "++", "++x = 1" to "=",
+			"-5++" to "++", "(x + 1)++" to "++", "++(int) x" to "++",
+		)
+		for ((expression, operator) in errors) {
+			assertErrors("var x = 1\nvar b = true\n\$ $expression", error(3, ErrorKind.INVALID_ASSIGNMENT_TARGET, operator))
+		}
+	}
+
+	@Test
+	fun `代入と増減を含む式も、左から順に計算する`() = assertPrinted(
+		"var x = 1\nvar l = 1l\nvar s = \"a\"\n",
+		"x + (x = 5)" to "6",
+		"(x = 2) * x + x++" to "6",
+		"(x = x++ + ++x)" to "8",
+		"x" to "8",
+		"x += (x = 5)" to "13",
+		"(x = x++)" to "13",
+		"x" to "13",
+		"x++ == x" to "false",
+		"l + (l = 5l) + l" to "11",
+		"l += l++ + l" to "16",
+		"s + (s = \"b\") + s" to "abb",
+		"s += (s = \"c\")" to "bc",
+	)
+
+	@Test
+	fun `閉じた括弧の中で改行した代入の間違いを、その行のエラーにする`() = assertErrors(
+		"val x = 1\n\$ (\n\tx\n\t+= 1)\n\$ (1\n\t= 2)\n\$ (1 < 2\n\t< 3)\n\$ (1 +\n\ty++)",
+		error(3, ErrorKind.READ_ONLY_VARIABLE, "x"),
+		error(6, ErrorKind.INVALID_ASSIGNMENT_TARGET, "="),
+		error(8, ErrorKind.CHAINED_COMPARISON, "<"),
+		error(10, ErrorKind.UNKNOWN_VARIABLE, "y"),
+	)
+
+	@Test
+	fun `代入と増減の値を捨てても、スタックに残らない`() {
+		val statements = listOf(
+			"i = 1", "l = 2l", "s = \"b\"", "i += 1", "i++", "--l", "d++", "d -= 1", "s += \"\"", "i = i = 1",
+			"1 + (i = 1)", "(l = 1l) + l++", "(s = \"c\") + s", "i == 0 && i++ == 0",
+		)
+		for (statement in statements) {
+			val kit = ScriptTestKit()
+			kit.load("var i = 0\nvar l = 0l\nvar d = 0d\nvar s = \"a\"\n" + "\$ $statement\n".repeat(1100) + "\$ print(1)")
+
+			kit.run()
+
+			assertEquals(listOf("1"), kit.printed, statement)
 		}
 	}
 

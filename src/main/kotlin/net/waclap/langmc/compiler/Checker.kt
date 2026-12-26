@@ -24,7 +24,6 @@ internal class Checker(private val source: SourceFile) {
 			for (name in statement.names) addUnknownVariable(name)
 			null
 		}
-		is Statement.Assign -> checkAssign(statement)
 	}
 
 	private fun checkDeclare(statement: Statement.Declare): CheckedStatement? {
@@ -37,21 +36,12 @@ internal class Checker(private val source: SourceFile) {
 		}
 		val variable = locals.add(statement.type ?: value.type, statement.isReadOnly)
 		variables[name] = variable
-		return CheckedStatement.Assign(statement.line, variable, value)
+		return CheckedStatement.Evaluate(statement.line, CheckedExpression.Assign(statement.line, variable, value))
 	}
 
 	/** 宣言に間違いがある変数を、どの型としても読み書きできるようにする。 */
 	private fun addUnknownVariable(name: String) {
 		variables[name] = locals.add(Type.UNKNOWN, isReadOnly = false)
-	}
-
-	private fun checkAssign(statement: Statement.Assign): CheckedStatement? {
-		val variable = findVariable(statement.line, statement.name)
-		val value = checkValue(statement.value, variable?.type)
-		if (variable == null) return null
-
-		if (variable.isReadOnly) report(statement.line, ErrorKind.READ_ONLY_VARIABLE, statement.name)
-		return CheckedStatement.Assign(statement.line, variable, value)
 	}
 
 	private fun findVariable(line: Int, name: String): LocalVariable? {
@@ -77,6 +67,8 @@ internal class Checker(private val source: SourceFile) {
 		is Expression.Unary -> checkUnary(expression, required)
 		is Expression.Binary -> checkBinary(expression)
 		is Expression.Cast -> checkCast(expression)
+		is Expression.Assign -> checkAssign(expression)
+		is Expression.Increment -> checkIncrement(expression)
 	}
 
 	/** 値のある式を調べる。[required] があれば、その型の値にする。 */
@@ -104,11 +96,10 @@ internal class Checker(private val source: SourceFile) {
 
 	private fun checkUnary(unary: Expression.Unary, required: Type?): CheckedExpression {
 		val operator = unary.operator
-		val isComplement = operator == UnaryOperator.COMPLEMENT
-		val value = checkOperand(unary.value, required.takeUnless { isComplement })
+		val value = checkOperand(unary.value, required.takeIf { operator.isSign })
 		return when {
 			value.type == Type.UNKNOWN -> CheckedExpression.Invalid(unary.line)
-			if (isComplement) !value.type.isInteger else !value.type.isNumber ->
+			!operator.accepts(value.type) ->
 				invalid(unary.line, ErrorKind.INVALID_OPERAND, operator.symbol, value.type.sourceName)
 			operator == UnaryOperator.PLUS -> value
 			else -> CheckedExpression.Unary(unary.line, operator, value)
@@ -165,6 +156,34 @@ internal class Checker(private val source: SourceFile) {
 		}
 	}
 
+	private fun checkAssign(assign: Expression.Assign): CheckedExpression {
+		val target = assign.target
+		val variable = findVariable(target.line, target.name)
+		if (variable == null) {
+			checkValue(assign.value)
+			return CheckedExpression.Invalid(assign.line)
+		}
+
+		if (variable.isReadOnly) report(target.line, ErrorKind.READ_ONLY_VARIABLE, target.name)
+		val value = assign.operator?.let { Expression.Binary(assign.line, it, target, assign.value) } ?: assign.value
+		return CheckedExpression.Assign(assign.line, variable, checkValue(value, variable.type))
+	}
+
+	private fun checkIncrement(increment: Expression.Increment): CheckedExpression {
+		val line = increment.line
+		val target = increment.target
+		val operator = increment.operator
+		val variable = findVariable(target.line, target.name) ?: return CheckedExpression.Invalid(line)
+		val type = variable.type
+		if (type == Type.UNKNOWN) return CheckedExpression.Invalid(line)
+		if (!type.isNumber) return invalid(line, ErrorKind.INVALID_OPERAND, operator.symbol.repeat(2), type.sourceName)
+
+		if (variable.isReadOnly) report(target.line, ErrorKind.READ_ONLY_VARIABLE, target.name)
+		val one = CheckedExpression.Constant(line, type, parseNumber("1", type) ?: return CheckedExpression.Invalid(line))
+		val value = CheckedExpression.Binary(line, operator, CheckedExpression.Variable(line, variable), one)
+		return CheckedExpression.Assign(line, variable, value, increment.isPostfix)
+	}
+
 	private fun checkCall(call: Expression.Call): CheckedExpression {
 		val arguments = call.arguments.map { checkValue(it) }
 		return when (call.name) {
@@ -206,9 +225,18 @@ private val Expression.NumberLiteral.defaultType: Type
 private val Expression.literalType: Type?
 	get() = when (this) {
 		is Expression.NumberLiteral -> defaultType
-		is Expression.Unary -> if (operator == UnaryOperator.COMPLEMENT) null else value.literalType
+		is Expression.Unary -> if (operator.isSign) value.literalType else null
 		else -> null
 	}
+
+private val UnaryOperator.isSign: Boolean
+	get() = this == UnaryOperator.NEGATE || this == UnaryOperator.PLUS
+
+private fun UnaryOperator.accepts(type: Type): Boolean = when (this) {
+	UnaryOperator.NOT -> type == Type.BOOL
+	UnaryOperator.COMPLEMENT -> type.isInteger
+	UnaryOperator.NEGATE, UnaryOperator.PLUS -> type.isNumber
+}
 
 private val BinaryOperator.isShift: Boolean
 	get() = when (this) {
@@ -216,11 +244,19 @@ private val BinaryOperator.isShift: Boolean
 		else -> false
 	}
 
-/** 結果が [type] になる計算ができるか。 */
-private fun BinaryOperator.accepts(type: Type): Boolean = when {
-	this == BinaryOperator.ADD && type == Type.STRING -> true
-	isShift || this == BinaryOperator.AND || this == BinaryOperator.XOR || this == BinaryOperator.OR -> type.isInteger
-	else -> type.isNumber
+/** 自動変換で両側を [type] に揃えた後、計算できるか。シフトでは、[type] は左側の型。 */
+private fun BinaryOperator.accepts(type: Type): Boolean = when (this) {
+	BinaryOperator.ADD -> type.isNumber || type == Type.STRING
+	BinaryOperator.SUBTRACT, BinaryOperator.MULTIPLY, BinaryOperator.DIVIDE, BinaryOperator.REMAINDER,
+	BinaryOperator.POWER,
+	-> type.isNumber
+	BinaryOperator.SHIFT_LEFT, BinaryOperator.SHIFT_RIGHT, BinaryOperator.UNSIGNED_SHIFT_RIGHT,
+	BinaryOperator.AND, BinaryOperator.XOR, BinaryOperator.OR,
+	-> type.isInteger
+	BinaryOperator.EQUAL, BinaryOperator.NOT_EQUAL -> true
+	BinaryOperator.LESS, BinaryOperator.LESS_OR_EQUAL, BinaryOperator.GREATER, BinaryOperator.GREATER_OR_EQUAL,
+	-> type.isNumber || type == Type.CHAR
+	BinaryOperator.LOGICAL_AND, BinaryOperator.LOGICAL_OR -> type == Type.BOOL
 }
 
 /** 互いにキャストできる型か。 */

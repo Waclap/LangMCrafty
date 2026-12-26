@@ -237,16 +237,14 @@ class VariableTest {
 			"val l2 = null" to "null",
 			"val m = this" to "this",
 			"val n = (Player) 1" to "(Player)",
-			"val o = p = 1" to "=",
 			"val q = if (true) 1 else 2" to "if",
-			"\$ r += 1" to "+=",
-			"\$ r = r = 1" to "=",
+			// 名前付き引数。
 			"\$ print(r = 1)" to "=",
-			"\$ (r = 1)" to "=",
-			"\$ r == 1" to "==",
 			"\$ r === 1" to "===",
-			"\$ r++" to "++",
 			"\$ r.x = 1" to ".",
+			"\$ ++r.x" to ".",
+			"\$ r[0]++" to "[",
+			"\$ this.x += 1" to "this",
 		)
 
 		assertErrors(

@@ -28,12 +28,15 @@ private fun FrameImage.appendStatement(statement: CheckedStatement) {
 			appendIndex(addStringPool(statement.command))
 		}
 		is CheckedStatement.Evaluate -> {
-			appendExpression(statement.expression)
-			appendDrop(statement.expression.type)
-		}
-		is CheckedStatement.Assign -> {
-			appendExpression(statement.value)
-			appendStore(statement.variable)
+			val expression = statement.expression
+			if (expression is CheckedExpression.Assign) {
+				// 値を使わないので、スタックに残さない。
+				appendExpression(expression.value)
+				appendStore(expression.variable)
+			} else {
+				appendExpression(expression)
+				appendDrop(expression.type)
+			}
 		}
 	}
 }
@@ -51,11 +54,12 @@ private fun FrameImage.appendExpression(expression: CheckedExpression) {
 			appendExpression(expression.value)
 			appendUnary(expression.operator, expression.type)
 		}
-		is CheckedExpression.Binary -> {
-			appendExpression(expression.left)
-			if (expression.operator == BinaryOperator.UNSIGNED_SHIFT_RIGHT) appendUnsigned(expression.type)
-			appendExpression(expression.right)
-			appendBinary(expression.operator, expression.type)
+		is CheckedExpression.Binary -> appendBinary(expression)
+		is CheckedExpression.Assign -> {
+			if (expression.isPostfix) appendLoad(expression.variable)
+			appendExpression(expression.value)
+			if (!expression.isPostfix) appendDuplicate(expression.type)
+			appendStore(expression.variable)
 		}
 		is CheckedExpression.ToText -> {
 			appendExpression(expression.value)
@@ -131,14 +135,66 @@ private fun FrameImage.appendUnary(operator: UnaryOperator, type: Type) {
 		when (operator) {
 			UnaryOperator.NEGATE -> type.select(I.INEG, I.LNEG, I.FNEG, I.DNEG)
 			UnaryOperator.COMPLEMENT -> if (type == Type.LONG) I.LINV else I.IINV
+			// 0 なら 1、それ以外なら 0 にする。
+			UnaryOperator.NOT -> I.FE
 			UnaryOperator.PLUS -> error("$operator has no instruction")
 		},
 	)
 	appendNarrow(type)
 }
 
+private fun FrameImage.appendBinary(binary: CheckedExpression.Binary) {
+	val operator = binary.operator
+	val type = binary.left.type
+	appendExpression(binary.left)
+	when {
+		operator == BinaryOperator.LOGICAL_AND -> appendSelect({ appendExpression(binary.right) }, { appendInt(0) })
+		operator == BinaryOperator.LOGICAL_OR -> appendSelect({ appendInt(1) }, { appendExpression(binary.right) })
+		operator.isComparison -> {
+			appendExpression(binary.right)
+			appendComparison(operator, type)
+		}
+		else -> {
+			if (operator == BinaryOperator.UNSIGNED_SHIFT_RIGHT) appendUnsigned(type)
+			appendExpression(binary.right)
+			appendArithmetic(operator, type)
+		}
+	}
+}
+
+/** スタックの一番上にある `bool` の値を取り出し、true なら [whenTrue]、false なら [whenFalse] だけを実行する。 */
+private fun FrameImage.appendSelect(whenTrue: () -> Unit, whenFalse: () -> Unit) {
+	val otherwise = createAnchor()
+	val end = createAnchor()
+	append(I.SETF, I.JEL)
+	appendIndex(otherwise)
+	whenTrue()
+	append(I.JMP)
+	appendIndex(end)
+	placeAnchor(otherwise)
+	whenFalse()
+	placeAnchor(end)
+}
+
+/** スタックの上にある、[type] の 2 つの値を比べ、結果の `bool` の値に置き換える。 */
+private fun FrameImage.appendComparison(operator: BinaryOperator, type: Type) {
+	append(if (type == Type.STRING) I.TCMP else type.select(I.ICMP, I.LCMP, I.FCMP, I.DCMP))
+	// どちらかが NaN なら、FNE だけが true になる。
+	append(
+		when (operator) {
+			BinaryOperator.LESS -> I.FL
+			BinaryOperator.LESS_OR_EQUAL -> I.FLE
+			BinaryOperator.GREATER -> I.FG
+			BinaryOperator.GREATER_OR_EQUAL -> I.FGE
+			BinaryOperator.EQUAL -> I.FE
+			BinaryOperator.NOT_EQUAL -> I.FNE
+			else -> error("$operator is not a comparison")
+		},
+	)
+}
+
 /** スタックの上にある 2 つの値を計算し、[type] の値に置き換える。 */
-private fun FrameImage.appendBinary(operator: BinaryOperator, type: Type) {
+private fun FrameImage.appendArithmetic(operator: BinaryOperator, type: Type) {
 	val isLong = type == Type.LONG
 	val instruction = when (operator) {
 		BinaryOperator.ADD ->
@@ -155,6 +211,7 @@ private fun FrameImage.appendBinary(operator: BinaryOperator, type: Type) {
 		BinaryOperator.AND -> if (isLong) I.LAND else I.IAND
 		BinaryOperator.XOR -> if (isLong) I.LXOR else I.IXOR
 		BinaryOperator.OR -> if (isLong) I.LOR else I.IOR
+		else -> error("$operator is not arithmetic")
 	}
 	if (instruction != null) {
 		append(instruction)
@@ -215,18 +272,7 @@ private fun FrameImage.appendConvert(from: Type, to: Type) {
 /** スタックの一番上にある [type] の値を、文字列に置き換える。 */
 private fun FrameImage.appendToText(type: Type) {
 	when (type) {
-		Type.BOOL -> {
-			val otherwise = createAnchor()
-			val end = createAnchor()
-			append(I.SETF, I.JEL)
-			appendIndex(otherwise)
-			appendString("true")
-			append(I.JMP)
-			appendIndex(end)
-			placeAnchor(otherwise)
-			appendString("false")
-			placeAnchor(end)
-		}
+		Type.BOOL -> appendSelect({ appendString("true") }, { appendString("false") })
 		Type.CHAR -> append(I.C2T)
 		Type.BYTE, Type.SHORT, Type.INT -> append(I.I2T)
 		Type.LONG -> append(I.L2T)
@@ -234,6 +280,17 @@ private fun FrameImage.appendToText(type: Type) {
 		Type.STRING -> {}
 		Type.NONE, Type.UNKNOWN -> error("$type has no value")
 	}
+}
+
+/** スタックの一番上にある [type] の値を、もう 1 つ積む。 */
+private fun FrameImage.appendDuplicate(type: Type) {
+	append(
+		when (type) {
+			Type.LONG, Type.DOUBLE -> I.DUP_L
+			Type.STRING -> I.DUP_T
+			else -> I.DUP_I
+		},
+	)
 }
 
 private fun FrameImage.appendDrop(type: Type) {

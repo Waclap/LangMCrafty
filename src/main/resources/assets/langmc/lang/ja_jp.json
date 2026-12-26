@@ -20,10 +20,12 @@
   "langmc.error.type_mismatch": "型が違います。`%s` が必要ですが、`%s` です",
   "langmc.error.invalid_operand": "`%s` は、`%s` の値には使えません",
   "langmc.error.invalid_operands": "`%s` は、`%s` と `%s` の値には使えません。数値の型が違う場合は、片方をキャストしてください",
+  "langmc.error.chained_comparison": "比較を続けて `%s` を書けません。括弧で囲むか、`&&` でつないでください",
   "langmc.error.invalid_cast": "`%s` は、`%s` にキャストできません",
   "langmc.error.invalid_name": "`%s` は、名前に使えません",
   "langmc.error.unknown_variable": "ここで使える変数 `%s` がありません。この行より前の、同じブロックか外側のブロックで宣言してください",
   "langmc.error.duplicate_variable": "変数 `%s` は、すでに宣言されています。別の名前にしてください",
   "langmc.error.read_only_variable": "`%s` は `val` で宣言されているため、代入できません。値を変える場合は `var` で宣言してください",
+  "langmc.error.invalid_assignment_target": "`%s` で値を変えられるのは、変数だけです",
   "langmc.error.missing_type_and_value": "`%s` の宣言には、型か初期値が必要です"
 }
