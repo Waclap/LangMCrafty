@@ -206,6 +206,118 @@ class ScriptHeaderTest {
 		assertErrors("my-pack.1st", "", error(1, ErrorKind.INVALID_SCRIPT_NAME, "my-pack"), error(1, ErrorKind.INVALID_SCRIPT_NAME, "1st"))
 	}
 
+	@Test
+	fun `6 つの型の引数を受け取り、トップレベルのコードで使う`() {
+		val kit = ScriptTestKit()
+		kit.load(
+			"""
+			# 引数
+			args: (
+			    a: string, b: int, // 2 つ
+			    c: long, d: float, e: double, f: bool
+			)
+			say §a §b §c §d §e §f
+			if f:
+			    § print("§a§{b + 1}")
+			return b
+			""".trimIndent().withDollars(),
+		)
+
+		assertEquals(-3, kit.run("x y", -3, 1L shl 40, 1.5f, 0.1, true))
+		assertEquals(0, kit.run("", 0, 0L, 0f, 0.0, false))
+
+		assertEquals(listOf("say x y -3 1099511627776 1.5 0.1 true", "say  0 0 0.0 0.0 false"), kit.commands)
+		assertEquals(listOf("x y-2"), kit.printed)
+	}
+
+	@Test
+	fun `package と import の後に args を書ける`() {
+		val kit = ScriptTestKit()
+		val source = "# a\npackage a\n\n# b\nargs: (x: int)\nsay §x".withDollars()
+		assertEquals(CompileResult.Success, kit.compile(SourceFile("a.Hello", "Test.lmc", source)))
+
+		assertErrors("Hello", "import a.B\nargs: (x: int)\n§ x", error(1, ErrorKind.UNSUPPORTED_LINE, "import"))
+		ScriptTestKit().load("args: ()\nsay a")
+	}
+
+	@Test
+	fun `構文解析の結果から、引数の名前、型、デフォルト値の有無を取り出す`() {
+		fun parameters(source: String) = ScriptTestKit().compiler
+			.parse(SourceFile("Hello", "Test.lmc", source))
+			.parameters.map { Triple(it.name, it.type, it.hasDefault) }
+
+		assertEquals(
+			listOf(Triple("name", Type.STRING, false), Triple("size", Type.INT, true), Triple("on", Type.BOOL, true)),
+			parameters("args: (name: string, size: int = 1, on: bool = true)\n§ x\n§ 1 2"),
+		)
+		for (source in listOf("", "args: ()", "args: (a: int", "args: (a: int, b: char)", "say a\nargs: (a: int)")) {
+			assertEquals(emptyList(), parameters(source), source)
+		}
+	}
+
+	@Test
+	fun `args に使えない型をエラーにし、残りの引数も調べる`() {
+		for (type in listOf("char", "byte", "short", "Entity", "Vec3", "Entity[]", "int[]", "int?", "string[][]", "List<int>")) {
+			assertErrors("Hello", "args: (a: $type, b: int)\n§ a + b\nfun f():\n    § a", error(1, ErrorKind.UNSUPPORTED_ARGS_TYPE, type))
+		}
+		assertErrors(
+			"Hello", "args: (\n    a: char = 'x',\n    b: int,\n    c: Entity\n)",
+			error(2, ErrorKind.UNSUPPORTED_ARGS_TYPE, "char"), error(4, ErrorKind.UNSUPPORTED_ARGS_TYPE, "Entity"),
+		)
+	}
+
+	@Test
+	fun `args の位置の間違いと重複をエラーにし、引数を使う行にはエラーを追加しない`() {
+		assertErrors("Hello", "say a\nargs: (x: int)\n§ x + 1", error(2, ErrorKind.MISPLACED_HEADER, "args"))
+		assertErrors("Hello", "fun f():\n    § x\nargs: (x: int)", error(3, ErrorKind.MISPLACED_HEADER, "args"))
+		assertErrors("Hello", "if true:\n    args: (x: int)\n    § x", error(2, ErrorKind.MISPLACED_HEADER, "args"))
+		assertErrors("Hello", "say a\nimport a.B\nargs: (x: int)", error(2, ErrorKind.UNSUPPORTED_LINE, "import"), error(3, ErrorKind.MISPLACED_HEADER, "args"))
+		assertErrors("Hello", "args: (x: int)\nargs: (y: int, x: string)\n§ x + y", error(2, ErrorKind.DUPLICATE_HEADER, "args"))
+		assertErrors("Hello", "say a\nargs: (x: int)\nargs: (x: int)", error(2, ErrorKind.MISPLACED_HEADER, "args"), error(3, ErrorKind.DUPLICATE_HEADER, "args"))
+		assertErrors("a.Hello", "args: (x: int)\npackage a", error(2, ErrorKind.MISPLACED_HEADER, "package"))
+	}
+
+	@Test
+	fun `args の構文の間違いを、引数を使う行にエラーを追加せずに報告する`() {
+		val errors = mapOf(
+			"args(x: int)" to error(1, ErrorKind.UNEXPECTED_TOKEN, "("),
+			"args: x: int" to error(1, ErrorKind.UNEXPECTED_TOKEN, "x"),
+			"args: (x)" to error(1, ErrorKind.UNEXPECTED_TOKEN, ")"),
+			"args: (x: int,)" to error(1, ErrorKind.UNEXPECTED_TOKEN, ")"),
+			"args: (x: int) a" to error(1, ErrorKind.UNEXPECTED_TOKEN, "a"),
+			"args: (x: 1)" to error(1, ErrorKind.UNEXPECTED_TOKEN, "1"),
+			"args: (x: int" to error(1, ErrorKind.UNCLOSED_BRACKET, "("),
+			"args:" to error(1, ErrorKind.UNEXPECTED_END),
+			"args: (x: int, if: int)" to error(1, ErrorKind.INVALID_NAME, "if"),
+		)
+		for ((header, expected) in errors) {
+			// 名前を読み取れない書き方では、引数を使わない。
+			val use = if ("(" in header) "§ x + 1\n" else ""
+			assertErrors("Hello", "$header\n$use§ 1 2", expected, error(if (use.isEmpty()) 2 else 3, ErrorKind.UNEXPECTED_TOKEN, "2"))
+		}
+	}
+
+	@Test
+	fun `args の引数の名前とデフォルト値に、fun の引数と同じ規則を適用する`() {
+		assertErrors("Hello", "args: (x: int, x: string)\n§ x", error(1, ErrorKind.DUPLICATE_VARIABLE, "x"))
+		assertErrors("Hello", "args: (x: int)\nval x = 1", error(2, ErrorKind.DUPLICATE_VARIABLE, "x"))
+		assertErrors("Hello", "args: (x: int)\nconst x = 1", error(2, ErrorKind.DUPLICATE_VARIABLE, "x"))
+		assertErrors("Hello", "args: (\nx: int = 1,\ny: int)", error(3, ErrorKind.MISSING_DEFAULT_VALUE, "y"))
+		assertErrors("Hello", "args: (x: int = 1l,\ny: string = 2)", error(1, ErrorKind.TYPE_MISMATCH, "int", "long"), error(2, ErrorKind.TYPE_MISMATCH, "string", "int"))
+		assertErrors("Hello", "args: (x: int, y: int = x)", error(1, ErrorKind.PARAMETER_IN_DEFAULT_VALUE, "x"))
+		assertErrors("Hello", "args: (x: int = later)\nvar later = 1", error(1, ErrorKind.TOP_LEVEL_VARIABLE, "later"))
+		ScriptTestKit().load("args: (x: int = LATER + f(), y: double = 1)\nconst LATER = 1\nfun f() -> int:\n    return LATER")
+	}
+
+	@Test
+	fun `args の引数への代入と、fun の中での使用をエラーにする`() = assertErrors(
+		"Hello",
+		"args: (x: int)\n§ x = 1\n§ x++\nfun f():\n    § x\nfun g(x: int):\n    § x",
+		error(2, ErrorKind.PARAMETER_ASSIGNMENT, "x"),
+		error(3, ErrorKind.PARAMETER_ASSIGNMENT, "x"),
+		error(5, ErrorKind.TOP_LEVEL_VARIABLE, "x"),
+	)
+
 	private fun assertErrors(className: String, source: String, vararg expected: CompileError) =
 		assertEquals(expected.toList(), ScriptTestKit().compileErrors(source.withDollars(), className), "$className: $source")
 

@@ -27,9 +27,15 @@ class ParsedScript internal constructor(
 	internal val script: Script,
 	internal val errors: List<CompileError>,
 ) {
+	/** `args` の引数。`args` が無いか、読み取れなければ空。 */
+	val parameters: List<ScriptParameter> = script.parameters.map { ScriptParameter(it.name, it.type, it.default != null) }
+
 	val hasErrors: Boolean
 		get() = errors.isNotEmpty()
 }
+
+/** スクリプトを実行するときに値を渡す引数。 */
+class ScriptParameter(val name: String, val type: Type, val hasDefault: Boolean)
 
 /**
  * コンパイルと実行に必要で、Minecraft が無いとできない処理。
@@ -127,7 +133,8 @@ enum class ErrorKind {
 	UNEXPECTED_PACKAGE,
 	MISSING_PACKAGE,
 	MISPLACED_HEADER,
-	DUPLICATE_HEADER;
+	DUPLICATE_HEADER,
+	UNSUPPORTED_ARGS_TYPE;
 
 	val translationKey: String = "langmc.error.${name.lowercase()}"
 }
@@ -165,7 +172,7 @@ class Compiler(private val vm: Mcvm, private val host: CompilerHost) {
 	}
 
 	/**
-	 * [script] を、トップレベルのコードを `main()I` に持つクラスとして登録する。
+	 * [script] を、トップレベルのコードを `main(<args の型>)I` に持つクラスとして登録する。
 	 *
 	 * ソースに間違いがあるときは、何も登録せず、構文エラーも含めて返す。
 	 */

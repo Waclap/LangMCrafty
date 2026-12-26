@@ -41,21 +41,25 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	/** 今の行を囲むループ。内側のものほど後に並ぶ。 */
 	private val loops = mutableListOf<Loop>()
 
-	/** 最初の要素は、トップレベルのコードを持つ `main()I`。 */
+	/** 最初の要素は、トップレベルのコードを持つ `main`。 */
 	fun check(script: Script): List<CheckedFunction> {
 		checkPackage(script.packageDeclaration)
 		for (declaration in script.functions) addFunction(declaration)
 
+		val header = FunctionHeader("main", script.parameters, listOf(Type.INT))
+		checkDefaultOrder(header)
+		val function = createFunction(header)
+		parameters = addParameters(header)
 		val statements = script.statements.mapNotNull { checkStatement(it) }
 		AssignmentChecker(::report).checkBlock(statements)
-		val function = Function("main", emptyList(), listOf(Type.INT))
 		// 最後まで進んだときは、値の無い `return` と同じ値を返す。
-		val main = CheckedFunction(1, function, emptyList(), statements + returnDefault(1), locals)
+		val main = CheckedFunction(1, function, parameters, statements + returnDefault(1), locals)
 
 		// トップレベルの定数は、宣言の位置によらず、すべての関数で使える。
 		topLevelVariables = variables
 		val topLevelConstants = constants
-		return listOf(main) + script.functions.flatMap { declaration ->
+		variables = mutableMapOf()
+		return listOf(main) + checkDefaults(header, function) + script.functions.flatMap { declaration ->
 			variables = mutableMapOf()
 			constants = topLevelConstants.toMutableMap()
 			checkFunction(declaration)
@@ -92,13 +96,19 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		} else if (isDuplicate) {
 			report(declaration.line, ErrorKind.DUPLICATE_FUNCTION, name)
 		}
-		val required = header.parameters.dropWhile { it.default == null }.find { it.default == null }
-		if (required != null) report(required.line, ErrorKind.MISSING_DEFAULT_VALUE, required.name)
+		val isOrdered = checkDefaultOrder(header)
 		val hasDuplicateParameter = header.parameters.distinctBy { it.name }.size < header.parameters.size
 		// どの定義や引数のつもりか分からないときは、呼び出しの間違いを報告しない。
 		val isUnknown = isReserved || isDuplicate || Type.UNKNOWN in header.returnTypes ||
-			required != null || hasDuplicateParameter
+			!isOrdered || hasDuplicateParameter
 		functions[name] = if (isUnknown) null else createFunction(header)
+	}
+
+	/** デフォルト値の無い引数が、デフォルト値のある引数より後にあれば、報告して false を返す。 */
+	private fun checkDefaultOrder(header: FunctionHeader): Boolean {
+		val required = header.parameters.dropWhile { it.default == null }.find { it.default == null } ?: return true
+		report(required.line, ErrorKind.MISSING_DEFAULT_VALUE, required.name)
+		return false
 	}
 
 	private fun createFunction(header: FunctionHeader): Function {
@@ -119,14 +129,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		val defaults = checkDefaults(header, checked)
 		function = checked
 		locals = Locals()
-		parameters = header.parameters.map { parameter ->
-			val isDuplicate = parameter.name in variables || parameter.name in constants
-			if (isDuplicate) report(parameter.line, ErrorKind.DUPLICATE_VARIABLE, parameter.name)
-			constants -= parameter.name
-			val variable = locals.add(if (isDuplicate) Type.UNKNOWN else parameter.type, isReadOnly = true)
-			variables[parameter.name] = variable
-			variable
-		}
+		parameters = addParameters(header)
 		val statements = checkBlock(declaration.body)
 		val assignmentChecker = AssignmentChecker(::report)
 		assignmentChecker.checkBlock(statements)
@@ -135,6 +138,16 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			report(declaration.line, ErrorKind.MISSING_RETURN, name)
 		}
 		return defaults + CheckedFunction(declaration.line, checked, parameters, statements, locals)
+	}
+
+	/** [header] の引数を、読み取り専用の変数として使えるようにする。 */
+	private fun addParameters(header: FunctionHeader): List<LocalVariable> = header.parameters.map { parameter ->
+		val isDuplicate = parameter.name in variables || parameter.name in constants
+		if (isDuplicate) report(parameter.line, ErrorKind.DUPLICATE_VARIABLE, parameter.name)
+		constants -= parameter.name
+		val variable = locals.add(if (isDuplicate) Type.UNKNOWN else parameter.type, isReadOnly = true)
+		variables[parameter.name] = variable
+		variable
 	}
 
 	/**

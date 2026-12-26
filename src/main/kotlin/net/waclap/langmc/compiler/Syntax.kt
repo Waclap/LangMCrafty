@@ -3,9 +3,14 @@
 
 package net.waclap.langmc.compiler
 
-/** 1 つのファイル。[statements] は、トップレベルのコード。[packageDeclaration] は、書かれていなければ null。 */
+/**
+ * 1 つのファイル。[statements] は、トップレベルのコード。
+ *
+ * [packageDeclaration] は、書かれていなければ null。[parameters] は `args` の引数で、`args` が無いか、間違いがあれば空。
+ */
 internal class Script(
 	val packageDeclaration: PackageDeclaration?,
+	val parameters: List<Parameter>,
 	val statements: List<Statement>,
 	val functions: List<FunctionDeclaration>,
 )
@@ -34,7 +39,7 @@ internal class FunctionHeader(
 	val otherNames: List<String> = emptyList(),
 )
 
-/** 関数の引数。[default] は、デフォルト値が無ければ null。間違いがあって型を読み取れなければ、[type] は [Type.UNKNOWN]。 */
+/** 関数か `args` の引数。[default] は、デフォルト値が無ければ null。間違いがあって型を読み取れなければ、[type] は [Type.UNKNOWN]。 */
 internal class Parameter(val line: Int, val name: String, val type: Type, val default: Expression?)
 
 /** 呼び出しに書かれた引数。[name] は、名前の指定が無ければ null。[line] は、引数の最初の行。 */

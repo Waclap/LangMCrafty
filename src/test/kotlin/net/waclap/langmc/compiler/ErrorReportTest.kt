@@ -818,6 +818,7 @@ class ErrorReportTest {
 		/** 対応している構文を一通り含み、間違いの無いソース。 */
 		val EVERY_SYNTAX = """
 			# コメント
+			args: (id: string, size: int = 1 + 2) // 引数
 			const NAME = "a§{1 + 2}" /* b
 			*/ + "\u0041\n"
 			val text = ${QUOTES}
