@@ -143,6 +143,36 @@ class ErrorReportTest {
 		assertEquals(ScriptError("MethodNotFoundException", exception.exceptionMessage, null, null), error)
 	}
 
+	@Test
+	fun `例外のオブジェクトが無いときも、VM のメッセージを返す`() {
+		kit.load("say first")
+
+		val exception = assertFailsWith<McvmRuntimeException> { kit.vm.invokeStatic(ScriptTestKit.CLASS_NAME, "main(") }
+		val error = kit.compiler.describe(exception)
+
+		assertNull(exception.exception)
+		assertEquals(ScriptError("McvmRuntimeException", exception.message, null, null), error)
+	}
+
+	@Test
+	fun `コマンドの中で起きた、コマンドの失敗ではない例外は、警告にせず、元の行で止まる`() {
+		val sources = mapOf(
+			"say a\ncrash\nsay b" to 2,
+			"val x = 1\nsay a\ncrash \$x \\\n  \$x\nsay b" to 3,
+			"say a\n\$ print(1 +\nrun(\n\"crash\"))\nsay b" to 3,
+			"say a\n\$ print(1 +\nrunOrThrow(\n\"crash\"))\nsay b" to 3,
+			"say a\n\$ print(\ntest(\n\"crash\"))\nsay b" to 3,
+		)
+		for ((source, line) in sources) {
+			val kit = ScriptTestKit()
+			kit.load(source)
+
+			assertEquals(ScriptError("ArithmeticException", "crashed", "Test.lmc", line), kit.runError(), source)
+			assertEquals(2, kit.commands.size, source)
+			assertEquals(emptyList(), kit.warnings, source)
+		}
+	}
+
 	/** それぞれのソースの実行が、対応する行の例外で止まることを確かめる。 */
 	private fun assertErrorLines(vararg expected: Pair<String, Int>) {
 		for ((source, line) in expected) {

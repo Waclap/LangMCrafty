@@ -22,8 +22,9 @@ internal fun evaluateConstant(expression: CheckedExpression): Any? {
 /** [expression] の中で、実行しないと値が決まらない最初の式。型が不明な式は、間違いを報告済みなので除く。 */
 private fun findNonConstant(expression: CheckedExpression): CheckedExpression? = when (expression) {
 	is CheckedExpression.Constant, is CheckedExpression.Invalid -> null
-	is CheckedExpression.Variable, is CheckedExpression.Assign, is CheckedExpression.Print ->
-		expression.takeIf { it.type != Type.UNKNOWN }
+	is CheckedExpression.Variable, is CheckedExpression.Assign, is CheckedExpression.Run,
+	is CheckedExpression.RunOrThrow, is CheckedExpression.Print,
+	-> expression.takeIf { it.type != Type.UNKNOWN }
 	is CheckedExpression.Unary -> findNonConstant(expression.value)
 	is CheckedExpression.Binary -> findNonConstant(expression.left) ?: findNonConstant(expression.right)
 	is CheckedExpression.Convert -> findNonConstant(expression.value)
@@ -42,8 +43,8 @@ private fun evaluate(expression: CheckedExpression): Any? = when (expression) {
 		if (null in texts) null else texts.joinToString("")
 	}
 	// `findNonConstant` で調べたので、間違いのある式だけが残っている。
-	is CheckedExpression.Variable, is CheckedExpression.Assign, is CheckedExpression.Print,
-	is CheckedExpression.Invalid,
+	is CheckedExpression.Variable, is CheckedExpression.Assign, is CheckedExpression.Run,
+	is CheckedExpression.RunOrThrow, is CheckedExpression.Print, is CheckedExpression.Invalid,
 	-> null
 }
 

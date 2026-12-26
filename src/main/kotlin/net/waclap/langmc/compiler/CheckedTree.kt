@@ -23,6 +23,13 @@ internal class Locals {
 	var stringCount = 0
 		private set
 
+	/**
+	 * 実行する直前のコマンドを置く一時変数。
+	 *
+	 * 入れた値はすぐに読み出すので、`run("${run("a")}")` のような入れ子も含め、関数ごとに 1 つを共用できる。
+	 */
+	val commandText: LocalVariable by lazy { add(Type.STRING, isReadOnly = false) }
+
 	fun add(type: Type, isReadOnly: Boolean): LocalVariable {
 		val holder = when (type) {
 			Type.LONG, Type.DOUBLE -> longCount++
@@ -37,8 +44,12 @@ internal class Locals {
 internal sealed interface CheckedStatement {
 	val line: Int
 
-	/** [command] の型は `string`。 */
-	class Command(override val line: Int, val command: CheckedExpression) : CheckedStatement
+	/** [command] の型は `string`。定数でなければ、値を一時変数 [text] に置いてから実行する。 */
+	class Command(
+		override val line: Int,
+		val command: CheckedExpression,
+		val text: LocalVariable,
+	) : CheckedStatement
 
 	/** 式を実行し、値を捨てる。 */
 	class Evaluate(override val line: Int, val expression: CheckedExpression) : CheckedStatement
@@ -104,6 +115,20 @@ internal sealed interface CheckedExpression {
 	/** [parts] の値を順につなげた文字列。[parts] は 1 つ以上で、型はすべて `string`。 */
 	class Template(override val line: Int, val parts: List<CheckedExpression>) : CheckedExpression {
 		override val type = Type.STRING
+	}
+
+	/** `string` の [command] をコマンドとして実行した結果。失敗すれば 0。[text] は、[command] の値を置く一時変数。 */
+	class Run(
+		override val line: Int,
+		val command: CheckedExpression,
+		val text: LocalVariable,
+	) : CheckedExpression {
+		override val type = Type.INT
+	}
+
+	/** `string` の [command] をコマンドとして実行した結果。失敗すれば例外になる。 */
+	class RunOrThrow(override val line: Int, val command: CheckedExpression) : CheckedExpression {
+		override val type = Type.INT
 	}
 
 	class Print(override val line: Int, val text: CheckedExpression) : CheckedExpression {

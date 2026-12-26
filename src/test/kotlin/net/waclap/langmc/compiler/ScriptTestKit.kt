@@ -8,9 +8,12 @@ import java.io.File
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import net.waclap.mcvm.interpreter.BuiltinExceptionKind
 import net.waclap.mcvm.interpreter.Mcvm
+import net.waclap.mcvm.interpreter.McvmCommandException
 import net.waclap.mcvm.interpreter.McvmCommandExecutor
 import net.waclap.mcvm.interpreter.McvmRuntimeException
+import net.waclap.mcvm.interpreter.throwException
 
 /** 実行時の警告。 */
 data class Warning(val path: String, val line: Int, val message: String)
@@ -31,7 +34,25 @@ fun placeholderNumbers(text: String): Set<Int> {
 		.toSet()
 }
 
-/** ソースを `Test.lmc` としてコンパイルして実行し、実行したコマンド、表示、警告を記録する。 */
+/** `§` を `$` に置き換える。Kotlin の埋め込みと区別するため、テストのソースでは `$` の代わりに `§` と書く。 */
+fun String.withDollars(): String = replace('§', '$')
+
+/** [ScriptTestKit] で失敗するコマンドと、`runOrThrow` で実行したときの例外のメッセージ。 */
+val COMMAND_FAILURES = mapOf(
+	"fail" to "command failed: fail: nothing changed",
+	"invalid" to "unknown command: invalid",
+)
+
+/**
+ * ソースを `Test.lmc` としてコンパイルして実行し、実行したコマンド、表示、警告を記録する。
+ *
+ * コマンドの結果は、最初の語で決まる。`execute if` があれば、その次の語を使う。
+ * - `return 5`: 結果は 5。
+ * - `fail`: 対象が見つからないときのように、実行時に失敗する。
+ * - `invalid`: 構文の間違いか権限の不足で、実行できない。
+ * - `crash`: コマンドの失敗ではない例外が起きる。
+ * - ほかの語: 結果は 1。
+ */
 class ScriptTestKit {
 	val commands = mutableListOf<String>()
 	val printed = mutableListOf<String>()
@@ -40,7 +61,14 @@ class ScriptTestKit {
 	val vm: Mcvm = Mcvm.create().apply {
 		commandExecutor = McvmCommandExecutor { command ->
 			commands += command
-			1
+			val words = command.removePrefix("execute if ").split(' ')
+			when (words.first()) {
+				"return" -> words[1].toInt()
+				"fail" -> throw McvmCommandException("nothing changed")
+				"invalid" -> throwException(BuiltinExceptionKind.COMMAND, "unknown command: $command")
+				"crash" -> throwException(BuiltinExceptionKind.ARITHMETIC, "crashed")
+				else -> 1
+			}
 		}
 	}
 

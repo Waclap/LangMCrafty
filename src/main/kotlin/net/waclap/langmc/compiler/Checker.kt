@@ -20,7 +20,8 @@ internal class Checker(private val source: SourceFile) {
 	fun check(script: List<Statement>) = CheckedBody(script.mapNotNull { checkStatement(it) }, locals)
 
 	private fun checkStatement(statement: Statement): CheckedStatement? = when (statement) {
-		is Statement.Command -> CheckedStatement.Command(statement.line, checkExpression(statement.command))
+		is Statement.Command ->
+			CheckedStatement.Command(statement.line, checkExpression(statement.command), locals.commandText)
 		is Statement.Evaluate -> CheckedStatement.Evaluate(statement.line, checkExpression(statement.expression))
 		is Statement.Declare -> checkDeclare(statement)
 		is Statement.InvalidDeclare -> {
@@ -224,16 +225,36 @@ internal class Checker(private val source: SourceFile) {
 	}
 
 	private fun checkCall(call: Expression.Call): CheckedExpression {
-		val arguments = call.arguments.map { checkValue(it) }
+		val line = call.line
 		return when (call.name) {
-			"print" -> {
-				val value = arguments.singleOrNull() ?: return invalid(
-					call.line, ErrorKind.WRONG_ARGUMENT_COUNT, call.name, "1", "${arguments.size}",
-				)
-				CheckedExpression.Print(call.line, CheckedExpression.ToText(value.line, value))
+			"print" -> checkArgument(call)?.let { CheckedExpression.Print(line, CheckedExpression.ToText(it.line, it)) }
+			"run" -> checkArgument(call, Type.STRING)?.let { CheckedExpression.Run(line, it, locals.commandText) }
+			"runOrThrow" -> checkArgument(call, Type.STRING)?.let { CheckedExpression.RunOrThrow(line, it) }
+			"test" -> checkArgument(call, Type.STRING)?.let { checkTest(line, it) }
+			else -> {
+				for (argument in call.arguments) checkValue(argument)
+				report(line, ErrorKind.UNSUPPORTED_SYNTAX, call.name)
+				null
 			}
-			else -> invalid(call.line, ErrorKind.UNSUPPORTED_SYNTAX, call.name)
-		}
+		} ?: CheckedExpression.Invalid(line)
+	}
+
+	private fun checkTest(line: Int, condition: CheckedExpression): CheckedExpression {
+		val prefix = CheckedExpression.Constant(line, Type.STRING, "execute if ")
+		val command = CheckedExpression.Template(line, listOf(prefix, condition))
+		val result = CheckedExpression.Run(line, command, locals.commandText)
+		val zero = CheckedExpression.Constant(line, Type.INT, 0)
+		return CheckedExpression.Binary(line, BinaryOperator.NOT_EQUAL, result, zero)
+	}
+
+	/** 引数を 1 つだけ受け取る関数の引数を調べる。数が違えば、エラーを報告して null を返す。 */
+	private fun checkArgument(call: Expression.Call, required: Type? = null): CheckedExpression? {
+		val argument = call.arguments.singleOrNull()
+		if (argument != null) return checkValue(argument, required)
+
+		for (extra in call.arguments) checkValue(extra)
+		report(call.line, ErrorKind.WRONG_ARGUMENT_COUNT, call.name, "1", "${call.arguments.size}")
+		return null
 	}
 
 	private fun invalid(line: Int, kind: ErrorKind, vararg args: String): CheckedExpression {

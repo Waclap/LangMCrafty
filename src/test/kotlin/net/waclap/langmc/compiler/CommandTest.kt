@@ -6,9 +6,6 @@ package net.waclap.langmc.compiler
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
-/** `§` を `$` に置き換える。Kotlin の埋め込みと区別するため、テストのソースでは `$` の代わりに `§` と書く。 */
-private fun String.withDollars(): String = replace('§', '$')
-
 class CommandTest {
 	@Test
 	fun `名前と式の値を、コマンドに埋め込む`() = assertCommands(
@@ -159,6 +156,60 @@ class CommandTest {
 	@Test
 	fun `埋め込みを 1 つの行にいくつでも書ける`() {
 		assertCommands("val x = 1\nsay " + "§x".repeat(5000), "say " + "1".repeat(5000))
+	}
+
+	@Test
+	fun `実行時に失敗したコマンドは、警告を出さずに次の行へ進む`() {
+		val kit = run("val x = 1\nfail\nsay a\nfail §x\nsay b")
+
+		assertEquals(listOf("fail", "say a", "fail 1", "say b"), kit.commands)
+		assertEquals(emptyList(), kit.warnings)
+	}
+
+	@Test
+	fun `構文の間違いか権限の不足で実行できないコマンドは、警告を 1 件出して次の行へ進む`() {
+		val kit = run("val x = 1\ninvalid\nsay a\ninvalid §x \\\n  §{x + 1} \\\n  b\nsay b")
+
+		assertEquals(listOf("invalid", "say a", "invalid 1 2 b", "say b"), kit.commands)
+		assertEquals(
+			listOf(
+				Warning("Test.lmc", 2, "unknown command: invalid"),
+				Warning("Test.lmc", 4, "unknown command: invalid 1 2 b"),
+			),
+			kit.warnings,
+		)
+	}
+
+	@Test
+	fun `コマンドが何度失敗しても、スタックに値を残さない`() {
+		// 値か記録が残っていれば、上限を超えて例外になる。
+		val kit = run("val x = 1\n" + "invalid\nfail\ninvalid §x\nfail §x\n".repeat(1100) + "say §x")
+
+		assertEquals("say 1", kit.commands.last())
+		assertEquals(2200, kit.warnings.size)
+	}
+
+	@Test
+	fun `埋め込みの式で起きた例外は、警告にせずに実行を止める`() {
+		for ((command, message) in COMMAND_FAILURES) {
+			val kit = ScriptTestKit()
+			kit.load("val x = 1\nsay §x \\\n  §{runOrThrow(\"$command\")}\nsay last".withDollars())
+
+			assertEquals(ScriptError("CommandException", message, "Test.lmc", 3), kit.runError())
+			assertEquals(listOf(command), kit.commands)
+			assertEquals(emptyList(), kit.warnings)
+		}
+	}
+
+	@Test
+	fun `埋め込みの中で失敗したコマンドの後も、外側のコマンドを実行する`() {
+		val kit = run("say §{run(\"invalid\")} §{run(\"fail\")} §{\"<§{run(\"return 5\")}>\"}\ninvalid §{run(\"invalid a\")}")
+
+		assertEquals(
+			listOf("invalid", "fail", "return 5", "say 0 0 <5>", "invalid a", "invalid 0"),
+			kit.commands,
+		)
+		assertEquals(listOf(1, 2, 2), kit.warnings.map { it.line })
 	}
 
 	@Test

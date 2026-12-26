@@ -35,35 +35,91 @@ internal fun generate(vm: Mcvm, source: SourceFile, script: CheckedBody): Map<Mc
 		longHolderSize = script.locals.longCount,
 		stringHolderSize = script.locals.stringCount,
 	)
-	val lines = LineTable(source.path)
+	val output = Output(source.path)
 	main.apply {
-		for (statement in script.statements) appendStatement(statement, lines)
+		for (statement in script.statements) appendStatement(statement, output)
 		append(I.RET)
+		for (handler in output.failureHandlers) appendFailureHandler(handler, output.lines)
 	}
-	return mapOf(main to lines)
+	return mapOf(main to output.lines)
 }
 
-private fun FrameImage.appendStatement(statement: CheckedStatement, lines: LineTable) {
-	lines.mark(codeSize, statement.line)
+/** 1 つの関数の出力中に集める情報。 */
+private class Output(path: String) {
+	val lines = LineTable(path)
+
+	/** 関数の末尾に出力する、コマンドの失敗の処理。 */
+	val failureHandlers = mutableListOf<FailureHandler>()
+}
+
+/**
+ * [line] の行のコマンドを実行中に起きた例外の処理。[start] のアンカーに置く。
+ *
+ * [end] は、例外を捕まえる範囲の終わりで、処理の後に戻る位置。[hasResult] なら、戻る前に結果の 0 を積む。
+ */
+private class FailureHandler(val line: Int, val start: Int, val end: Int, val hasResult: Boolean)
+
+private fun FrameImage.appendFailureHandler(handler: FailureHandler, lines: LineTable) {
+	placeAnchor(handler.start)
+	lines.mark(codeSize, handler.line)
+	// 捕まえた例外は、すでに Object スタックに積まれている。
+	appendString(lines.path)
+	appendInt(handler.line)
+	appendRuntimeCall(COMMAND_FAILED)
+	if (handler.hasResult) appendInt(0)
+	append(I.JMP)
+	appendIndex(handler.end)
+}
+
+/**
+ * [appendCommand] が出力するコマンドを実行し、失敗しても次へ進む。
+ *
+ * 範囲に入る前からスタックにある値は、例外を捕まえた後も残る。範囲の中で取り出した値は戻らないので、
+ * コマンドの文字列は、範囲に入る前に変数に置いておく。
+ */
+private fun FrameImage.appendProtected(line: Int, hasResult: Boolean, output: Output, appendCommand: () -> Unit) {
+	val start = createAnchor()
+	val end = createAnchor()
+	val handler = FailureHandler(line, createAnchor(), end, hasResult)
+	output.failureHandlers += handler
+	val entry = addExceptionHandler(start, end, handler.start)
+	append(I.TRY)
+	appendIndex(entry)
+	placeAnchor(start)
+	appendCommand()
+	placeAnchor(end)
+	// 例外を捕まえた後は記録が無く、何もしない。
+	append(I.TRYEND)
+	appendIndex(entry)
+}
+
+private fun FrameImage.appendStatement(statement: CheckedStatement, output: Output) {
+	output.lines.mark(codeSize, statement.line)
 	when (statement) {
 		is CheckedStatement.Command -> {
 			val command = statement.command
 			if (command is CheckedExpression.Constant) {
-				append(I.SRUND)
-				appendIndex(addStringPool(toText(command.value)))
+				appendProtected(statement.line, hasResult = false, output) {
+					append(I.SRUND)
+					appendIndex(addStringPool(toText(command.value)))
+				}
 			} else {
-				appendExpression(command, lines)
-				append(I.SRUN)
+				appendExpression(command, output)
+				appendStore(statement.text)
+				appendProtected(statement.line, hasResult = false, output) {
+					appendLoad(statement.text)
+					append(I.SRUN)
+				}
 			}
 		}
 		is CheckedStatement.Evaluate -> {
 			val expression = statement.expression
 			if (expression is CheckedExpression.Assign) {
 				// 値を使わないので、スタックに残さない。
-				appendExpression(expression.value, lines)
+				appendExpression(expression.value, output)
 				appendStore(expression.variable)
 			} else {
-				appendExpression(expression, lines)
+				appendExpression(expression, output)
 				appendDrop(expression.type)
 			}
 		}
@@ -71,37 +127,50 @@ private fun FrameImage.appendStatement(statement: CheckedStatement, lines: LineT
 }
 
 /** [expression] を計算し、値があればスタックに積む。後に続くコードの行は、呼び出す前の行に戻る。 */
-private fun FrameImage.appendExpression(expression: CheckedExpression, lines: LineTable) {
+private fun FrameImage.appendExpression(expression: CheckedExpression, output: Output) {
+	val lines = output.lines
 	val outerLine = lines.currentLine
 	lines.mark(codeSize, expression.line)
 	when (expression) {
 		is CheckedExpression.Constant -> appendConstant(expression.value)
 		is CheckedExpression.Variable -> appendLoad(expression.variable)
 		is CheckedExpression.Convert -> {
-			appendExpression(expression.value, lines)
+			appendExpression(expression.value, output)
 			appendConvert(expression.value.type, expression.type)
 		}
 		is CheckedExpression.Unary -> {
-			appendExpression(expression.value, lines)
+			appendExpression(expression.value, output)
 			appendUnary(expression.operator, expression.type)
 		}
-		is CheckedExpression.Binary -> appendBinary(expression, lines)
+		is CheckedExpression.Binary -> appendBinary(expression, output)
 		is CheckedExpression.Assign -> {
 			if (expression.isPostfix) appendLoad(expression.variable)
-			appendExpression(expression.value, lines)
+			appendExpression(expression.value, output)
 			if (!expression.isPostfix) appendDuplicate(expression.type)
 			appendStore(expression.variable)
 		}
 		is CheckedExpression.ToText -> {
-			appendExpression(expression.value, lines)
+			appendExpression(expression.value, output)
 			appendToText(expression.value.type)
 		}
 		is CheckedExpression.Template -> expression.parts.forEachIndexed { index, part ->
-			appendExpression(part, lines)
+			appendExpression(part, output)
 			if (index > 0) append(I.TADD)
 		}
+		is CheckedExpression.Run -> {
+			appendExpression(expression.command, output)
+			appendStore(expression.text)
+			appendProtected(expression.line, hasResult = true, output) {
+				appendLoad(expression.text)
+				append(I.SEVAL)
+			}
+		}
+		is CheckedExpression.RunOrThrow -> {
+			appendExpression(expression.command, output)
+			append(I.EVAL)
+		}
 		is CheckedExpression.Print -> {
-			appendExpression(expression.text, lines)
+			appendExpression(expression.text, output)
 			appendRuntimeCall("print(T)")
 		}
 		is CheckedExpression.Invalid -> error("Line ${expression.line} has a compile error")
@@ -179,20 +248,20 @@ private fun FrameImage.appendUnary(operator: UnaryOperator, type: Type) {
 	appendNarrow(type)
 }
 
-private fun FrameImage.appendBinary(binary: CheckedExpression.Binary, lines: LineTable) {
+private fun FrameImage.appendBinary(binary: CheckedExpression.Binary, output: Output) {
 	val operator = binary.operator
 	val type = binary.left.type
-	appendExpression(binary.left, lines)
+	appendExpression(binary.left, output)
 	when {
-		operator == BinaryOperator.LOGICAL_AND -> appendSelect({ appendExpression(binary.right, lines) }, { appendInt(0) })
-		operator == BinaryOperator.LOGICAL_OR -> appendSelect({ appendInt(1) }, { appendExpression(binary.right, lines) })
+		operator == BinaryOperator.LOGICAL_AND -> appendSelect({ appendExpression(binary.right, output) }, { appendInt(0) })
+		operator == BinaryOperator.LOGICAL_OR -> appendSelect({ appendInt(1) }, { appendExpression(binary.right, output) })
 		operator.isComparison -> {
-			appendExpression(binary.right, lines)
+			appendExpression(binary.right, output)
 			appendComparison(operator, type)
 		}
 		else -> {
 			if (operator == BinaryOperator.UNSIGNED_SHIFT_RIGHT) appendUnsigned(type)
-			appendExpression(binary.right, lines)
+			appendExpression(binary.right, output)
 			appendArithmetic(operator, type)
 		}
 	}

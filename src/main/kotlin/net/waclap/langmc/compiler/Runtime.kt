@@ -10,13 +10,31 @@ import net.waclap.mcvm.memory.popDouble
 import net.waclap.mcvm.memory.popFloat
 import net.waclap.mcvm.memory.pushDouble
 import net.waclap.mcvm.memory.pushFloat
+import net.waclap.mcvm.model.McvmInstance
 
 /** [registerRuntime] で登録するクラス。`:` は言語の名前に使えないので、スクリプトのクラスと重ならない。 */
 internal const val RUNTIME_CLASS = "lmc:runtime"
 
+/**
+ * コマンドの実行中に捕まえた例外、ファイルのパス、行番号を受け取る関数。
+ *
+ * コマンドの失敗なら警告を出し、ほかの例外は投げ直す。
+ */
+internal const val COMMAND_FAILED = "commandFailed(^mcvm.lang.Exception;T;I)"
+
 /** VM の命令に無い処理を、[RUNTIME_CLASS] の関数として [vm] に登録する。 */
 internal fun registerRuntime(vm: Mcvm, host: CompilerHost) {
 	vm.createClass(RUNTIME_CLASS).apply {
+		createNativeFun(COMMAND_FAILED).setProcess {
+			val line = it.popInt()
+			val path = it.popString()
+			val exception = it.popObject()
+			if (path == null || exception == null) return@setProcess
+			val isCommandFailure =
+				exception is McvmInstance && exception.mcvmClass isChildOf vm.builtins[BuiltinExceptionKind.COMMAND]
+			if (!isCommandFailure) it.throwException(exception)
+			host.warn(path, line, vm.builtins.messageOf(exception).orEmpty())
+		}
 		createNativeFun("print(T)").setProcess { it.popString()?.let(host.print) }
 		createNativeFun("text(F)T").setProcess { it.pushString(toText(it.popFloat())) }
 		createNativeFun("text(D)T").setProcess { it.pushString(toText(it.popDouble())) }

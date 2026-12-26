@@ -120,7 +120,7 @@ class Compiler(private val vm: Mcvm, host: CompilerHost) {
 		return ScriptError(
 			// クラス名が無いのは、呼び出す関数の指定が正しくないときなど、例外のオブジェクトが無い場合だけ。
 			exception.exceptionClassName?.removePrefix("mcvm.lang.") ?: "McvmRuntimeException",
-			exception.exceptionMessage,
+			if (exception.exception == null) exception.message else exception.exceptionMessage,
 			lines?.path,
 			lines?.lineAt(exception.originPc),
 		)
