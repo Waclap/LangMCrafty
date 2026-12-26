@@ -1079,10 +1079,6 @@ private fun toDecimalNotation(text: String): String {
 	return "${sign}0x${hexDigits}p${unsigned.substringAfter('p', "0")}"
 }
 
-/** 標準関数の名前。同じ名前の関数は定義できない。 */
-internal val STANDARD_FUNCTIONS =
-	setOf("run", "runOrThrow", "test", "print", "max", "min", "floorDiv", "floorMod", "format")
-
 /** 行頭の語が、これに一致する文字だけなら、直後に埋め込んだ値と合わせて 1 つのコマンドの名前になりうる。 */
 private val COMMAND_NAME = Regex("[A-Za-z0-9_.:-]*")
 

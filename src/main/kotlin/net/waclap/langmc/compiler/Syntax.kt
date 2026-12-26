@@ -233,3 +233,7 @@ internal enum class BinaryOperator(val symbol: String, val rank: Int) {
 	val isComparison: Boolean
 		get() = rank == 10 || rank == 11
 }
+
+/** 標準関数の名前。同じ名前の関数は定義できない。 */
+internal val STANDARD_FUNCTIONS =
+	setOf("run", "runOrThrow", "test", "print", "max", "min", "floorDiv", "floorMod", "format")
