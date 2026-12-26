@@ -123,6 +123,22 @@ private fun FrameImage.appendStatement(statement: CheckedStatement, output: Outp
 				appendDrop(expression.type)
 			}
 		}
+		is CheckedStatement.If -> {
+			val end = createAnchor()
+			for (branch in statement.branches) {
+				val next = createAnchor()
+				if (branch.condition != null) {
+					appendExpression(branch.condition, output)
+					append(I.SETF, I.JEL)
+					appendIndex(next)
+				}
+				for (child in branch.body) appendStatement(child, output)
+				append(I.JMP)
+				appendIndex(end)
+				placeAnchor(next)
+			}
+			placeAnchor(end)
+		}
 	}
 }
 
@@ -143,6 +159,13 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 			appendUnary(expression.operator, expression.type)
 		}
 		is CheckedExpression.Binary -> appendBinary(expression, output)
+		is CheckedExpression.Conditional -> {
+			appendExpression(expression.condition, output)
+			appendSelect(
+				{ appendExpression(expression.whenTrue, output) },
+				{ appendExpression(expression.whenFalse, output) },
+			)
+		}
 		is CheckedExpression.Assign -> {
 			if (expression.isPostfix) appendLoad(expression.variable)
 			appendExpression(expression.value, output)

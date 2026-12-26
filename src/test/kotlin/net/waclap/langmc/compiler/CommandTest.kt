@@ -241,7 +241,6 @@ class CommandTest {
 		"§{killed + true}" to error(ErrorKind.INVALID_OPERANDS, "+", "int", "bool"),
 		"§{name.length}" to error(ErrorKind.UNSUPPORTED_SYNTAX, "."),
 		"§{:{killed, 1}}" to error(ErrorKind.UNSUPPORTED_SYNTAX, ":"),
-		"§{if (true) 1 else 2}" to error(ErrorKind.UNSUPPORTED_SYNTAX, "if"),
 		"§{val a = 1}" to error(ErrorKind.INVALID_NAME, "val"),
 	)
 

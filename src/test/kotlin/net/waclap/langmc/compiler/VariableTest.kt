@@ -154,6 +154,49 @@ class VariableTest {
 	}
 
 	@Test
+	fun `ブロックで宣言した変数と定数は、ブロックの外では使えない`() {
+		assertErrors(
+			"if true:\n    val x = 1\n    const C = 2\n    \$ print(x + C)\nelif x == 1:\n    pass\nelse:\n    \$ print(C)\n" +
+				"\$ print(x)\n\$ C = 1",
+			error(5, ErrorKind.UNKNOWN_VARIABLE, "x"),
+			error(8, ErrorKind.UNKNOWN_VARIABLE, "C"),
+			error(9, ErrorKind.UNKNOWN_VARIABLE, "x"),
+			error(10, ErrorKind.UNKNOWN_VARIABLE, "C"),
+		)
+	}
+
+	@Test
+	fun `外側のブロックの変数を、内側のブロックで読み書きする`() {
+		assertEquals(
+			listOf("1", "3", "3"),
+			print("var x = 1\nif x == 1:\n    if true:\n        \$ print(x)\n        \$ x = 3\n    \$ print(x)\n\$ print(x)"),
+		)
+	}
+
+	@Test
+	fun `外側のブロックと同じ名前の宣言をエラーにし、外側の型は変えない`() {
+		assertErrors(
+			"val x = 1\nconst C = 1\nif true:\n    val x = \"a\"\n    val s: string = x\n    var C = 2\n    \$ C = \"a\"\n" +
+				"val y: string = x\nval z: string = C",
+			error(4, ErrorKind.DUPLICATE_VARIABLE, "x"),
+			error(6, ErrorKind.DUPLICATE_VARIABLE, "C"),
+			error(8, ErrorKind.TYPE_MISMATCH, "string", "int"),
+			error(9, ErrorKind.TYPE_MISMATCH, "string", "int"),
+		)
+	}
+
+	@Test
+	fun `別のブロックと、ブロックの後では、同じ名前を宣言できる`() {
+		assertEquals(
+			listOf("a", "2.5", "7"),
+			print(
+				"if true:\n    val x = \"a\"\n    \$ print(x)\nelse:\n    const x = 1l\n    \$ print(x)\n" +
+					"if true:\n    const x = 2.5\n    \$ print(x)\nvar x = 7\n\$ print(x)",
+			),
+		)
+	}
+
+	@Test
 	fun `大文字と小文字を区別し、数字と下線を含む名前を使う`() {
 		val names = listOf("a", "A", "_a", "a1", "__", "_1", "snake_case", "If", "Val", "MAX_SIZE")
 
@@ -237,7 +280,6 @@ class VariableTest {
 			"val l2 = null" to "null",
 			"val m = this" to "this",
 			"val n = (Player) 1" to "(Player)",
-			"val q = if (true) 1 else 2" to "if",
 			// 名前付き引数。
 			"\$ print(r = 1)" to "=",
 			"\$ r === 1" to "===",

@@ -22,9 +22,18 @@ internal sealed interface Statement {
 		val value: Expression,
 	) : Statement
 
+	/** `if` と、それに続く `elif` と `else`。[branches] を上から順に調べ、最初に条件に合ったものだけを実行する。 */
+	class If(override val line: Int, val branches: List<Branch>) : Statement
+
+	/** 何もしない行。 */
+	class Pass(override val line: Int) : Statement
+
 	/** 間違いがあって読み取れなかった宣言。[names] を使う後の行で、エラーを追加しないために残す。 */
 	class InvalidDeclare(override val line: Int, val names: List<String>) : Statement
 }
+
+/** [condition] が true のときに実行するブロック。`else` と、条件に間違いがあって読み取れなかったときは、[condition] が null。 */
+internal class Branch(val condition: Expression?, val body: List<Statement>)
 
 /** 宣言の種類。[keyword] は、ソースでの行頭の語。 */
 internal enum class DeclarationKind(val keyword: String) {
@@ -72,6 +81,14 @@ internal sealed interface Expression {
 		val operator: BinaryOperator,
 		val left: Expression,
 		val right: Expression,
+	) : Expression
+
+	/** `if (a) b else c` と `a ? b : c`。[line] は、`if` か `?` のある行。 */
+	class Conditional(
+		override val line: Int,
+		val condition: Expression,
+		val whenTrue: Expression,
+		val whenFalse: Expression,
 	) : Expression
 
 	class Cast(override val line: Int, val type: Type, val value: Expression) : Expression

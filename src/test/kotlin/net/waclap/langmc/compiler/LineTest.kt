@@ -181,6 +181,121 @@ class LineTest {
 	}
 
 	@Test
+	fun `より深くインデントされた行を、ブロックの中身として読む`() {
+		assertEquals(
+			listOf("say a", "say b", "say c", "say d"),
+			run("if true:\n say a\n\n# コメント\n say b\nif true:\n      say c\nsay d"),
+		)
+		assertEquals(listOf("say a", "say b"), run("if true:\n\tif true:\n\t\tsay a\nsay b"))
+	}
+
+	@Test
+	fun `ブロックを始めるコロンと同じ行の中身を、エラーにする`() {
+		val sameLine = CompileError("Test.lmc", 1, ErrorKind.BLOCK_ON_SAME_LINE)
+
+		assertErrors("if true: say a\nsay b", sameLine)
+		assertErrors("if true: pass\n    \$ x", sameLine, CompileError("Test.lmc", 2, ErrorKind.UNKNOWN_VARIABLE, listOf("x")))
+		assertErrors(
+			"if true:\n    say a\nelif false: say b\nelse: say c",
+			sameLine.copy(line = 3), sameLine.copy(line = 4),
+		)
+	}
+
+	@Test
+	fun `同じ行の中身が式として読めなくても、コロンと同じ行にあることをエラーにする`() {
+		val contents = listOf("say don't", "# don't", "say \"a", "tellraw @a {\"a\": \"it's\"}", "f(", "say (a]", "{", "1x")
+		for (content in contents) {
+			val sameLine = CompileError("Test.lmc", 1, ErrorKind.BLOCK_ON_SAME_LINE)
+			assertErrors("if true: $content\nsay b", sameLine)
+			assertErrors("if (true ? true : false) && true: $content\nsay b", sameLine)
+			assertErrors("if true ? true : false: $content\nsay b", sameLine)
+		}
+		assertErrors("if false:\n    pass\nelse: say don't", CompileError("Test.lmc", 3, ErrorKind.BLOCK_ON_SAME_LINE))
+
+		// ブロックの始まりではない `:{`。
+		for (condition in listOf(":{1, 2} == 1", "1 == :{1, 2}", "true ? :{1} : 2")) {
+			assertErrors("if $condition:\n    say a", CompileError("Test.lmc", 1, ErrorKind.UNSUPPORTED_SYNTAX, listOf(":")))
+		}
+	}
+
+	@Test
+	fun `ブロックを始めるコロンが無い行を、エラーにする`() {
+		fun missing(line: Int) = CompileError("Test.lmc", line, ErrorKind.MISSING_BLOCK_COLON)
+
+		val headers = listOf(
+			"if (t) say a", "if (t) i = 1", "if (t) tellraw @a {\"a\": 1}", "if (t)", "if t ? t : t", "if (t ? t : t)", "if t == t",
+		)
+		for (header in headers) assertErrors("val t = true\n$header\n    \$ 1 2", missing(2), unexpected(3, "2"))
+		assertErrors("if true:\n    pass\nelif (t) say a\nelse", missing(3), missing(4))
+	}
+
+	@Test
+	fun `中身の無いブロックを、始まりの行のエラーにする`() {
+		val empty = CompileError("Test.lmc", 1, ErrorKind.EMPTY_BLOCK)
+
+		for (rest in listOf("", "\n", "\n    # コメント\n\n", "\n# コメント\nsay a")) assertErrors("if true:$rest", empty)
+		assertErrors(
+			"if true:\nelif true:\n    if true:\n    say a\nelse:",
+			empty, empty.copy(line = 3), empty.copy(line = 5),
+		)
+	}
+
+	@Test
+	fun `pass は、何もせずに次へ進む`() {
+		assertEquals(listOf("say a"), run("if true:\n    pass\nelse:\n    say b\npass // コメント\nsay a"))
+		assertErrors("if true:\n    pass 1\npass\n.f", unexpected(2, "1"), CompileError("Test.lmc", 4, ErrorKind.UNSUPPORTED_SYNTAX, listOf(".")))
+	}
+
+	@Test
+	fun `ブロックの中のインデントの幅が揃っていない行を、エラーにする`() {
+		assertErrors("if true:\n    say a\n  say b\n  say c\nsay d", inconsistentIndent(3, 4, 2))
+		assertErrors("if true:\n  say a\n    say b\nsay c", inconsistentIndent(3, 2, 4))
+		assertErrors(
+			"if true:\n    if true:\n        say a\n      say b\n   say c\nsay d",
+			inconsistentIndent(4, 8, 6), inconsistentIndent(5, 4, 3),
+		)
+		assertErrors("say a\n  if true:\n    say b\n  say c\nsay d", inconsistentIndent(2, 0, 2))
+		// `if` に揃っていない `else`。
+		assertErrors("if true:\n    say a\n  else:\n    say b", inconsistentIndent(3, 4, 2))
+		assertErrors("  if true:\n    say a\n else:\n    say b", inconsistentIndent(3, 2, 1))
+	}
+
+	@Test
+	fun `ブロックの中のスペースとタブの混在を、最初の 1 か所だけエラーにする`() {
+		fun mixed(line: Int) = CompileError("Test.lmc", line, ErrorKind.MIXED_INDENT)
+
+		assertErrors("if true:\n    say a\n\tsay b\n    say c", mixed(3))
+		assertErrors("if true:\n    if true:\n\t\tsay a\n    else:\n\t\tsay b\nsay c", mixed(3))
+		assertErrors("if true:\n    say a\nif true:\n\tif true:\n\t\tval b = 1\n\telse:\n\t\tval b = 1\n\tval b = 1\nelse:\n\tpass", mixed(4))
+		assertErrors("if true:\n    if true:\n        say a\n\telse:\n        say b\nelse:\n    say c", mixed(4))
+		// 基準の幅は、混在していない最初の行で決まる。
+		assertErrors("if true:\n  if true:\n\tsay a\n    say b\n      say c", mixed(3), inconsistentIndent(5, 4, 6))
+	}
+
+	@Test
+	fun `ブロックの始まりの行に間違いがあっても、中身を続けて調べる`() {
+		val errors = mapOf(
+			"if :" to unexpected(1, ":"),
+			"if true" to CompileError("Test.lmc", 1, ErrorKind.MISSING_BLOCK_COLON),
+			"if (true:" to CompileError("Test.lmc", 1, ErrorKind.UNCLOSED_BRACKET, listOf("(")),
+			"if 1 2:" to unexpected(1, "2"),
+			"if \"a:" to CompileError("Test.lmc", 1, ErrorKind.UNCLOSED_QUOTE, listOf("\"")),
+		)
+		for ((header, expected) in errors) {
+			assertErrors("$header\n    \$ 3 4\nelse:\n    \$ 5 6\nsay a", expected, unexpected(2, "4"), unexpected(4, "6"))
+			assertErrors(header, expected)
+		}
+	}
+
+	@Test
+	fun `ブロックの中の、対応していない構文を飛ばす`() {
+		assertErrors(
+			"if true:\n    while true:\n        \$ 1 2\n    \$ 3 4\nelse:\n    for a:\n        say b\n\$ 5 6",
+			unsupported(2, "while"), unexpected(4, "4"), unsupported(6, "for"), unexpected(8, "6"),
+		)
+	}
+
+	@Test
 	fun `ドル記号と空白で始まる行を式として実行し、値を捨てる`() {
 		val kit = ScriptTestKit()
 		// 値がスタックに残っていれば、1,024 個の上限を超えて例外になる。
@@ -215,8 +330,6 @@ class LineTest {
 			"\$ count" to (ErrorKind.UNKNOWN_VARIABLE to "count"),
 			"\$ print(\"1abc\" 'a')" to (ErrorKind.UNEXPECTED_TOKEN to "'a'"),
 			"\$ 1 \"a b\"" to (ErrorKind.UNEXPECTED_TOKEN to "\"a b\""),
-			"\$ if (true) 1 else 2" to (ErrorKind.UNSUPPORTED_SYNTAX to "if"),
-			"\$ print(if (true) 1 else 2)" to (ErrorKind.UNSUPPORTED_SYNTAX to "if"),
 			"\$ when (1):" to (ErrorKind.UNSUPPORTED_SYNTAX to "when"),
 			"\$ print(when(1))" to (ErrorKind.UNSUPPORTED_SYNTAX to "when"),
 			"\$ print(\u30001)" to (ErrorKind.UNEXPECTED_TOKEN to "\u3000"),
@@ -318,7 +431,7 @@ class LineTest {
 			CompileError("Test.lmc", line, ErrorKind.UNSUPPORTED_SYNTAX, listOf(text))
 
 		assertErrors("val x = 1\n  .f()\n.g()\n\$ 1 2", error(2, "."), unexpected(4, "2"))
-		assertErrors("val x = 1 // a\n\n  # b\n    ?.f(\n1)\n\$ 1 2", error(4, "?"), unexpected(6, "2"))
+		assertErrors("val x = 1 // a\n\n  # b\n    ?.f(\n1)\n\$ 1 2", error(4, "?."), unexpected(6, "2"))
 		assertErrors("throw a\n.f(\n)\n\$ 1 2", unsupported(1, "throw"), unexpected(4, "2"))
 		assertEquals(listOf("say a", ".b"), run("say a\n.b"))
 	}

@@ -27,6 +27,9 @@ private fun findNonConstant(expression: CheckedExpression): CheckedExpression? =
 	-> expression.takeIf { it.type != Type.UNKNOWN }
 	is CheckedExpression.Unary -> findNonConstant(expression.value)
 	is CheckedExpression.Binary -> findNonConstant(expression.left) ?: findNonConstant(expression.right)
+	is CheckedExpression.Conditional -> findNonConstant(expression.condition)
+		?: findNonConstant(expression.whenTrue)
+		?: findNonConstant(expression.whenFalse)
 	is CheckedExpression.Convert -> findNonConstant(expression.value)
 	is CheckedExpression.ToText -> findNonConstant(expression.value)
 	is CheckedExpression.Template -> expression.parts.firstNotNullOfOrNull { findNonConstant(it) }
@@ -36,6 +39,9 @@ private fun evaluate(expression: CheckedExpression): Any? = when (expression) {
 	is CheckedExpression.Constant -> expression.value
 	is CheckedExpression.Unary -> evaluate(expression.value)?.let { calculate(expression.operator, it, expression.type) }
 	is CheckedExpression.Binary -> evaluateBinary(expression)
+	is CheckedExpression.Conditional -> evaluate(expression.condition)?.let {
+		evaluate(if (it == true) expression.whenTrue else expression.whenFalse)
+	}
 	is CheckedExpression.Convert -> evaluate(expression.value)?.let { convert(it, expression.type) }
 	is CheckedExpression.ToText -> evaluate(expression.value)?.let { toText(it) }
 	is CheckedExpression.Template -> {

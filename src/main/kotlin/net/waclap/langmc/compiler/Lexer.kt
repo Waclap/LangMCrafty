@@ -26,7 +26,8 @@ internal sealed interface Token {
 
 	class CharLiteral(override val line: Int, override val text: String, val value: Char) : Token
 
-	class Symbol(override val line: Int, override val text: String) : Token
+	/** [isSpaced] は、前後の両方に空白か改行があれば true。 */
+	class Symbol(override val line: Int, override val text: String, val isSpaced: Boolean) : Token
 
 	/** 文の終わり。 */
 	class End(override val line: Int) : Token {
@@ -268,7 +269,10 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 			char.isNameChar -> Token.Name(line.number, text.nameAt(index)).also { index += it.text.length }
 			else -> {
 				val symbol = OPERATOR.matchAt(text, index)?.value ?: text.characterAt(index)
-				Token.Symbol(line.number, symbol).also { index += symbol.length }
+				val end = index + symbol.length
+				val isSpaced = text.getOrNull(index - 1)?.isSpaceOrTab != false && text.getOrNull(end)?.isSpaceOrTab != false
+				index = end
+				Token.Symbol(line.number, symbol, isSpaced)
 			}
 		}
 	}
@@ -454,7 +458,7 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 
 	private companion object {
 		/** 2 文字以上の演算子。長いものを先に調べる。 */
-		val OPERATOR = Regex("""(?:>>>|>>|<<|\*\*|[-+*/%&|^])=|>>>|>>|<<|\*\*|[=!]==?|[<>]=|&&|\|\||\+\+|--""")
+		val OPERATOR = Regex("""(?:>>>|>>|<<|\*\*|[-+*/%&|^])=|>>>|>>|<<|\*\*|[=!]==?|[<>]=|&&|\|\||\+\+|--|\?[.:?]""")
 
 		/** 開く括弧と、対応する閉じる括弧。 */
 		val BRACKETS = mapOf("(" to ")", "[" to "]", "{" to "}")

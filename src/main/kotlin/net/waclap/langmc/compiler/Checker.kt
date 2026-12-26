@@ -12,17 +12,36 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	private val locals = Locals()
 
 	/** 今の行で使える変数。 */
-	private val variables = mutableMapOf<String, LocalVariable>()
+	private var variables = mutableMapOf<String, LocalVariable>()
 
 	/** 今の行で使える定数。[variables] と同じ名前は入らない。 */
-	private val constants = mutableMapOf<String, CheckedExpression.Constant>()
+	private var constants = mutableMapOf<String, CheckedExpression.Constant>()
 
-	fun check(script: List<Statement>) = CheckedBody(script.mapNotNull { checkStatement(it) }, locals)
+	fun check(script: List<Statement>) = CheckedBody(checkBlock(script), locals)
+
+	/** [statements] を調べ、その中で宣言された変数と定数を、使えない状態に戻す。 */
+	private fun checkBlock(statements: List<Statement>): List<CheckedStatement> {
+		val outerVariables = variables
+		val outerConstants = constants
+		variables = outerVariables.toMutableMap()
+		constants = outerConstants.toMutableMap()
+		val checked = statements.mapNotNull { checkStatement(it) }
+		variables = outerVariables
+		constants = outerConstants
+		return checked
+	}
 
 	private fun checkStatement(statement: Statement): CheckedStatement? = when (statement) {
 		is Statement.Command -> checkCommand(statement)
 		is Statement.Evaluate -> CheckedStatement.Evaluate(statement.line, checkExpression(statement.expression))
 		is Statement.Declare -> checkDeclare(statement)
+		is Statement.If -> {
+			val branches = statement.branches.map { branch ->
+				CheckedBranch(branch.condition?.let { checkValue(it, Type.BOOL) }, checkBlock(branch.body))
+			}
+			CheckedStatement.If(statement.line, branches)
+		}
+		is Statement.Pass -> null
 		is Statement.InvalidDeclare -> {
 			for (name in statement.names) addUnknownVariable(name)
 			null
@@ -111,6 +130,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		is Expression.Call -> checkCall(expression)
 		is Expression.Unary -> checkUnary(expression, required)
 		is Expression.Binary -> checkBinary(expression)
+		is Expression.Conditional -> checkConditional(expression, required)
 		is Expression.Cast -> checkCast(expression)
 		is Expression.Assign -> checkAssign(expression)
 		is Expression.Increment -> checkIncrement(expression)
@@ -200,6 +220,24 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		}
 		val convertedRight = if (operator.isShift) right else right.convertTo(type)
 		return CheckedExpression.Binary(binary.line, operator, left.convertTo(type), convertedRight)
+	}
+
+	private fun checkConditional(conditional: Expression.Conditional, required: Type?): CheckedExpression {
+		val line = conditional.line
+		val condition = checkValue(conditional.condition, Type.BOOL)
+		val whenTrue = checkExpression(conditional.whenTrue, required)
+		val whenFalse = checkExpression(conditional.whenFalse, required)
+		return when {
+			whenTrue.type == Type.UNKNOWN || whenFalse.type == Type.UNKNOWN -> CheckedExpression.Invalid(line)
+			whenTrue.type == whenFalse.type -> CheckedExpression.Conditional(line, condition, whenTrue, whenFalse)
+			// 片方だけに値が無い。
+			whenTrue.type == Type.NONE -> invalid(whenTrue.line, ErrorKind.NO_RETURN_VALUE)
+			whenFalse.type == Type.NONE -> invalid(whenFalse.line, ErrorKind.NO_RETURN_VALUE)
+			else -> invalid(
+				line, ErrorKind.BRANCH_TYPE_MISMATCH,
+				whenTrue.type.sourceName, whenFalse.type.sourceName,
+			)
+		}
 	}
 
 	/** 値のある式を調べる。[checkValue] と違い、[required] の型の値にはしない。 */
@@ -304,11 +342,12 @@ private val Expression.NumberLiteral.defaultType: Type
 		else -> if (isDecimal) Type.FLOAT else Type.INT
 	}
 
-/** 符号だけが付いた数値リテラルなら、その型。ほかの式では null。 */
+/** 符号だけが付いた数値リテラルか、それを選ぶことのある式なら、最初のリテラルの型。ほかの式では null。 */
 private val Expression.literalType: Type?
 	get() = when (this) {
 		is Expression.NumberLiteral -> defaultType
 		is Expression.Unary -> if (operator.isSign) value.literalType else null
+		is Expression.Conditional -> whenTrue.literalType ?: whenFalse.literalType
 		else -> null
 	}
 

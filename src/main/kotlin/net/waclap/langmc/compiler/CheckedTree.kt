@@ -53,7 +53,13 @@ internal sealed interface CheckedStatement {
 
 	/** 式を実行し、値を捨てる。 */
 	class Evaluate(override val line: Int, val expression: CheckedExpression) : CheckedStatement
+
+	/** [branches] を上から順に調べ、最初に条件に合ったものだけを実行する。 */
+	class If(override val line: Int, val branches: List<CheckedBranch>) : CheckedStatement
 }
+
+/** `bool` の [condition] が true のときに実行するブロック。`else` では、[condition] が null。 */
+internal class CheckedBranch(val condition: CheckedExpression?, val body: List<CheckedStatement>)
 
 /** 検査済みの木の式。 */
 internal sealed interface CheckedExpression {
@@ -84,6 +90,16 @@ internal sealed interface CheckedExpression {
 		val right: CheckedExpression,
 	) : CheckedExpression {
 		override val type = if (operator.isComparison) Type.BOOL else left.type
+	}
+
+	/** `bool` の [condition] で選んだ側だけを計算する。[whenTrue] と [whenFalse] の型は同じ。値が無いこともある。 */
+	class Conditional(
+		override val line: Int,
+		val condition: CheckedExpression,
+		val whenTrue: CheckedExpression,
+		val whenFalse: CheckedExpression,
+	) : CheckedExpression {
+		override val type = whenTrue.type
 	}
 
 	/**

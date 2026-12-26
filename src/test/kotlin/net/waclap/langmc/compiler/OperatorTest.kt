@@ -392,7 +392,7 @@ class OperatorTest {
 
 	@Test
 	fun `まだ対応していない演算子を、そのことを示すエラーにする`() {
-		for (operator in listOf("===", "!==", "in", "is", "?", "!in", "!is")) {
+		for (operator in listOf("===", "!==", "in", "is", "?.", "?:", "??", "!in", "!is")) {
 			assertErrors("\$ 1 $operator 1", error(1, ErrorKind.UNSUPPORTED_SYNTAX, operator.takeWhile { it != 'i' }.ifEmpty { operator }))
 		}
 		assertErrors("\$ 1 + # 1", error(1, ErrorKind.UNSUPPORTED_SYNTAX, "#"))

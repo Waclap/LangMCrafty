@@ -13,23 +13,43 @@ internal class Parser(private val source: SourceFile) {
 	private var indentChar: Char? = null
 	private var hasMixedIndent = false
 
-	fun parse(): List<Statement> {
-		val script = mutableListOf<Statement>()
-		val width = reader.peek()?.indent?.length ?: 0
-		var previousWidth = width
+	fun parse(): List<Statement> = parseBlock(owner = null)
+
+	/** [owner] のブロックの中身を読む。[owner] が null なら、ファイルの最後まで読む。 */
+	private fun parseBlock(owner: SourceLine?): List<Statement> {
+		val statements = mutableListOf<Statement>()
+		var width: Int? = null
+		var previousWidth: Int? = null
 		while (true) {
-			val line = reader.next() ?: return script
+			val line = reader.peek() ?: return statements
+			if (owner != null && !isInBlock(line, owner)) return statements
+			reader.next()
+
+			var isAligned = false
 			// スペースとタブの幅は比べられないので、混在した行では幅を調べない。
 			if (checkIndentChars(line)) {
 				val lineWidth = line.indent.length
+				val expected = width ?: lineWidth
+				width = expected
+				isAligned = lineWidth == expected
 				// 同じ幅でずれた行が続くときは、最初の行だけを報告する。
-				if (lineWidth != width && lineWidth != previousWidth) {
-					report(line.number, ErrorKind.INCONSISTENT_INDENT, "$width", "$lineWidth")
+				if (!isAligned && lineWidth != previousWidth) {
+					report(line.number, ErrorKind.INCONSISTENT_INDENT, "$expected", "$lineWidth")
 				}
 				previousWidth = lineWidth
 			}
-			parseLine(line)?.let { script += it }
+			// インデントがずれた行では、対応する `if` が無い原因もずれにあるとみなす。
+			if (line.head in BRANCH_HEADS && isAligned) report(line.number, ErrorKind.ELSE_WITHOUT_IF, line.head)
+			parseLine(line)?.let { statements += it }
 		}
+	}
+
+	/** [line] が、[owner] のブロックの中にあるか。 */
+	private fun isInBlock(line: SourceLine, owner: SourceLine): Boolean = when {
+		owner.indent.startsWith(line.indent) -> false
+		line.indent.startsWith(owner.indent) -> true
+		// スペースとタブが混在していて、深さを比べられない。混在のほかにエラーが出にくいように、中にあるとみなす。
+		else -> line.head !in BRANCH_HEADS
 	}
 
 	/** [line] のインデントが、ファイルで最初に使われた文字だけなら true。混在は最初の 1 か所だけを報告する。 */
@@ -45,8 +65,44 @@ internal class Parser(private val source: SourceFile) {
 
 	private fun parseLine(line: SourceLine): Statement? = when {
 		line.head == "*" -> parseCommand(line, line.indent.length + line.head.length)
+		line.head == "if" || line.head in BRANCH_HEADS -> parseIf(line)
 		line.isCode -> parseCode(line)
 		else -> parseCommand(line, line.indent.length)
+	}
+
+	/** [first] の行から、それに続く `elif` と `else` のブロックまでを読む。 */
+	private fun parseIf(first: SourceLine): Statement {
+		val branches = mutableListOf(parseBranch(first))
+		var last = first
+		while (last.head != "else") {
+			val next = reader.peek() ?: break
+			val isShallower = next.indent != last.indent && last.indent.startsWith(next.indent)
+			if (next.head !in BRANCH_HEADS || isShallower) break
+			reader.next()
+			checkIndentChars(next)
+			branches += parseBranch(next)
+			last = next
+		}
+		return Statement.If(first.number, branches)
+	}
+
+	/** [line] の `if` か `elif` か `else` と、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。 */
+	private fun parseBranch(line: SourceLine): Branch {
+		val errorCount = errors.size
+		val lexer = Lexer(reader, line, line.indent.length + line.head.length)
+		val parser = StatementParser(lexer.tokenize())
+		val condition = try {
+			// 同じ行の中身は式とは限らないので、字句の間違いより先に調べる。
+			parser.checkBlockContent()
+			lexer.error?.let { throw it }
+			parser.parseBranchStart(line)
+		} catch (e: SyntaxException) {
+			report(e.line, e.kind, *e.args)
+			null
+		}
+		val isEmpty = reader.peek()?.let { isInBlock(it, line) } != true
+		if (isEmpty && errors.size == errorCount) report(line.number, ErrorKind.EMPTY_BLOCK)
+		return Branch(condition, parseBlock(line))
 	}
 
 	private fun parseCode(line: SourceLine): Statement? {
@@ -78,12 +134,12 @@ internal class Parser(private val source: SourceFile) {
 		}
 	}
 
-	/** [owner] より深くインデントされた行と、閉じ括弧で始まる行を読み飛ばす。中の間違いは報告しない。 */
+	/** [owner] のブロックの行と、閉じ括弧で始まる行を読み飛ばす。中の間違いは報告しない。 */
 	private fun skipBlock(owner: SourceLine) {
 		while (true) {
 			val line = reader.peek() ?: return
 			// 閉じ括弧で始まるコマンドは無いので、閉じられていない括弧がある文の続きとみなす。
-			if (line.indent.length <= owner.indent.length && line.head !in CLOSING_BRACKETS) return
+			if (!isInBlock(line, owner) && line.head !in CLOSING_BRACKETS) return
 			reader.next()
 			// 続きの行は、インデントが浅くてもブロックの一部になる。
 			skipContinued(line)
@@ -101,7 +157,8 @@ internal class Parser(private val source: SourceFile) {
 
 	private companion object {
 		val CLOSING_BRACKETS = setOf(")", "]", "}")
-		val SUPPORTED_HEADS = setOf("$") + DeclarationKind.entries.map { it.keyword }
+		val BRANCH_HEADS = setOf("elif", "else")
+		val SUPPORTED_HEADS = setOf("$", "pass") + DeclarationKind.entries.map { it.keyword }
 	}
 }
 
@@ -144,11 +201,53 @@ private class StatementParser(private val tokens: List<Token>) {
 
 	fun parseStatement(line: SourceLine): Statement {
 		val kind = DeclarationKind.of(line.head)
-		val statement =
-			if (kind == null) Statement.Evaluate(line.number, parseExpression()) else parseDeclare(line.number, kind)
+		val statement = when {
+			kind != null -> parseDeclare(line.number, kind)
+			line.head == "pass" -> Statement.Pass(line.number)
+			else -> Statement.Evaluate(line.number, parseExpression())
+		}
 		if (current !is Token.End) fail()
 		return statement
 	}
+
+	/** ブロックを始める `:`。括弧の中のもの、三項演算子のもの、`:{` で値を始めるものは除く。無ければ null。 */
+	private val blockColon: IndexedValue<Token>? by lazy {
+		var depth = 0
+		var ternaryCount = 0
+		tokens.withIndex().find { (index, token) ->
+			when (token.text) {
+				"(", "[", "{" -> depth++
+				")", "]", "}" -> depth = maxOf(depth - 1, 0)
+				"?" -> if (depth == 0) ternaryCount++
+			}
+			val isAfterValue = index > 0 && tokens[index - 1].let { it !is Token.Symbol || it.text in VALUE_ENDS }
+			val startsValue = !isAfterValue && tokens.getOrNull(index + 1)?.text == "{"
+			token.text == ":" && depth == 0 && !startsValue && ternaryCount-- == 0
+		}
+	}
+
+	/** ブロックを始める `:` と同じ行に、中身が無いことを確かめる。 */
+	fun checkBlockContent() {
+		val (index, colon) = blockColon ?: return
+		val next = tokens[index + 1]
+		if (next !is Token.End && next.line == colon.line) throw SyntaxException(colon.line, ErrorKind.BLOCK_ON_SAME_LINE)
+	}
+
+	/** `if` か `elif` か `else` の行を、行末の `:` まで読み、条件を返す。`else` では null。 */
+	fun parseBranchStart(line: SourceLine): Expression? {
+		var condition: Expression? = null
+		if (line.head != "else") {
+			// `(a) b` をキャストとして読む前に、`:` が無いことを伝える。`?` があれば、三項演算子の間違いかもしれない。
+			if (blockColon == null && tokens.none { it.text == "?" }) throw missingBlockColon()
+			condition = parseExpression()
+		}
+		if (current is Token.End) throw missingBlockColon()
+		expect(":")
+		if (current !is Token.End) fail()
+		return condition
+	}
+
+	private fun missingBlockColon() = SyntaxException(tokens.last().line, ErrorKind.MISSING_BLOCK_COLON)
 
 	/** `${` の次から `}` までを読む。 */
 	fun parseEmbedded(): Expression = parseExpression().also { expect("}") }
@@ -209,6 +308,12 @@ private class StatementParser(private val tokens: List<Token>) {
 				index++
 				return Expression.Assign(token.line, target, ASSIGNMENTS[token.text], parseExpression())
 			}
+			if (token.text == "?" && weakestRank >= CONDITIONAL_RANK) {
+				checkSpaces(token)
+				index++
+				left = parseChoices(token, left, ":")
+				continue
+			}
 			val operator = BinaryOperator.entries.find { it.symbol == token.text }
 			if (operator == null || operator.rank > weakestRank) return left
 			if (operator.isComparison && operator.rank == previous?.rank) {
@@ -218,6 +323,27 @@ private class StatementParser(private val tokens: List<Token>) {
 			index++
 			val right = parseExpression(if (operator.isRightAssociative) operator.rank else operator.rank - 1)
 			left = Expression.Binary(token.line, operator, left, right)
+		}
+	}
+
+	/** [opener] の `if` か `?` で選ぶ 2 つの値を、間の [separator] も含めて読む。 */
+	private fun parseChoices(opener: Token, condition: Expression, separator: String): Expression {
+		val whenTrue = parseExpression()
+		val token = current
+		if (token.text == separator) index++ else if (!isAtValueEnd()) fail()
+		if (isAtValueEnd()) throw SyntaxException(opener.line, ErrorKind.MISSING_ELSE_VALUE, opener.text, separator)
+		if (separator == ":") checkSpaces(token)
+		return Expression.Conditional(opener.line, condition, whenTrue, parseExpression(CONDITIONAL_RANK))
+	}
+
+	/** 式を囲む括弧、引数、ブロックを始める行などが、[current] で終わるか。 */
+	private fun isAtValueEnd(): Boolean =
+		current is Token.End || current.text in VALUE_ENDS || current.text == ":" && tokens[index + 1] is Token.End
+
+	/** 三項演算子の [symbol] の前後に、空白があることを確かめる。 */
+	private fun checkSpaces(symbol: Token) {
+		if (symbol is Token.Symbol && !symbol.isSpaced) {
+			throw SyntaxException(symbol.line, ErrorKind.MISSING_TERNARY_SPACE, symbol.text)
 		}
 	}
 
@@ -268,6 +394,8 @@ private class StatementParser(private val tokens: List<Token>) {
 			}
 			token is Token.Name -> parseName(token)
 			accept("(") -> parseParenthesized(token.line)
+			// `:{` ではない `:` は、値を始めるものではなく、ブロックの始まりか三項演算子の一部。
+			token.text == ":" && tokens[index + 1].text != "{" -> fail(emptySet())
 			else -> fail(UNSUPPORTED_PREFIXES)
 		}
 	}
@@ -306,7 +434,7 @@ private class StatementParser(private val tokens: List<Token>) {
 	/** `(名前)` の直後にあるとき、`(名前)` をクラスへのキャストとして読むトークンか。 */
 	private val Token.startsCastValue: Boolean
 		get() = when (this) {
-			is Token.Name -> text !in INVALID_NAMES || text in UNSUPPORTED_KEYWORDS || text == "true" || text == "false"
+			is Token.Name -> text !in INVALID_NAMES || text in UNSUPPORTED_KEYWORDS || text in VALUE_KEYWORDS
 			is Token.Symbol -> text in CAST_VALUE_START
 			is Token.End -> false
 			else -> true
@@ -317,6 +445,12 @@ private class StatementParser(private val tokens: List<Token>) {
 		if (current.text == "=") checkName(name)
 		if (name.text == "true" || name.text == "false") {
 			return Expression.BoolLiteral(name.line, name.text == "true")
+		}
+		if (name.text == "if") {
+			expect("(")
+			val condition = parseExpression()
+			expect(")")
+			return parseChoices(name, condition, "else")
 		}
 		if (name.text in UNSUPPORTED_KEYWORDS) unsupported(name)
 		checkName(name)
@@ -368,7 +502,10 @@ private class StatementParser(private val tokens: List<Token>) {
 
 	private companion object {
 		const val CAST_RANK = 4
+		const val CONDITIONAL_RANK = 14
 		const val ASSIGNMENT_RANK = 15
+
+		val VALUE_ENDS = setOf(")", "]", "}", ",")
 
 		/** 代入の記号と、複合代入で計算に使う演算子。 */
 		val ASSIGNMENTS: Map<String, BinaryOperator?> =
@@ -377,7 +514,7 @@ private class StatementParser(private val tokens: List<Token>) {
 		val INCREMENTS = mapOf("++" to BinaryOperator.ADD, "--" to BinaryOperator.SUBTRACT)
 
 		/** 式の後に続くもののうち、まだ対応していないものの最初の記号または語。 */
-		val UNSUPPORTED_OPERATORS = setOf("===", "!==", "?", ".", "[", "{", "in", "is")
+		val UNSUPPORTED_OPERATORS = setOf("===", "!==", "?.", "?:", "??", ".", "[", "{", "in", "is")
 
 		/** 式を始めるもののうち、まだ対応していないものの最初の記号。 */
 		val UNSUPPORTED_PREFIXES = setOf("#", "[", "{", ":")
@@ -389,6 +526,9 @@ private class StatementParser(private val tokens: List<Token>) {
 		val CAST_VALUE_START = setOf("(", "~", "!", "#")
 
 		/** まだ対応していない式を始める語。 */
-		val UNSUPPORTED_KEYWORDS = setOf("if", "when", "new", "this", "super", "instance", "null")
+		val UNSUPPORTED_KEYWORDS = setOf("when", "new", "this", "super", "instance", "null")
+
+		/** 式を始める語のうち、対応しているもの。 */
+		val VALUE_KEYWORDS = setOf("if", "true", "false")
 	}
 }
