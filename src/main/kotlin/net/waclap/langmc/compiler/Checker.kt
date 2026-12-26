@@ -41,13 +41,15 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	/** 今の行を囲むループ。内側のものほど後に並ぶ。 */
 	private val loops = mutableListOf<Loop>()
 
-	/** 最初の要素は、トップレベルのコードを持つ `main()`。 */
+	/** 最初の要素は、トップレベルのコードを持つ `main()I`。 */
 	fun check(script: Script): List<CheckedFunction> {
 		for (declaration in script.functions) addFunction(declaration)
 
 		val statements = script.statements.mapNotNull { checkStatement(it) }
 		AssignmentChecker(::report).checkBlock(statements)
-		val main = CheckedFunction(1, Function("main", emptyList(), emptyList()), emptyList(), statements, locals)
+		val function = Function("main", emptyList(), listOf(Type.INT))
+		// 最後まで進んだときは、値の無い `return` と同じ値を返す。
+		val main = CheckedFunction(1, function, emptyList(), statements + returnDefault(1), locals)
 
 		// トップレベルの定数は、宣言の位置によらず、すべての関数で使える。
 		topLevelVariables = variables
@@ -200,14 +202,16 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 
 	private fun checkReturn(statement: Statement.Return): CheckedStatement {
 		val line = statement.line
+		val expressions = statement.values
 		val function = function
 		if (function == null) {
-			report(line, ErrorKind.UNSUPPORTED_LINE, "return")
-			return CheckedStatement.Return(line, emptyList())
+			val value = expressions.firstOrNull() ?: return returnDefault(line)
+			if (expressions.size == 1) return CheckedStatement.Return(line, listOf(checkValue(value, Type.INT)))
+			report(line, ErrorKind.TOO_MANY_SCRIPT_RESULTS, "${expressions.size}")
+			return CheckedStatement.Return(line, expressions.map { checkValue(it, Type.UNKNOWN) })
 		}
 
 		val types = function.returnTypes
-		val expressions = statement.values
 		if (Type.UNKNOWN in types) return CheckedStatement.Return(line, expressions.map { checkValue(it, Type.UNKNOWN) })
 		if (expressions.size == types.size) {
 			return CheckedStatement.Return(line, expressions.zip(types) { value, type -> checkValue(value, type) })
@@ -225,6 +229,10 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		}
 		return CheckedStatement.Return(line, values)
 	}
+
+	/** 値の無い、トップレベルの `return`。 */
+	private fun returnDefault(line: Int) =
+		CheckedStatement.Return(line, listOf(CheckedExpression.Constant(line, Type.INT, DEFAULT_RESULT)))
 
 	private fun checkCommand(statement: Statement.Command): CheckedStatement {
 		val line = statement.line
@@ -1106,6 +1114,9 @@ private fun toDecimalNotation(text: String): String {
 	}
 	return "${sign}0x${hexDigits}p${unsigned.substringAfter('p', "0")}"
 }
+
+/** 値を返さずに終わったスクリプトの戻り値。 */
+private const val DEFAULT_RESULT = 1
 
 /** 行頭の語が、これに一致する文字だけなら、直後に埋め込んだ値と合わせて 1 つのコマンドの名前になりうる。 */
 private val COMMAND_NAME = Regex("[A-Za-z0-9_.:-]*")

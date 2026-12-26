@@ -71,5 +71,6 @@
   "langmc.error.invalid_command": "This command cannot be executed: %s",
   "langmc.error.unknown_command": "There is no command `%s`. To run the line as an expression, such as a function call, start it with `$` and a space",
   "langmc.error.function_too_large": "The function `%s` is too large to run. Split it into several functions",
-  "langmc.error.top_level_too_large": "The top-level code of this file is too large to run. Move part of it to functions"
+  "langmc.error.top_level_too_large": "The top-level code of this file is too large to run. Move part of it to functions",
+  "langmc.error.too_many_script_results": "A script can return only one value, but %s are written"
 }

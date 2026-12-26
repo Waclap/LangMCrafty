@@ -241,7 +241,7 @@ class ErrorReportTest {
 		kit.vm.confirm()
 
 		val errors = sources.map { source ->
-			kit.compiler.describe(assertFailsWith<McvmRuntimeException> { kit.vm.invokeStatic(source.className, "main()") })
+			kit.compiler.describe(assertFailsWith<McvmRuntimeException> { kit.vm.invokeStatic(source.className, "main()I") })
 		}
 
 		val expected = listOf(

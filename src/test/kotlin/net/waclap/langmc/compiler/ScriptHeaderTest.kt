@@ -91,6 +91,61 @@ class ScriptHeaderTest {
 		)
 	}
 
+	@Test
+	fun `トップレベルの return の値を返し、値が無いときと最後まで進んだときは 1 を返す`() {
+		val results = mapOf(
+			"return 5" to 5,
+			"return -2147483648" to Int.MIN_VALUE,
+			"return 0" to 0,
+			"return" to 1,
+			"" to 1,
+			"say a" to 1,
+			"val x = 4\nreturn x * 2" to 8,
+			"return run(\"return 7\")" to 7,
+			"fun f() -> int:\n    return 3\nreturn f()" to 3,
+			"if false:\n    return 2\nreturn 3" to 3,
+			"if false:\n    return 2" to 1,
+			"while true:\n    while true:\n        return 9" to 9,
+			"when 2:\n    case 1:\n        return 5\n    case 2:\n        return" to 1,
+		)
+
+		for ((source, result) in results) {
+			val kit = ScriptTestKit()
+			kit.load(source)
+			assertEquals(listOf(result, result), List(2) { kit.run() }, source)
+		}
+	}
+
+	@Test
+	fun `return の後の処理を実行しない`() {
+		val kit = ScriptTestKit()
+		kit.load("say a\nval x: int\nif test(\"return 1\"):\n    return\nelse:\n    § x = 1\nsay §x\nreturn 2".withDollars())
+
+		assertEquals(1, kit.run())
+
+		assertEquals(listOf("say a", "execute if return 1"), kit.commands)
+	}
+
+	@Test
+	fun `トップレベルの return に、int として扱えない値と 2 つ以上の値を書くと、エラーにする`() {
+		val pair = "fun pair() -> int, int:\n    return 1, 2\nfun none():\n    pass\n"
+		val errors = mapOf(
+			"return 5l" to listOf(error(1, ErrorKind.TYPE_MISMATCH, "int", "long")),
+			"return 1.5" to listOf(error(1, ErrorKind.TYPE_MISMATCH, "int", "float")),
+			"return \"a\"" to listOf(error(1, ErrorKind.TYPE_MISMATCH, "int", "string")),
+			"return true" to listOf(error(1, ErrorKind.TYPE_MISMATCH, "int", "bool")),
+			"return 3000000000" to listOf(error(1, ErrorKind.NUMBER_OUT_OF_RANGE, "3000000000", "int")),
+			"say a\nreturn 1, 2" to listOf(error(2, ErrorKind.TOO_MANY_SCRIPT_RESULTS, "2")),
+			"return 1l, x, \"a\"" to listOf(
+				error(1, ErrorKind.TOO_MANY_SCRIPT_RESULTS, "3"), error(1, ErrorKind.UNKNOWN_VARIABLE, "x"),
+			),
+			"${pair}return pair()" to listOf(error(5, ErrorKind.MULTIPLE_RETURN_VALUES, "2")),
+			"${pair}return none()" to listOf(error(5, ErrorKind.NO_RETURN_VALUE)),
+		)
+
+		for ((source, expected) in errors) assertEquals(expected, ScriptTestKit().compileErrors(source), source)
+	}
+
 	private fun error(line: Int, kind: ErrorKind, vararg args: String) =
 		CompileError("Test.lmc", line, kind, args.toList())
 }

@@ -104,7 +104,11 @@ class ScriptTestKit(
 		vm.confirm()
 	}
 
-	fun run() = vm.invokeStatic(CLASS_NAME, "main()")
+	/** 実行し、戻り値を返す。 */
+	fun run(): Int {
+		vm.invokeStatic(CLASS_NAME, "main()I")
+		return vm.popInt()
+	}
 
 	/** 実行が例外で止まることを確かめ、その例外を返す。 */
 	fun runError(): ScriptError = compiler.describe(assertFailsWith<McvmRuntimeException> { run() })

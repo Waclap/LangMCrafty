@@ -120,7 +120,8 @@ enum class ErrorKind {
 	INVALID_COMMAND,
 	UNKNOWN_COMMAND,
 	FUNCTION_TOO_LARGE,
-	TOP_LEVEL_TOO_LARGE;
+	TOP_LEVEL_TOO_LARGE,
+	TOO_MANY_SCRIPT_RESULTS;
 
 	val translationKey: String = "langmc.error.${name.lowercase()}"
 }
@@ -158,7 +159,7 @@ class Compiler(private val vm: Mcvm, private val host: CompilerHost) {
 	}
 
 	/**
-	 * [script] を、トップレベルのコードを `main()` に持つクラスとして登録する。
+	 * [script] を、トップレベルのコードを `main()I` に持つクラスとして登録する。
 	 *
 	 * ソースに間違いがあるときは、何も登録せず、構文エラーも含めて返す。
 	 */

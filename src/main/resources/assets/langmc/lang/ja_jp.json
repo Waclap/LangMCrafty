@@ -71,5 +71,6 @@
   "langmc.error.invalid_command": "このコマンドは実行できません: %s",
   "langmc.error.unknown_command": "`%s` というコマンドはありません。関数の呼び出しなどの式を実行する場合は、行頭に `$` と空白を付けてください",
   "langmc.error.function_too_large": "関数 `%s` が大きすぎて、実行できません。複数の関数に分けてください",
-  "langmc.error.top_level_too_large": "このファイルのトップレベルのコードが大きすぎて、実行できません。一部を関数に移してください"
+  "langmc.error.top_level_too_large": "このファイルのトップレベルのコードが大きすぎて、実行できません。一部を関数に移してください",
+  "langmc.error.too_many_script_results": "スクリプトが返せる値は 1 つだけですが、%s 個書かれています"
 }
