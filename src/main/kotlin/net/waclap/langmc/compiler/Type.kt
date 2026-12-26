@@ -18,6 +18,9 @@ internal enum class Type(val signature: String) {
 	/** 値を返さない関数の呼び出し。 */
 	NONE(""),
 
+	/** 複数の値を返す関数の呼び出し。1 つの値としては使えない。 */
+	MULTIPLE(""),
+
 	/** 間違いがあって型を決められなかった式。この型が関わる検査では、エラーを追加しない。 */
 	UNKNOWN("");
 
@@ -46,6 +49,6 @@ internal enum class Type(val signature: String) {
 
 	companion object {
 		/** ソースに [name] と書く型。無ければ null。 */
-		fun named(name: String): Type? = entries.find { it.sourceName == name && it != NONE && it != UNKNOWN }
+		fun named(name: String): Type? = entries.find { it.sourceName == name && it.signature.isNotEmpty() }
 	}
 }

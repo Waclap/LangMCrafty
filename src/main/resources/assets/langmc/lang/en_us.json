@@ -44,6 +44,8 @@
   "langmc.error.unknown_argument": "`%1$s` has no parameter named `%2$s`. To pass the value of an assignment, enclose it in parentheses, like `(%2$s = ...)`",
   "langmc.error.duplicate_argument": "More than one value is passed to `%s` for the parameter `%s`",
   "langmc.error.no_return_value": "This function does not return a value, so its call cannot be used as a value",
+  "langmc.error.multiple_return_values": "This call returns %s values, so it cannot be used as a single value. Receive them with a declaration, like `val a, b = ...`",
+  "langmc.error.wrong_variable_count": "Wrong number of variables. The right side has %s value(s), but %s name(s) are written. Use `_` for a value you do not need",
   "langmc.error.type_mismatch": "Type mismatch. `%s` is required, but this is `%s`",
   "langmc.error.invalid_operand": "`%s` cannot be applied to `%s`",
   "langmc.error.invalid_operands": "`%s` cannot be applied to `%s` and `%s`. If they are different numeric types, cast one of them",

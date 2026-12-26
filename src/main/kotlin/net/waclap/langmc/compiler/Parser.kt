@@ -382,12 +382,18 @@ private class StatementParser(
 			}
 			line.head == "pass" -> Statement.Pass(line.number)
 			line.head == "return" -> {
-				val value = if (current is Token.End) null else parseExpression()
-				// 複数の戻り値。
-				if (current.text == ",") unsupported(current)
-				Statement.Return(line.number, value)
+				val values = mutableListOf<Expression>()
+				if (current !is Token.End) {
+					do values += parseExpression() while (accept(","))
+				}
+				Statement.Return(line.number, values)
 			}
-			else -> Statement.Evaluate(line.number, parseExpression())
+			else -> {
+				// 宣言済みの変数での、複数の値の受け取り。
+				val targets = tokens.takeWhile { it is Token.Name || it.text == "," }
+				if (tokens[targets.size].text == "=") targets.find { it.text == "," }?.let { unsupported(it) }
+				Statement.Evaluate(line.number, parseExpression())
+			}
 		}
 		expectEnd()
 		return statement
@@ -509,10 +515,13 @@ private class StatementParser(
 				if (parameters.last().default == null) fail(UNSUPPORTED_TYPE_SUFFIXES) else fail()
 			}
 		}
-		val returnType = if (accept("->")) parseType() else Type.NONE
+		val returnTypes = mutableListOf<Type>()
+		if (accept("->")) {
+			do returnTypes += parseType() while (accept(","))
+		}
 		if (current is Token.End) throw missingBlockColon()
-		if (!accept(":")) fail(if (returnType == Type.NONE) emptySet() else UNSUPPORTED_RETURN_SUFFIXES)
-		return FunctionHeader(name.text, parameters, returnType)
+		if (!accept(":")) fail(if (returnTypes.isEmpty()) emptySet() else UNSUPPORTED_RETURN_SUFFIXES)
+		return FunctionHeader(name.text, parameters, returnTypes)
 	}
 
 	private fun parseParameter(): Parameter {
@@ -550,7 +559,7 @@ private class StatementParser(
 				}
 			}
 		}
-		return FunctionHeader((name as? Token.Name)?.text, parameters, Type.UNKNOWN)
+		return FunctionHeader((name as? Token.Name)?.text, parameters, listOf(Type.UNKNOWN))
 	}
 
 	private fun missingBlockColon() = SyntaxException(tokens.last().line, ErrorKind.MISSING_BLOCK_COLON)
@@ -560,8 +569,11 @@ private class StatementParser(
 
 	/** 宣言の途中に間違いがあっても読み取れる、変数の名前。 */
 	fun declaredNames(): List<String> = tokens
-		.takeWhile { it is Token.Name || it.text == "," || it.text == "(" }
-		.filter { it is Token.Name && it.text !in INVALID_NAMES }
+		.takeWhile { it is Token.Name || it.text in setOf(",", "(", ":") }
+		// `:` の後は型の名前。
+		.filterIndexed { index, token ->
+			token is Token.Name && token.text !in INVALID_NAMES && tokens.getOrNull(index - 1)?.text != ":"
+		}
 		.map { it.text }
 
 	private fun parseDeclare(line: Int, kind: DeclarationKind): Statement {
@@ -573,10 +585,11 @@ private class StatementParser(
 			fail(emptySet())
 		}
 		index++
-		// 複数の値の受け取り。関数の結果なので、定数にはできない。
 		if (current.text == ",") {
+			// 関数の結果は、定数にはできない。
 			if (isConst) fail(emptySet())
-			unsupported(current)
+			index--
+			return parseReceive(line, kind)
 		}
 		checkName(name)
 
@@ -588,6 +601,20 @@ private class StatementParser(
 		}
 		if (!accept("=")) fail(if (type == null) emptySet() else UNSUPPORTED_TYPE_SUFFIXES)
 		return Statement.Declare(line, name.text, kind, type, parseExpression())
+	}
+
+	/** 複数の値の受け取りを、最初の名前から読む。 */
+	private fun parseReceive(line: Int, kind: DeclarationKind): Statement {
+		val names = mutableListOf<String?>()
+		do {
+			val name = current
+			if (name !is Token.Name) fail(emptySet())
+			if (name.text != "_") checkName(name)
+			names += name.text.takeIf { it != "_" }
+			index++
+		} while (accept(","))
+		if (!accept("=")) fail(emptySet())
+		return Statement.Receive(line, names, kind, parseExpression())
 	}
 
 	private fun parseType(): Type {
@@ -866,7 +893,7 @@ private class StatementParser(
 		val UNSUPPORTED_RECEIVER_SUFFIXES = setOf(".", "?.", "?", "[", "<")
 
 		/** 戻り値の型の後に続くもののうち、まだ対応していないものの最初の記号。`?:` は、nullable 型とブロックの始まり。 */
-		val UNSUPPORTED_RETURN_SUFFIXES = UNSUPPORTED_TYPE_SUFFIXES + setOf(",", "?:")
+		val UNSUPPORTED_RETURN_SUFFIXES = UNSUPPORTED_TYPE_SUFFIXES + "?:"
 
 		/** 関数の名前の前に書く修飾子。まだ対応していない。 */
 		val FUNCTION_MODIFIERS = setOf(

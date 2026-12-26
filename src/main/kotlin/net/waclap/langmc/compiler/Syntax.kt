@@ -15,11 +15,11 @@ internal class FunctionDeclaration(
 )
 
 /**
- * 関数の名前、引数、戻り値の型。[returnType] は、戻り値が無ければ [Type.NONE]。
+ * 関数の名前、引数、戻り値の型。
  *
- * 間違いがあれば、[returnType] は [Type.UNKNOWN]。[name] は、読み取れなければ null。
+ * 間違いがあれば、[returnTypes] は [Type.UNKNOWN] だけになる。[name] は、読み取れなければ null。
  */
-internal class FunctionHeader(val name: String?, val parameters: List<Parameter>, val returnType: Type)
+internal class FunctionHeader(val name: String?, val parameters: List<Parameter>, val returnTypes: List<Type>)
 
 /** 関数の引数。[default] は、デフォルト値が無ければ null。間違いがあって型を読み取れなければ、[type] は [Type.UNKNOWN]。 */
 internal class Parameter(val line: Int, val name: String, val type: Type, val default: Expression?)
@@ -46,6 +46,14 @@ internal sealed interface Statement {
 		val value: Expression?,
 	) : Statement
 
+	/** 複数の値を返す [value] の結果を、[names] の変数で順に受け取る宣言。`_` で捨てる値の名前は null。[kind] は定数にならない。 */
+	class Receive(
+		override val line: Int,
+		val names: List<String?>,
+		val kind: DeclarationKind,
+		val value: Expression,
+	) : Statement
+
 	/** `if` と、それに続く `elif` と `else`。[branches] を上から順に調べ、最初に条件に合ったものだけを実行する。 */
 	class If(override val line: Int, val branches: List<Branch>) : Statement
 
@@ -63,8 +71,8 @@ internal sealed interface Statement {
 	/** `break` か `continue`。[label] が null なら、一番内側のループに対して働く。 */
 	class Jump(override val line: Int, val kind: JumpKind, val label: String?) : Statement
 
-	/** `return`。[value] は、書かれていなければ null。 */
-	class Return(override val line: Int, val value: Expression?) : Statement
+	/** `return`。[values] は、書かれていなければ空。 */
+	class Return(override val line: Int, val values: List<Expression>) : Statement
 
 	/** 何もしない行。 */
 	class Pass(override val line: Int) : Statement

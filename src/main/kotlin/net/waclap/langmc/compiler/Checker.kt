@@ -41,7 +41,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 
 		val statements = script.statements.mapNotNull { checkStatement(it) }
 		AssignmentChecker(::report).checkBlock(statements)
-		val main = CheckedFunction(1, Function("main", emptyList(), Type.NONE), emptyList(), statements, locals)
+		val main = CheckedFunction(1, Function("main", emptyList(), emptyList()), emptyList(), statements, locals)
 
 		// トップレベルの定数は、宣言の位置によらず、すべての関数で使える。
 		topLevelVariables = variables
@@ -67,7 +67,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		if (required != null) report(required.line, ErrorKind.MISSING_DEFAULT_VALUE, required.name)
 		val hasDuplicateParameter = header.parameters.distinctBy { it.name }.size < header.parameters.size
 		// どの定義や引数のつもりか分からないときは、呼び出しの間違いを報告しない。
-		val isUnknown = isReserved || isDuplicate || header.returnType == Type.UNKNOWN ||
+		val isUnknown = isReserved || isDuplicate || Type.UNKNOWN in header.returnTypes ||
 			required != null || hasDuplicateParameter
 		functions[name] = if (isUnknown) null else createFunction(header)
 	}
@@ -76,10 +76,10 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		val name = header.name.orEmpty()
 		val parameters = header.parameters.map { parameter ->
 			// `:` は言語の名前に使えないので、スクリプトの関数と重ならない。
-			val default = parameter.default?.let { Function("$name:${parameter.name}", emptyList(), parameter.type) }
+			val default = parameter.default?.let { Function("$name:${parameter.name}", emptyList(), listOf(parameter.type)) }
 			FunctionParameter(parameter.name, parameter.type, default)
 		}
-		return Function(name, parameters, header.returnType)
+		return Function(name, parameters, header.returnTypes)
 	}
 
 	/** [declaration] の関数と、そのデフォルト値を計算する関数を調べる。 */
@@ -101,7 +101,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		val statements = checkBlock(declaration.body)
 		val assignmentChecker = AssignmentChecker(::report)
 		assignmentChecker.checkBlock(statements)
-		val needsReturn = checked.returnType != Type.NONE && checked.returnType != Type.UNKNOWN
+		val needsReturn = checked.returnTypes.isNotEmpty() && Type.UNKNOWN !in checked.returnTypes
 		if (needsReturn && assignmentChecker.isEndReached && !declaration.hasSyntaxError) {
 			report(declaration.line, ErrorKind.MISSING_RETURN, name)
 		}
@@ -120,7 +120,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			val default = parameter.default ?: return@mapNotNull null
 			locals = Locals()
 			val value = checkValue(expression, declaration.type)
-			val statement = CheckedStatement.Return(expression.line, value)
+			val statement = CheckedStatement.Return(expression.line, listOf(value))
 			CheckedFunction(expression.line, default, emptyList(), listOf(statement), locals)
 		}
 		unusableParameters = emptySet()
@@ -143,6 +143,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		is Statement.Command -> checkCommand(statement)
 		is Statement.Evaluate -> CheckedStatement.Evaluate(statement.line, checkExpression(statement.expression))
 		is Statement.Declare -> checkDeclare(statement)
+		is Statement.Receive -> checkReceive(statement)
 		is Statement.If -> {
 			val branches = statement.branches.map { branch ->
 				CheckedBranch(branch.condition?.let { checkValue(it, Type.BOOL) }, checkBlock(branch.body))
@@ -193,21 +194,26 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		val function = function
 		if (function == null) {
 			report(line, ErrorKind.UNSUPPORTED_LINE, "return")
-			return CheckedStatement.Return(line, null)
+			return CheckedStatement.Return(line, emptyList())
 		}
 
-		val type = function.returnType
-		val value = when {
-			statement.value == null -> null
-			type == Type.NONE -> checkExpression(statement.value)
-			else -> checkValue(statement.value, type)
+		val types = function.returnTypes
+		val expressions = statement.values
+		if (Type.UNKNOWN in types) return CheckedStatement.Return(line, expressions.map { checkValue(it, Type.UNKNOWN) })
+		if (expressions.size == types.size) {
+			return CheckedStatement.Return(line, expressions.zip(types) { value, type -> checkValue(value, type) })
 		}
-		val expectedCount = if (type == Type.NONE) 0 else 1
-		val count = if (value == null) 0 else 1
-		if (type != Type.UNKNOWN && count != expectedCount) {
-			report(line, ErrorKind.WRONG_RETURN_COUNT, function.name, "$expectedCount", "$count")
+
+		// どの戻り値のつもりか分からないので、型は調べない。
+		val values = expressions.map { checkExpression(it, Type.UNKNOWN) }
+		val multiple = values.find { it.type == Type.MULTIPLE }
+		if (multiple != null && types.isNotEmpty()) {
+			// 数が違う原因は、複数の戻り値をそのまま返そうとしたことにある。
+			report(multiple.line, ErrorKind.MULTIPLE_RETURN_VALUES, "${multiple.valueTypes.size}")
+		} else {
+			report(line, ErrorKind.WRONG_RETURN_COUNT, function.name, "${types.size}", "${values.size}")
 		}
-		return CheckedStatement.Return(line, value)
+		return CheckedStatement.Return(line, values)
 	}
 
 	private fun checkCommand(statement: Statement.Command): CheckedStatement {
@@ -252,6 +258,38 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			CheckedStatement.Declare(line, name, variable)
 		} else {
 			CheckedStatement.Evaluate(line, CheckedExpression.Assign(line, variable, value))
+		}
+	}
+
+	private fun checkReceive(statement: Statement.Receive): CheckedStatement {
+		val line = statement.line
+		val names = statement.names
+		val value = checkExpression(statement.value)
+		val types = value.valueTypes
+		if (value.type == Type.NONE) {
+			report(value.line, ErrorKind.NO_RETURN_VALUE)
+		} else if (value.type != Type.UNKNOWN && types.size != names.size) {
+			report(line, ErrorKind.WRONG_VARIABLE_COUNT, "${types.size}", "${names.size}")
+		}
+
+		val hasTypes = value.type == Type.MULTIPLE && types.size == names.size
+		var hasDuplicate = false
+		val declared = names.mapIndexed { index, name ->
+			if (name == null) return@mapIndexed null
+			val isDuplicate = name in variables || name in constants
+			if (isDuplicate) report(line, ErrorKind.DUPLICATE_VARIABLE, name)
+			hasDuplicate = hasDuplicate || isDuplicate
+			if (isDuplicate || !hasTypes) {
+				addUnknownVariable(name)
+				return@mapIndexed null
+			}
+			locals.add(types[index], isReadOnly = statement.kind == DeclarationKind.VAL).also { variables[name] = it }
+		}
+		return when {
+			// 宣言済みの変数への代入のつもりだったかもしれない。
+			hasDuplicate -> unreadable(line)
+			!hasTypes -> CheckedStatement.Evaluate(line, CheckedExpression.Invalid(line, listOf(value)))
+			else -> CheckedStatement.Receive(line, value, declared)
 		}
 	}
 
@@ -300,7 +338,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	}
 
 	/**
-	 * 値の無い式も受け付ける。値が必要な場所では [checkValue] か [checkOperand] を使う。
+	 * 値の無い式と、複数の値を返す呼び出しも受け付ける。値が必要な場所では [checkValue] か [checkOperand] を使う。
 	 *
 	 * [required] は、この場所に必要な型。リテラルの型を選ぶためだけに使い、式の型が違ってもエラーにしない。
 	 */
@@ -418,8 +456,8 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	private fun checkConditional(conditional: Expression.Conditional, required: Type?): CheckedExpression {
 		val line = conditional.line
 		val condition = checkValue(conditional.condition, Type.BOOL)
-		val whenTrue = checkExpression(conditional.whenTrue, required)
-		val whenFalse = checkExpression(conditional.whenFalse, required)
+		val whenTrue = checkChoice(conditional.whenTrue, required)
+		val whenFalse = checkChoice(conditional.whenFalse, required)
 		val result = CheckedExpression.Conditional(line, condition, whenTrue, whenFalse)
 		val parts = listOf(result)
 		return when {
@@ -439,7 +477,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	private fun checkWhen(expression: Expression.When, required: Type?): CheckedExpression {
 		val errorCount = errors.size
 		val selection = checkSelection(expression.subject, expression.cases) { content ->
-			content?.let { checkExpression(it, required) } ?: CheckedExpression.Invalid(expression.line)
+			content?.let { checkChoice(it, required) } ?: CheckedExpression.Invalid(expression.line)
 		}
 		val contents = selection.cases.map { it.content }
 		val known = contents.filter { it.type != Type.UNKNOWN }
@@ -500,9 +538,16 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 
 	/** 値のある式を調べる。[checkValue] と違い、[required] の型の値にはしない。 */
 	private fun checkOperand(expression: Expression, required: Type? = null): CheckedExpression {
-		val value = checkExpression(expression, required)
+		val value = checkChoice(expression, required)
 		if (value.type != Type.NONE) return value
 		return invalid(expression.line, ErrorKind.NO_RETURN_VALUE, parts = listOf(value))
+	}
+
+	/** 値が 1 つか、値の無い式を調べる。 */
+	private fun checkChoice(expression: Expression, required: Type?): CheckedExpression {
+		val value = checkExpression(expression, required)
+		if (value.type != Type.MULTIPLE) return value
+		return invalid(value.line, ErrorKind.MULTIPLE_RETURN_VALUES, "${value.valueTypes.size}", parts = listOf(value))
 	}
 
 	private fun checkCast(cast: Expression.Cast): CheckedExpression {
@@ -713,6 +758,7 @@ private class AssignmentChecker(private val report: (line: Int, kind: ErrorKind,
 		when (statement) {
 			is CheckedStatement.Command -> checkExpression(statement.command)
 			is CheckedStatement.Evaluate -> checkExpression(statement.expression)
+			is CheckedStatement.Receive -> checkExpression(statement.value)
 			is CheckedStatement.Declare -> {
 				names[statement.variable] = statement.name
 				state = state?.let { Assignments(it.unassigned + statement.variable, it.assigned) }
@@ -735,7 +781,7 @@ private class AssignmentChecker(private val report: (line: Int, kind: ErrorKind,
 				state = null
 			}
 			is CheckedStatement.Return -> {
-				if (statement.value != null) checkExpression(statement.value)
+				for (value in statement.values) checkExpression(value)
 				state = null
 			}
 		}

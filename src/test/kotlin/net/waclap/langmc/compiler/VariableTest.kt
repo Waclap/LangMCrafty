@@ -268,7 +268,6 @@ class VariableTest {
 	@Test
 	fun `まだ対応していない宣言と代入を、そのことを示すエラーにする`() {
 		val errors = mapOf(
-			"val c, _, d = f()" to ",",
 			"val (e, _) = f()" to "(",
 			"val g: Player = 1" to "Player",
 			"val h: none = 1" to "none",
@@ -303,7 +302,7 @@ class VariableTest {
 			"val x = print(1)" to error(1, ErrorKind.NO_RETURN_VALUE),
 			"val x" to error(1, ErrorKind.MISSING_TYPE_AND_VALUE, "x"),
 			"val x: Player = 1" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "Player"),
-			"val _, x = f()" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, ","),
+			"val _, x = f()" to error(1, ErrorKind.UNKNOWN_FUNCTION, "f"),
 			"val (_, x) = f()" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "("),
 			"const x" to error(1, ErrorKind.MISSING_CONSTANT_VALUE, "x"),
 			"const _, x = 1" to error(1, ErrorKind.UNEXPECTED_TOKEN, ","),
@@ -322,6 +321,82 @@ class VariableTest {
 		for (declaration in listOf("var x = 1 2", "val x: int 1", "val x")) {
 			assertEquals(1, compileErrors("$declaration\n\$ x = \"a\"\n\$ x = 1").size, declaration)
 		}
+	}
+
+	@Test
+	fun `複数の値を受け取る変数も、名前の重なりと宣言の位置を調べる`() {
+		val function = "fun f(a: int) -> int, string:\n    return a, \"a\"\n"
+		assertErrors(
+			function + """
+			val x, x = f(1)
+			val y = 1
+			val y, z = f(1)
+			${'$'} print(z + x)
+			val a, b = f(a)
+			if true:
+			    val c, y = f(1)
+			    val d, _ = f(1)
+			${'$'} print(d)
+			${'$'} print(_)
+			const E = 1
+			val E, g = f(1)
+			val h, _ = f(1)
+			${'$'} h = 2
+			val s: int
+			val i, j = f(s)
+			""".trimIndent(),
+			error(3, ErrorKind.DUPLICATE_VARIABLE, "x"),
+			error(5, ErrorKind.DUPLICATE_VARIABLE, "y"),
+			error(7, ErrorKind.UNKNOWN_VARIABLE, "a"),
+			error(9, ErrorKind.DUPLICATE_VARIABLE, "y"),
+			error(11, ErrorKind.UNKNOWN_VARIABLE, "d"),
+			error(12, ErrorKind.INVALID_NAME, "_"),
+			error(14, ErrorKind.DUPLICATE_VARIABLE, "E"),
+			error(16, ErrorKind.READ_ONLY_VARIABLE, "h"),
+			error(18, ErrorKind.UNASSIGNED_VARIABLE, "s"),
+		)
+	}
+
+	@Test
+	fun `変数の数と値の数が違うと、宣言の行のエラーにする`() {
+		val functions = "fun f() -> int, int, int:\n    return 1, 2, 3\nfun g() -> int:\n    return 1\nfun h():\n    pass\n"
+		val declarations = mapOf(
+			"val x, y = f()" to error(7, ErrorKind.WRONG_VARIABLE_COUNT, "3", "2"),
+			"var x, _, y, _ = f()" to error(7, ErrorKind.WRONG_VARIABLE_COUNT, "3", "4"),
+			"val x, y = g()" to error(7, ErrorKind.WRONG_VARIABLE_COUNT, "1", "2"),
+			"val x, y = 1" to error(7, ErrorKind.WRONG_VARIABLE_COUNT, "1", "2"),
+			"val x, y = h()" to error(7, ErrorKind.NO_RETURN_VALUE),
+			"val x, y = print(1)" to error(7, ErrorKind.NO_RETURN_VALUE),
+			"val x, y = missing()" to error(7, ErrorKind.UNKNOWN_FUNCTION, "missing"),
+			"val x, y = f(1)" to error(7, ErrorKind.TOO_MANY_ARGUMENTS, "f", "0", "1"),
+		)
+		for ((declaration, expected) in declarations) {
+			assertErrors("$functions$declaration\nval s: string = x\nval b: bool = y\n\$ x = \"a\"", expected)
+		}
+	}
+
+	@Test
+	fun `複数の値の受け取りとして読めない行をエラーにする`() {
+		val errors = mapOf(
+			"val x, = f()" to error(1, ErrorKind.UNEXPECTED_TOKEN, "="),
+			"val x, y" to error(1, ErrorKind.UNEXPECTED_END),
+			"val x, y =" to error(1, ErrorKind.UNEXPECTED_END),
+			"val x, y: int = f()" to error(1, ErrorKind.UNEXPECTED_TOKEN, ":"),
+			"val x: int, y = f()" to error(1, ErrorKind.UNEXPECTED_TOKEN, ","),
+			"val x: int, y: int = f()" to error(1, ErrorKind.UNEXPECTED_TOKEN, ","),
+			"val x, 1, y = f()" to error(1, ErrorKind.UNEXPECTED_TOKEN, "1"),
+			"val x, if = f()" to error(1, ErrorKind.INVALID_NAME, "if"),
+			"val x, y += f()" to error(1, ErrorKind.UNEXPECTED_TOKEN, "+="),
+			"val x, y = 1, 2" to error(1, ErrorKind.UNEXPECTED_TOKEN, ","),
+			"const x, y = f()" to error(1, ErrorKind.UNEXPECTED_TOKEN, ","),
+			"val _ = 1" to error(1, ErrorKind.INVALID_NAME, "_"),
+		)
+		for ((source, expected) in errors) {
+			val use = if ("x" in source && "y" in source && "1, y" !in source) "\n\$ print(x + y)" else ""
+			assertErrors(source + use, expected)
+		}
+		assertErrors("var x = 1\nvar y = 1\n\$ x, y = f()", error(3, ErrorKind.UNSUPPORTED_SYNTAX, ","))
+		assertErrors("var x = 1\n\$ x, 1", error(2, ErrorKind.UNEXPECTED_TOKEN, ","))
 	}
 
 	@Test

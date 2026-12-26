@@ -135,7 +135,14 @@ private fun FrameImage.appendStatement(statement: CheckedStatement, output: Outp
 				appendStore(expression.variable)
 			} else {
 				appendExpression(expression, output)
-				appendDrop(expression.type)
+				for (type in expression.valueTypes.asReversed()) appendDrop(type)
+			}
+		}
+		is CheckedStatement.Receive -> {
+			appendExpression(statement.value, output)
+			// 後の戻り値ほど、スタックの上にある。
+			for ((type, variable) in statement.value.valueTypes.zip(statement.variables).asReversed()) {
+				if (variable == null) appendDrop(type) else appendStore(variable)
 			}
 		}
 		// 値は、最初の代入で入る。
@@ -177,7 +184,7 @@ private fun FrameImage.appendStatement(statement: CheckedStatement, output: Outp
 			appendIndex(if (statement.kind == JumpKind.BREAK) anchors.end else anchors.start)
 		}
 		is CheckedStatement.Return -> {
-			if (statement.value != null) appendExpression(statement.value, output)
+			for (value in statement.values) appendExpression(value, output)
 			append(I.RET)
 		}
 	}
@@ -490,7 +497,7 @@ private fun FrameImage.appendToText(type: Type) {
 		Type.LONG -> append(I.L2T)
 		Type.FLOAT, Type.DOUBLE -> appendCall(RUNTIME_CLASS, "text(${type.signature})T")
 		Type.STRING -> {}
-		Type.NONE, Type.UNKNOWN -> error("$type has no value")
+		Type.NONE, Type.MULTIPLE, Type.UNKNOWN -> error("$type is not a single value")
 	}
 }
 
@@ -510,8 +517,7 @@ private fun FrameImage.appendDrop(type: Type) {
 		Type.BOOL, Type.CHAR, Type.BYTE, Type.SHORT, Type.INT, Type.FLOAT -> append(I.DROP_I)
 		Type.LONG, Type.DOUBLE -> append(I.DROP_L)
 		Type.STRING -> append(I.DROP_T)
-		Type.NONE -> {}
-		Type.UNKNOWN -> error("$type has no value")
+		Type.NONE, Type.MULTIPLE, Type.UNKNOWN -> error("$type is not a single value")
 	}
 }
 

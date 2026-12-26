@@ -44,6 +44,8 @@
   "langmc.error.unknown_argument": "`%1$s` に、`%2$s` という名前の引数はありません。変数に代入した値を渡す場合は、`(%2$s = ...)` のように括弧で囲んでください",
   "langmc.error.duplicate_argument": "`%s` の引数 `%s` に、値が 2 回以上渡されています",
   "langmc.error.no_return_value": "値を返さない関数の呼び出しは、値として使えません",
+  "langmc.error.multiple_return_values": "この呼び出しは %s 個の値を返すので、1 つの値としては使えません。`val a, b = ...` のように、宣言で受け取ってください",
+  "langmc.error.wrong_variable_count": "受け取る変数の数が違います。右側の値は %s 個ですが、名前は %s 個書かれています。使わない値は `_` で受け取ってください",
   "langmc.error.type_mismatch": "型が違います。`%s` が必要ですが、`%s` です",
   "langmc.error.invalid_operand": "`%s` は、`%s` の値には使えません",
   "langmc.error.invalid_operands": "`%s` は、`%s` と `%s` の値には使えません。数値の型が違う場合は、片方をキャストしてください",

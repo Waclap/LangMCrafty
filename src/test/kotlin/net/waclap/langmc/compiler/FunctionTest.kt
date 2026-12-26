@@ -683,6 +683,208 @@ class FunctionTest {
 	}
 
 	@Test
+	fun `複数の戻り値を順に受け取り、下線の値だけを捨てる`() {
+		val kit = run(
+			"""
+			fun healthInfo(name: string) -> int, double, string:
+			    say §name
+			    return 1, 0.5, name + "!"
+
+			val a, b, c = healthInfo("a")
+			var d, _, e = healthInfo("b")
+			§ d += 1
+			val _, f, _ = healthInfo("c")
+			val _, _, _ = healthInfo("d")
+			§ healthInfo("e")
+			§ print("§a §b §c §d §e §f")
+			""",
+		)
+
+		assertEquals(listOf("1 0.5 a! 2 b! 0.5"), kit.printed)
+		assertEquals(listOf("say a", "say b", "say c", "say d", "say e"), kit.commands)
+	}
+
+	@Test
+	fun `すべての型の組み合わせで、戻り値を正しい順に受け取る`() {
+		val values = listOf(
+			Triple("bool", "true", "true"), Triple("char", "'a'", "a"), Triple("byte", "-1b", "-1"), Triple("short", "2s", "2"),
+			Triple("int", "3", "3"), Triple("long", "4l", "4"), Triple("float", "5", "5.0"), Triple("double", "0.1", "0.1"),
+			Triple("string", "\"s\"", "s"),
+		)
+		for (first in values) {
+			for (second in values) {
+				val (type, value, text) = first
+				val (otherType, otherValue, otherText) = second
+				assertPrinted(
+					"fun f() -> $type, $otherType, $type, $otherType:\n    return $value, $otherValue, $value, $otherValue\n" +
+						"val a, b, c, d = f()\nval x, _, _, y = f()\nval _, z, w, _ = f()\n§ print(\"§a §b §c §d §x §y §z §w\")",
+					"$text $otherText $text $otherText $text $otherText $otherText $text",
+				)
+			}
+		}
+		assertPrinted(
+			"""
+			fun f(a: int, b: long, c: string) -> int, long, string, int, long, string, double, bool:
+			    return a, b, c, a + 1, b + 1l, c + "2", 0.5, a == 1
+			val a, b, c, d, e, f, g, h = f(1, 10l, "s")
+			val _, i, _, j, _, k, _, l = f(5, 50l, "t")
+			§ print("§a §b §c §d §e §f §g §h §i §j §k §l")
+			""",
+			"1 10 s 2 11 s2 0.5 true 50 6 t2 false",
+		)
+	}
+
+	@Test
+	fun `複数の戻り値を、書かれた順に計算し、それぞれの型の値にする`() {
+		val kit = run(
+			"""
+			fun i(x: int) -> int:
+			    say i§x
+			    § run("fail")
+			    return x
+			fun f(x: int) -> double, float, int, double, string:
+			    return i(x), 1, i(2), 0.1, when x:
+			        case 1 -> "one"
+			        else -> "other"
+			val a, b, c, d, e = (f(1))
+			§ print("§a §b §c §d §e")
+			""",
+		)
+
+		assertEquals(listOf("1.0 1.0 2 0.1 one"), kit.printed)
+		assertEquals(listOf("say i1", "fail", "say i2", "fail"), kit.commands)
+	}
+
+	@Test
+	fun `複数の戻り値を、分岐、再帰、入れ替えた引数、省略した引数と組み合わせる`() = assertPrinted(
+		"""
+		fun divide(a: int, b: int = 3) -> int, int:
+		    if b == 0:
+		        return 0, 0
+		    else:
+		        return a / b, a % b
+		fun fibonacci(n: int) -> long, long, string:
+		    if n == 0:
+		        return 0l, 1l, ""
+		    val a, b, s = fibonacci(n - 1)
+		    return b, a + b, s + n
+		var i = 7
+		val q, r = divide(b = i--, a = i * 5)
+		val q2, r2 = divide(10)
+		while i < 8:
+		    val x, y = divide(b = 2, a = i)
+		    § i += 1
+		    § print("§x §y")
+		val _, f, s = fibonacci(9)
+		§ print("§q §r §q2 §r2 §f §s")
+		""".replace("s + n", "s + \"§n\""),
+		"3 0", "3 1", "4 2 3 1 55 123456789",
+	)
+
+	@Test
+	fun `何度呼び出しても、受け取らなかった戻り値をスタックに残さない`() {
+		val values = mapOf("int" to "1", "long" to "1l", "double" to "1.5d", "string" to "\"a\"", "bool" to "true")
+		for ((type, value) in values) {
+			for (call in listOf("§ f(1)", "§ f(b = i, a = i)", "val _, _, _ = f(1)", "val x, _, _ = f(1)", "val _, _, x = f(1)")) {
+				val source = "fun f(a: int, b: int = 2) -> $type, int, $type:\n    return $value, a, $value\nvar i = 0\n" +
+					"while i < 1100:\n    $call\n    § i++\n§ print(i)"
+				assertEquals(listOf("1100"), run(source).printed, source)
+			}
+		}
+	}
+
+	@Test
+	fun `複数の戻り値の計算で起きた例外に、起きた行を付ける`() {
+		val function = "fun f(a: int) -> string, int:\n    return \"a\", 1 / a\n"
+		val sources = mapOf(
+			"${function}val x, y = f(0)" to 2,
+			"${function}val x, y = f(\n1 / 0)" to 4,
+			"${function}val x, y = f(1)\nval z = y / 0" to 4,
+			"${function}fun g() -> int, int:\n    return (1 +\n        1), (2 /\n        0)\n§ g()" to 5,
+		)
+		for ((source, line) in sources) {
+			val kit = ScriptTestKit()
+			kit.load(source.withDollars())
+			assertEquals(ScriptError("ArithmeticException", "division by zero", "Test.lmc", line), kit.runError(), source)
+		}
+	}
+
+	@Test
+	fun `複数の戻り値の数と型の間違いをエラーにする`() = assertErrors(
+		"""
+		fun f(x: bool) -> int, double:
+		    if x:
+		        return
+		    elif x:
+		        return 1
+		    elif x:
+		        return 1, 2, 3
+		    elif x:
+		        return 9999999999, "a", nothing()
+		    elif x:
+		        return "a", 1
+		    elif x:
+		        return 1, "a"
+		    elif x:
+		        return 1, nothing()
+		    elif x:
+		        return f(x)
+		    elif x:
+		        return f(x), 1
+		    return 1l, false
+		fun nothing():
+		    return 1, 2
+		fun single() -> int:
+		    if true:
+		        return f(true)
+		    return 1, 2
+		fun missing(x: bool) -> int, int:
+		    if x:
+		        return 1, 2
+		""".trimIndent(),
+		error(3, ErrorKind.WRONG_RETURN_COUNT, "f", "2", "0"),
+		error(5, ErrorKind.WRONG_RETURN_COUNT, "f", "2", "1"),
+		error(7, ErrorKind.WRONG_RETURN_COUNT, "f", "2", "3"),
+		error(9, ErrorKind.WRONG_RETURN_COUNT, "f", "2", "3"),
+		error(11, ErrorKind.TYPE_MISMATCH, "int", "string"),
+		error(13, ErrorKind.TYPE_MISMATCH, "double", "string"),
+		error(15, ErrorKind.NO_RETURN_VALUE),
+		error(17, ErrorKind.MULTIPLE_RETURN_VALUES, "2"),
+		error(19, ErrorKind.MULTIPLE_RETURN_VALUES, "2"),
+		error(20, ErrorKind.TYPE_MISMATCH, "int", "long"),
+		error(20, ErrorKind.TYPE_MISMATCH, "double", "bool"),
+		error(22, ErrorKind.WRONG_RETURN_COUNT, "nothing", "0", "2"),
+		error(25, ErrorKind.MULTIPLE_RETURN_VALUES, "2"),
+		error(26, ErrorKind.WRONG_RETURN_COUNT, "single", "1", "2"),
+		error(27, ErrorKind.MISSING_RETURN, "missing"),
+	)
+
+	@Test
+	fun `複数の戻り値を 1 つの値として使うと、エラーにする`() {
+		val uses = listOf(
+			"val x = f()", "var x: int = f()", "const C = f()", "§ i = f()", "§ i += f()", "§ 1 + f()", "§ -f()", "§ (int) f()",
+			"§ print(f())", "§ g(f())", "§ g(a = f())", "§ (i = f())", "§ missing(f())", "say §{f()}", "§ \"§{f()}\"", "§ true ? f() : 1",
+			"§ true ? print(1) : f()", "§ f() ? 1 : 2", "if f():\n    pass", "while f():\n    pass", "when f():\n    case 1:\n        pass",
+			"when 1:\n    case f():\n        pass", "val x = when 1:\n    else -> f()", "val x, y = true ? f() : 1",
+		)
+		for (use in uses) {
+			val line = if ("->" in use || "case f" in use) 8 else 7
+			val expected = listOfNotNull(
+				error(line, ErrorKind.UNKNOWN_FUNCTION, "missing").takeIf { "missing" in use },
+				error(line, ErrorKind.MULTIPLE_RETURN_VALUES, "3"),
+			)
+			assertErrors(
+				"fun f() -> int, int, string:\n    return 1, 2, \"a\"\nfun g(a: int) -> int:\n    return a\nvar i = 0\nsay a\n$use",
+				*expected.sortedBy { it.kind != ErrorKind.MULTIPLE_RETURN_VALUES }.toTypedArray(),
+			)
+		}
+		assertErrors(
+			"fun f(a: int = g()) -> int:\n    return a\nfun g() -> int, int:\n    return 1, 2\n§ f()",
+			error(1, ErrorKind.MULTIPLE_RETURN_VALUES, "2"),
+		)
+	}
+
+	@Test
 	fun `return の値の数と型の間違いをエラーにする`() = assertErrors(
 		"""
 		fun a() -> int:
@@ -793,7 +995,9 @@ class FunctionTest {
 	@Test
 	fun `まだ対応していない関数の書き方を、呼び出しや中身にエラーを追加せずに報告する`() {
 		val headers = mapOf(
-			"fun f() -> int, int:" to ",",
+			"fun f() -> int, Player:" to "Player",
+			"fun f() -> int, int?:" to "?:",
+			"fun f() -> int[], int:" to "[",
 			"fun f(a: Player):" to "Player",
 			"fun f(a: int?):" to "?",
 			"fun f(a: int[]):" to "[",
@@ -813,9 +1017,8 @@ class FunctionTest {
 			assertErrors("$header\n    return this.x, y\n§ f(1, 2)\n§ 1 2", error(1, ErrorKind.UNSUPPORTED_SYNTAX, text), error(4, ErrorKind.UNEXPECTED_TOKEN, "2"))
 		}
 		assertErrors(
-			"fun f(a: int):\n    return a, a\n§ f(1)\nval x, y = f(1)",
-			error(2, ErrorKind.UNSUPPORTED_SYNTAX, ","),
-			error(4, ErrorKind.UNSUPPORTED_SYNTAX, ","),
+			"fun f() -> int, Player:\n    return 1\nval x, y = f()\nval z = f()\n§ print(x + y + z)",
+			error(1, ErrorKind.UNSUPPORTED_SYNTAX, "Player"),
 		)
 		assertErrors("§ max(1, 2)", error(1, ErrorKind.UNSUPPORTED_SYNTAX, "max"))
 	}
@@ -834,6 +1037,9 @@ class FunctionTest {
 			"fun f:" to error(1, ErrorKind.UNEXPECTED_TOKEN, ":"),
 			"fun f g(a: int):" to error(1, ErrorKind.UNEXPECTED_TOKEN, "g"),
 			"fun f(a: int) ->:" to error(1, ErrorKind.UNEXPECTED_TOKEN, ":"),
+			"fun f(a: int) -> int,:" to error(1, ErrorKind.UNEXPECTED_TOKEN, ":"),
+			"fun f(a: int) -> int int:" to error(1, ErrorKind.UNEXPECTED_TOKEN, "int"),
+			"fun f(a: int) -> int, bool" to error(1, ErrorKind.MISSING_BLOCK_COLON),
 			"fun f(a: int) int:" to error(1, ErrorKind.UNEXPECTED_TOKEN, "int"),
 			"fun f(a: int, if: int):" to error(1, ErrorKind.INVALID_NAME, "if"),
 			"fun f(_: int, a: int):" to error(1, ErrorKind.INVALID_NAME, "_"),

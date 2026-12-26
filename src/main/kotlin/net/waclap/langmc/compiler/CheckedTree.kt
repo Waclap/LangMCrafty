@@ -3,10 +3,11 @@
 
 package net.waclap.langmc.compiler
 
-/** 呼び出せる関数。[returnType] は、戻り値が無ければ [Type.NONE]。 */
-internal class Function(val name: String, val parameters: List<FunctionParameter>, val returnType: Type) {
+/** 呼び出せる関数。[returnTypes] は、戻り値の型を返す順に並べたもので、戻り値が無ければ空。 */
+internal class Function(val name: String, val parameters: List<FunctionParameter>, val returnTypes: List<Type>) {
 	/** VM に登録するシグネチャ。 */
-	val signature = "$name(${parameters.joinToString(";") { it.type?.signature.orEmpty() }})${returnType.signature}"
+	val signature = "$name(${parameters.joinToString(";") { it.type?.signature.orEmpty() }})" +
+		returnTypes.joinToString(";") { it.signature }
 }
 
 /**
@@ -81,6 +82,13 @@ internal sealed interface CheckedStatement {
 	/** 式を実行し、値を捨てる。 */
 	class Evaluate(override val line: Int, val expression: CheckedExpression) : CheckedStatement
 
+	/** 複数の値を返す [value] を計算し、結果を順に [variables] に入れる。null に対応する値は捨てる。 */
+	class Receive(
+		override val line: Int,
+		val value: CheckedExpression,
+		val variables: List<LocalVariable?>,
+	) : CheckedStatement
+
 	/** 初期値の無い [variable] の、[name] という名前での宣言。 */
 	class Declare(override val line: Int, val name: String, val variable: LocalVariable) : CheckedStatement
 
@@ -100,8 +108,8 @@ internal sealed interface CheckedStatement {
 	/** [loop] を抜けるか、[loop] の条件の確認に進む。[loop] は、この文を囲むループのどれか。 */
 	class Jump(override val line: Int, val kind: JumpKind, val loop: Loop) : CheckedStatement
 
-	/** 関数から戻る。[value] の型は関数の戻り値の型と同じで、戻り値が無ければ null。 */
-	class Return(override val line: Int, val value: CheckedExpression?) : CheckedStatement
+	/** 関数から戻る。[values] の型は、[Function.returnTypes] と同じ。 */
+	class Return(override val line: Int, val values: List<CheckedExpression>) : CheckedStatement
 }
 
 /** 1 つのループを表し、[CheckedStatement.Jump] の対象を示す。[label] は、無ければ null。 */
@@ -128,6 +136,10 @@ internal class CheckedCase<T>(val values: List<CheckedExpression>?, val content:
 internal sealed interface CheckedExpression {
 	val line: Int
 	val type: Type
+
+	/** 計算した結果の値の型を、スタックに積む順に並べたもの。値が無ければ空。 */
+	val valueTypes: List<Type>
+		get() = if (type == Type.NONE) emptyList() else listOf(type)
 
 	/** [value] は、[type] に対応する Kotlin の型の値。 */
 	class Constant(override val line: Int, override val type: Type, val value: Any) : CheckedExpression
@@ -209,16 +221,22 @@ internal sealed interface CheckedExpression {
 		val function: Function,
 		val arguments: List<CheckedExpression>,
 	) : CheckedExpression {
-		override val type = function.returnType
+		override val valueTypes = function.returnTypes
+		override val type = when (valueTypes.size) {
+			0 -> Type.NONE
+			1 -> valueTypes.single()
+			else -> Type.MULTIPLE
+		}
 	}
 
-	/** [temporaries] を順に計算して一時変数に入れてから、それを使う [value] を計算する。値が無いこともある。 */
+	/** [temporaries] を順に計算して一時変数に入れてから、それを使う [value] を計算する。値が無いことも、複数のこともある。 */
 	class WithTemporaries(
 		override val line: Int,
 		val temporaries: List<Assign>,
 		val value: CheckedExpression,
 	) : CheckedExpression {
 		override val type = value.type
+		override val valueTypes = value.valueTypes
 	}
 
 	/** `string` の [command] をコマンドとして実行した結果。失敗すれば 0。[text] は、[command] の値を置く一時変数。 */
