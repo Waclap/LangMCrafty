@@ -8,6 +8,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import net.waclap.mcvm.interpreter.Mcvm
 
 class ScriptHeaderTest {
 	@Test
@@ -317,6 +318,74 @@ class ScriptHeaderTest {
 		error(3, ErrorKind.PARAMETER_ASSIGNMENT, "x"),
 		error(5, ErrorKind.TOP_LEVEL_VARIABLE, "x"),
 	)
+
+	@Test
+	fun `省略した引数にデフォルト値を使って実行する`() {
+		val kit = ScriptTestKit()
+		kit.load(
+			"""
+			args: (name: string, size: int = BASE * 2, wide: long = next(), rate: double = 1, on: bool = true)
+			const BASE = 10
+			fun next() -> long:
+			    say next
+			    return 5l
+			say §name §size §wide §rate §on
+			return size
+			""".trimIndent().withDollars(),
+		)
+
+		assertEquals(20, kit.run("a"))
+		assertEquals(3, kit.run("b", 3))
+		assertEquals(3, kit.run("c", 3, 4L))
+		assertEquals(3, kit.run("d", 3, 4L, 0.5))
+		assertEquals(3, kit.run("e", 3, 4L, 0.5, false))
+
+		assertEquals(
+			listOf(
+				"say next", "say a 20 5 1.0 true", "say next", "say b 3 5 1.0 true",
+				"say c 3 4 1.0 true", "say d 3 4 0.5 true", "say e 3 4 0.5 false",
+			),
+			kit.commands,
+		)
+	}
+
+	@Test
+	fun `すべての引数を省略して実行し、デフォルト値の無い引数は省略できない`() {
+		val kit = ScriptTestKit()
+		kit.load("args: (a: string = \"x\", b: string = a())\nfun a() -> string:\n    return \"y\"\nsay §a§b".withDollars())
+		assertEquals(List(3) { 1 }, listOf(kit.run(), kit.run("p"), kit.run("p", "q")))
+		assertEquals(listOf("say xy", "say py", "say pq"), kit.commands)
+
+		val required = ScriptTestKit()
+		required.load("args: (a: int, b: int = 1)")
+		assertEquals("MethodNotFoundException", required.runError().kind)
+	}
+
+	@Test
+	fun `デフォルト値の計算中の例外を、その式の行番号で報告し、スタックに値を残さない`() {
+		val kit = ScriptTestKit(vm = Mcvm.create(intStackSize = 4, longStackSize = 2, stringStackSize = 2))
+		kit.load("args: (\n    a: string,\n    b: int = 1,\n    c: int =\n        1 / zero()\n)\nfun zero() -> int:\n    return 0\nsay §a§b§c".withDollars())
+		val error = ScriptError("ArithmeticException", "division by zero", "Test.lmc", 5)
+
+		repeat(10) {
+			assertEquals(error, kit.runError("x"))
+			assertEquals(error, kit.runError("x", 2))
+		}
+
+		assertEquals(1, kit.run("x", 2, 3))
+		assertEquals(listOf("say x23"), kit.commands)
+	}
+
+	@Test
+	fun `どれかの main が大きすぎるとき、エラーを 1 件だけ返す`() {
+		val parameters = List(1_023) { "p$it: int" }.joinToString(", ")
+		val tooLarge = error(1, ErrorKind.TOP_LEVEL_TOO_LARGE)
+		assertErrors("Hello", "args: (a: int = 1, b: int = 2)\n" + "say a\n".repeat(11_000), tooLarge)
+		assertErrors("Hello", "args: ($parameters, a: int = 1, b: int = 2)", tooLarge)
+		assertErrors("Hello", "fun many($parameters, a: int, b: int) -> int:\n    return 1\n".let {
+			"args: (a: int = many(${List(1_025) { "1" }.joinToString(", ")}), b: int = 2)\n$it"
+		}, tooLarge)
+	}
 
 	private fun assertErrors(className: String, source: String, vararg expected: CompileError) =
 		assertEquals(expected.toList(), ScriptTestKit().compileErrors(source.withDollars(), className), "$className: $source")

@@ -59,7 +59,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		topLevelVariables = variables
 		val topLevelConstants = constants
 		variables = mutableMapOf()
-		return listOf(main) + checkDefaults(header, function) + script.functions.flatMap { declaration ->
+		return listOf(main) + createShortMains(header, function) + checkDefaults(header, function) + script.functions.flatMap { declaration ->
 			variables = mutableMapOf()
 			constants = topLevelConstants.toMutableMap()
 			checkFunction(declaration)
@@ -81,6 +81,21 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			declaration == null -> report(1, ErrorKind.MISSING_PACKAGE, expected)
 			declaration.name != null && declaration.name != expected ->
 				report(declaration.line, ErrorKind.PACKAGE_MISMATCH, expected)
+		}
+	}
+
+	/** [header] の引数を後ろから省略できる数ごとに、残りをデフォルト値にして [main] を呼ぶ、短い引数の `main` を作る。 */
+	private fun createShortMains(header: FunctionHeader, main: Function): List<CheckedFunction> {
+		val optionalCount = header.parameters.takeLastWhile { it.default != null }.size
+		return (1..optionalCount).map { omittedCount ->
+			val locals = Locals()
+			val variables = header.parameters.dropLast(omittedCount).map { locals.add(it.type, isReadOnly = true) }
+			val defaults = main.parameters.takeLast(omittedCount).mapNotNull { it.default }
+			val arguments = variables.map { CheckedExpression.Variable(1, it) } +
+				defaults.map { CheckedExpression.Call(1, it, emptyList()) }
+			val call = CheckedStatement.Return(1, listOf(CheckedExpression.Call(1, main, arguments)))
+			val function = Function("main", main.parameters.dropLast(omittedCount), main.returnTypes)
+			CheckedFunction(1, function, variables, listOf(call), locals)
 		}
 	}
 

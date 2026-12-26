@@ -174,6 +174,7 @@ class Compiler(private val vm: Mcvm, private val host: CompilerHost) {
 	/**
 	 * [script] を、トップレベルのコードを `main(<args の型>)I` に持つクラスとして登録する。
 	 *
+	 * デフォルト値のある引数があれば、後ろから省略できる数ごとに、短い引数の `main` も登録する。
 	 * ソースに間違いがあるときは、何も登録せず、構文エラーも含めて返す。
 	 */
 	fun compile(script: ParsedScript): CompileResult {
@@ -186,7 +187,10 @@ class Compiler(private val vm: Mcvm, private val host: CompilerHost) {
 
 		// デフォルト値を計算する関数の名前は、`関数名:引数名`。これだけが大きすぎるときも、元の関数の行のエラーにする。
 		val largeNames = findTooLarge(vm.config, source, functions).map { it.function.name.substringBefore(':') }.toSet()
-		val sizeErrors = functions.filter { it.function.name in largeNames }.map { sizeError(source, it) }
+		// 省略できる引数の数ごとの `main` も、1 件にまとめる。
+		val sizeErrors = functions.filter { it.function.name in largeNames }
+			.distinctBy { it.function.name }
+			.map { sizeError(source, it) }
 		if (sizeErrors.isNotEmpty()) return CompileResult.Failure(sizeErrors.sortedBy { it.line })
 
 		lineTables += generate(vm, source, functions)
