@@ -1,0 +1,585 @@
+// Copyright 2026 Waclap
+// SPDX-License-Identifier: Apache-2.0
+
+package net.waclap.langmc.compiler
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+class FunctionTest {
+	@Test
+	fun `関数を呼び出し、引数を渡して戻り値を受け取る`() {
+		val kit = run(
+			"""
+			fun greet(name: string, count: int):
+			    say hello §name §count
+
+			fun add(a: int, b: int) -> int:
+			    return a + b
+
+			fun announce():
+			    say announce
+
+			say first
+			§ greet("Steve", add(1, 2))
+			§ announce()
+			val x = add(add(1, 2), 3) * 2
+			say §x §{add(x, 1)}
+			""",
+		)
+
+		assertEquals(listOf("say first", "say hello Steve 3", "say announce", "say 12 13"), kit.commands)
+	}
+
+	@Test
+	fun `定義より前の行、ほかの関数、自分自身から呼び出す`() {
+		assertPrinted(
+			"""
+			§ print(factorial(5))
+			§ print(isEven(7))
+			§ print(area(2))
+
+			fun factorial(n: int) -> int:
+			    if n <= 1:
+			        return 1
+			    return n * factorial(n - 1)
+
+			fun isEven(n: int) -> bool:
+			    return n == 0 || isOdd(n - 1)
+
+			fun isOdd(n: int) -> bool:
+			    return n != 0 && isEven(n - 1)
+
+			fun area(r: int) -> double:
+			    val scale = SCALE * 2
+			    return r * r * scale * PI
+
+			const PI = 3.0d
+			const SCALE = 5
+			""",
+			"120", "false", "120.0",
+		)
+	}
+
+	@Test
+	fun `型の違う引数を混ぜても、書いた順に受け取る`() {
+		assertPrinted(
+			"""
+			fun join(a: int, b: long, c: string, d: double, e: string, f: bool, g: long, h: char, i: byte, j: short, k: float) -> string:
+			    return "§a §b §c §d §e §f §g §h §i §j §k"
+
+			§ print("<" + join(1, 2l, "c", 4, "e", true, 7l, 'h', 9b, 10s, 0.5) + ">")
+			""",
+			"<1 2 c 4.0 e true 7 h 9 10 0.5>",
+		)
+	}
+
+	@Test
+	fun `すべての型の値を返す`() {
+		val values = mapOf(
+			"bool" to ("true" to "true"), "char" to ("'a'" to "a"), "byte" to ("-1b" to "-1"), "short" to ("2s" to "2"),
+			"int" to ("3" to "3"), "long" to ("4l" to "4"), "float" to ("5" to "5.0"), "double" to ("0.1" to "0.1"),
+			"string" to ("\"s\"" to "s"),
+		)
+		for ((type, value) in values) {
+			assertPrinted("fun f(x: $type) -> $type:\n    return x\nval y: $type = f(${value.first})\n§ print(y)", value.second)
+			assertPrinted("fun f() -> $type:\n    return ${value.first}\n§ print(f())", value.second)
+		}
+	}
+
+	@Test
+	fun `引数と戻り値を自動変換し、リテラルを必要な型で読む`() {
+		assertPrinted(
+			"""
+			fun f(x: double) -> double:
+			    return x
+			fun g(x: int) -> double:
+			    return x
+			fun h(c: bool) -> double:
+			    return c ? 0.1 : 1
+			fun w(n: int) -> double:
+			    return when n:
+			        case 1 -> 0.1
+			        else -> -1
+			val i = 3
+			§ print("§{f(0.1)} §{f(i)} §{f(0.5f)} §{g(i)} §{h(true)} §{h(false)} §{w(1)} §{w(2)}")
+			""",
+			"0.1 3.0 0.5 3.0 0.1 1.0 0.1 -1.0",
+		)
+	}
+
+	@Test
+	fun `計算の途中で呼び出しても、先に計算した値を失わない`() {
+		assertPrinted(
+			"""
+			fun i(x: int) -> int:
+			    val y = x * 2
+			    § run("fail")
+			    return y
+			fun l(x: long) -> long:
+			    val y = x * 2l
+			    return y + (long) i(1)
+			fun t(x: string) -> string:
+			    val y = x + "!"
+			    return "§{l(1l)}" + y
+			§ print(100 - i(1) * i(i(2)))
+			§ print(100l - l(1l) * l(l(2l)))
+			§ print("a" + t("b" + t("c")) + "d")
+			§ print("§{1} §{2l} §{"x"} §{i(3)} §{l(3l)} §{t("z")} §{4} §{5l}")
+			§ print(1.5d + (double) l(1l) * i(2) > 3 && t("") == "4!")
+			""",
+			"84", "44", "a4b4c!!d", "1 2 x 6 8 4z! 4 5", "true",
+		)
+	}
+
+	@Test
+	fun `再帰呼び出しで、ローカル変数、引数、一時変数を共有しない`() {
+		assertPrinted(
+			"""
+			fun f(n: int, l: long, d: double, t: string) -> string:
+			    if n == 0:
+			        return ""
+			    var i = n * 10
+			    var m = l * 10l
+			    var e = d * 2
+			    var u = t + "§n"
+			    val rest = f(n - 1, l + 1l, d + 0.5, u)
+			    return "§n §i §l §m §d §e §t §u;" + rest
+
+			fun pick(n: int) -> string:
+			    val x = when "§n":
+			        case pickNext(n) -> "same"
+			        case "1", "2" -> "§n" + pick(n - 1)
+			        else -> "end"
+			    return x
+
+			fun pickNext(n: int) -> string:
+			    return n <= 0 ? "x" : "§{pick(n - 1)}"
+
+			§ print(f(3, 1l, 0.5, "a"))
+			§ print(pick(2))
+			""",
+			"3 30 1 10 0.5 1.0 a a3;2 20 2 20 1.0 2.0 a3 a32;1 10 3 30 1.5 3.0 a32 a321;",
+			"21end",
+		)
+	}
+
+	@Test
+	fun `return で関数の残りを実行せずに戻る`() {
+		val kit = run(
+			"""
+			fun find(limit: int) -> int:
+			    var i = 0
+			    while@a true:
+			        while true:
+			            § i++
+			            when i:
+			                case limit:
+			                    if true:
+			                        return i * 10
+			                        say never
+			                else:
+			                    continue@a
+			    say never
+
+			fun check(x: int):
+			    if x > 1:
+			        say big
+			        return
+			    say small
+
+			§ print(find(3))
+			§ check(1)
+			§ check(2)
+			say end
+			""",
+		)
+
+		assertEquals(listOf("30"), kit.printed)
+		assertEquals(listOf("say small", "say big", "say end"), kit.commands)
+	}
+
+	@Test
+	fun `引数を左から順に計算し、必要なときだけ呼び出す`() {
+		val kit = run(
+			"""
+			fun f(name: string) -> bool:
+			    say §name
+			    return true
+			fun g(a: bool, b: bool, c: bool):
+			    say g
+			§ g(f("a"), f("b") || f("x"), false && f("y"))
+			§ f("c") ? f("d") : f("z")
+			§ true ? g(true, true, true) : g(f("p"), true, true)
+			""",
+		)
+
+		assertEquals(listOf("say a", "say b", "say g", "say c", "say d", "say g"), kit.commands)
+	}
+
+	@Test
+	fun `何度呼び出しても、捨てた戻り値や例外を捕まえる範囲を残さない`() {
+		val types = mapOf("int" to "1", "long" to "1l", "double" to "1.5d", "string" to "\"a\"", "bool" to "true")
+		for ((type, value) in types) {
+			val kit = run(
+				"fun f(x: $type) -> $type:\n    while true:\n        when 1:\n            case 1:\n                fail\n" +
+					"                return x\nvar i = 0\nwhile i < 1100:\n    § f($value)\n    § i++\n§ print(i)",
+			)
+			assertEquals(listOf("1100"), kit.printed, type)
+		}
+		assertEquals(listOf("1100"), run("fun f():\n    return\nvar i = 0\nwhile i < 1100:\n    § f()\n    § i++\n§ print(i)").printed)
+	}
+
+	@Test
+	fun `関数の中で起きた例外の行を返し、呼び出し元のコマンド行の警告にしない`() {
+		val function = "fun f(x: int) -> int:\n    say f\n    val y = (1 /\n        x)\n    return y\n"
+		val sources = mapOf(
+			"${function}say §{f(0)}\nsay last" to 3,
+			"$function§ run(\"say §{f(0)}\")\nsay last" to 3,
+			"say §{g()}\nsay last\nfun g() -> int:\n    say g\n    return f(0)\n$function" to 8,
+			"fun g(x: int) -> int:\n    say g\n    return x\nsay §{g(1 / 0)}\nsay last" to 4,
+		)
+		for ((source, line) in sources) {
+			val kit = ScriptTestKit()
+			kit.load(source.withDollars())
+			assertEquals(ScriptError("ArithmeticException", "division by zero", "Test.lmc", line), kit.runError(), source)
+			assertEquals(emptyList(), kit.warnings, source)
+			assertEquals(false, "say last" in kit.commands, source)
+		}
+	}
+
+	@Test
+	fun `関数から戻った後の例外と、関数の中のコマンドの警告に、正しい行を付ける`() {
+		val kit = ScriptTestKit()
+		kit.load("fun f() -> int:\n    invalid\n    return 0\n§ print(1 +\n1 /\nf())".withDollars())
+
+		assertEquals(5, kit.runError().line)
+		assertEquals(listOf(Warning("Test.lmc", 2, "unknown command: invalid")), kit.warnings)
+	}
+
+	@Test
+	fun `終わらない再帰を、関数の行の例外で止める`() {
+		for (parameter in listOf("int" to "1", "string" to "\"a\"", "long" to "1l")) {
+			val kit = ScriptTestKit()
+			val (type, value) = parameter
+			kit.load("say a\nfun f(x: $type):\n    § f(x)\n§ f($value)".withDollars())
+
+			val error = kit.runError()
+			assertEquals(listOf("StackOverflowException", "Test.lmc", 3), listOf(error.kind, error.path, error.line))
+		}
+	}
+
+	@Test
+	fun `トップレベルの定数は、関数からは定義の順によらず使える`() {
+		assertPrinted(
+			"§ print(f())\nfun f() -> string:\n    const C = A + 1\n    return \"§A §B §C\"\nconst A = 1\nconst B = \"b§A\"\n§ print(A)",
+			"1 b1 2", "1",
+		)
+		assertErrors(
+			"§ print(A)\nconst B = A\nconst A = 1\nfun f():\n    say §A §B",
+			error(1, ErrorKind.UNKNOWN_VARIABLE, "A"), error(2, ErrorKind.UNKNOWN_VARIABLE, "A"),
+		)
+		assertErrors(
+			"if true:\n    const A = 1\n    val x = 1\nfun f():\n    say §A\n    say §x",
+			error(5, ErrorKind.UNKNOWN_VARIABLE, "A"), error(6, ErrorKind.UNKNOWN_VARIABLE, "x"),
+		)
+	}
+
+	@Test
+	fun `間違いのある定数を関数で使っても、エラーは 1 件だけにする`() {
+		val constants = mapOf(
+			"const A = 1 / 0" to error(1, ErrorKind.DIVISION_BY_ZERO),
+			"const A = 1 2" to error(1, ErrorKind.UNEXPECTED_TOKEN, "2"),
+			"const A: byte = 1" to error(1, ErrorKind.TYPE_MISMATCH, "byte", "int"),
+		)
+		for ((constant, expected) in constants) {
+			assertErrors("$constant\nfun f() -> int:\n    say §A\n    return A\nfun g():\n    § f() + A", expected)
+		}
+	}
+
+	@Test
+	fun `関数の中からトップレベルの変数を使うと、エラーにする`() = assertErrors(
+		"val a = 1\nvar b = 2\nfun f() -> int:\n    say §a\n    § b = 3\n    § b++\n    § b += c\n    return a\nval c = 1",
+		error(4, ErrorKind.TOP_LEVEL_VARIABLE, "a"),
+		error(5, ErrorKind.TOP_LEVEL_VARIABLE, "b"),
+		error(6, ErrorKind.TOP_LEVEL_VARIABLE, "b"),
+		error(7, ErrorKind.TOP_LEVEL_VARIABLE, "b"),
+		error(7, ErrorKind.TOP_LEVEL_VARIABLE, "c"),
+		error(8, ErrorKind.TOP_LEVEL_VARIABLE, "a"),
+	)
+
+	@Test
+	fun `名前の重なりを、使える範囲で判定する`() {
+		assertPrinted(
+			"""
+			val x = 1
+			val f = 2
+			fun f(x: int) -> int:
+			    val y = x + 1
+			    val f = y
+			    return f
+			fun y(a: int) -> int:
+			    val x = a
+			    return x
+			§ print("§{f(x)} §f §{y(5)}")
+			""",
+			"2 2 5",
+		)
+		assertErrors(
+			"fun f(a: int, a: string, C: int):\n    val a = 1\n    if true:\n        val b = 1\n    val b = 2\n    const D = 1\nconst C = 1\nconst D = 2",
+			error(1, ErrorKind.DUPLICATE_VARIABLE, "a"),
+			error(1, ErrorKind.DUPLICATE_VARIABLE, "C"),
+			error(2, ErrorKind.DUPLICATE_VARIABLE, "a"),
+			error(6, ErrorKind.DUPLICATE_VARIABLE, "D"),
+		)
+	}
+
+	@Test
+	fun `引数に代入すると、エラーにする`() = assertErrors(
+		"fun f(a: int):\n    § a = 1\n    § a += 1\n    § --a",
+		error(2, ErrorKind.PARAMETER_ASSIGNMENT, "a"),
+		error(3, ErrorKind.PARAMETER_ASSIGNMENT, "a"),
+		error(4, ErrorKind.PARAMETER_ASSIGNMENT, "a"),
+	)
+
+	@Test
+	fun `関数の中でも、値が入っていない変数の使用をエラーにする`() = assertErrors(
+		"fun f(c: bool) -> int:\n    val x: int\n    if c:\n        § x = 1\n    else:\n        return 0\n    val y: int\n    return x + y",
+		error(8, ErrorKind.UNASSIGNED_VARIABLE, "y"),
+	)
+
+	@Test
+	fun `値を返さずに終わる可能性のある関数を、定義の行のエラーにする`() {
+		val missing = listOf(
+			"pass",
+			"if x:\n        return 1",
+			"while x:\n        return 1",
+			"while true:\n        if x:\n            break\n        return 1",
+			"when 1:\n        case 1:\n            return 1",
+			"when 1:\n        case 1:\n            pass\n        else:\n            return 1",
+		)
+		for (body in missing) assertErrors("say a\nfun f(x: bool) -> int:\n    $body", error(2, ErrorKind.MISSING_RETURN, "f"))
+
+		val complete = listOf(
+			"return 1\n    say a",
+			"if x:\n        return 1\n    else:\n        return 2",
+			"while true:\n        if x:\n            return 1",
+			"when 1:\n        case 1:\n            return 1\n        else:\n            while true:\n                pass",
+		)
+		for (body in complete) assertCompiles("fun f(x: bool) -> int:\n    $body")
+	}
+
+	@Test
+	fun `本文に構文エラーがあれば、値を返さない可能性を報告しない`() {
+		assertErrors("fun f() -> int:\n    return 1 2", error(2, ErrorKind.UNEXPECTED_TOKEN, "2"))
+		assertErrors("fun f() -> int:", error(1, ErrorKind.EMPTY_BLOCK))
+		assertErrors("fun f() -> int:\n    while tru:\n        return 1", error(2, ErrorKind.UNKNOWN_VARIABLE, "tru"))
+		assertErrors(
+			"fun f() -> int:\n    return 1 2\nfun g() -> int:\n    pass\nval x: int\n§ print(x)",
+			error(2, ErrorKind.UNEXPECTED_TOKEN, "2"),
+			error(3, ErrorKind.MISSING_RETURN, "g"),
+			error(6, ErrorKind.UNASSIGNED_VARIABLE, "x"),
+		)
+	}
+
+	@Test
+	fun `return の値の数と型の間違いをエラーにする`() = assertErrors(
+		"""
+		fun a() -> int:
+		    if true:
+		        return
+		    return "a"
+		fun b():
+		    if true:
+		        return 1
+		    return print(1)
+		fun c() -> float:
+		    return 0.1d
+		fun d() -> int:
+		    return b()
+		""".trimIndent(),
+		error(3, ErrorKind.WRONG_RETURN_COUNT, "a", "1", "0"),
+		error(4, ErrorKind.TYPE_MISMATCH, "int", "string"),
+		error(7, ErrorKind.WRONG_RETURN_COUNT, "b", "0", "1"),
+		error(8, ErrorKind.WRONG_RETURN_COUNT, "b", "0", "1"),
+		error(10, ErrorKind.TYPE_MISMATCH, "float", "double"),
+		error(12, ErrorKind.NO_RETURN_VALUE),
+	)
+
+	@Test
+	fun `呼び出しの間違いをエラーにする`() = assertErrors(
+		"""
+		fun f(a: int, b: string) -> int:
+		    return a
+		fun g():
+		    pass
+		§ missing(1)
+		§ f(1)
+		§ f(1, "a", 2)
+		§ g(1)
+		§ f("a", 1)
+		§ f(1l,
+		  2)
+		§ f(g(), "a")
+		val x = g()
+		say §{g()}
+		§ 1 + g()
+		val y: string = f(1, "a")
+		const C = f(1, "a")
+		§ a()
+		val a = missing(x) + 1
+		""".trimIndent(),
+		error(5, ErrorKind.UNKNOWN_FUNCTION, "missing"),
+		error(6, ErrorKind.WRONG_ARGUMENT_COUNT, "f", "2", "1"),
+		error(7, ErrorKind.WRONG_ARGUMENT_COUNT, "f", "2", "3"),
+		error(8, ErrorKind.WRONG_ARGUMENT_COUNT, "g", "0", "1"),
+		error(9, ErrorKind.TYPE_MISMATCH, "int", "string"),
+		error(9, ErrorKind.TYPE_MISMATCH, "string", "int"),
+		error(10, ErrorKind.TYPE_MISMATCH, "int", "long"),
+		error(11, ErrorKind.TYPE_MISMATCH, "string", "int"),
+		error(12, ErrorKind.NO_RETURN_VALUE),
+		error(13, ErrorKind.NO_RETURN_VALUE),
+		error(14, ErrorKind.NO_RETURN_VALUE),
+		error(15, ErrorKind.NO_RETURN_VALUE),
+		error(16, ErrorKind.TYPE_MISMATCH, "string", "int"),
+		error(17, ErrorKind.NOT_CONSTANT),
+		error(18, ErrorKind.UNKNOWN_FUNCTION, "a"),
+		error(19, ErrorKind.UNKNOWN_FUNCTION, "missing"),
+	)
+
+	@Test
+	fun `使えない関数名と重複した定義をエラーにし、呼び出しにはエラーを追加しない`() {
+		for (name in listOf("main", "print", "run", "runOrThrow", "test", "max", "min", "floorDiv", "floorMod", "format")) {
+			assertErrors(
+				"fun $name(a: int, b: int, c: int):\n    pass\n§ $name(1, 2, 3)",
+				error(1, ErrorKind.RESERVED_FUNCTION_NAME, name),
+			)
+		}
+		for (name in listOf("_", "if", "int", "return")) {
+			assertErrors("fun $name():\n    § x", error(1, ErrorKind.INVALID_NAME, name), error(2, ErrorKind.UNKNOWN_VARIABLE, "x"))
+		}
+		assertErrors(
+			"fun f(a: int):\n    § x\nfun f(a: string) -> int:\n    return 1l\nfun f():\n    pass\n§ f(\"a\") + f()",
+			error(2, ErrorKind.UNKNOWN_VARIABLE, "x"),
+			error(3, ErrorKind.DUPLICATE_FUNCTION, "f"),
+			error(4, ErrorKind.TYPE_MISMATCH, "int", "long"),
+			error(5, ErrorKind.DUPLICATE_FUNCTION, "f"),
+		)
+		assertPrinted("fun at(data: int) -> int:\n    return data\nfun L() -> int:\n    return 2\nfun static(x: int) -> int:\n    return x\n§ print(at(1) + L() + static(3))", "6")
+	}
+
+	@Test
+	fun `トップレベル以外での関数の定義をエラーにする`() = assertErrors(
+		"if true:\n    fun f(a: int) -> int:\n        return b\n    say a\nfun g():\n    fun h():\n        pass\n    § h()\n§ f(1)",
+		error(2, ErrorKind.NESTED_FUNCTION, "f"),
+		error(3, ErrorKind.UNKNOWN_VARIABLE, "b"),
+		error(6, ErrorKind.NESTED_FUNCTION, "h"),
+	)
+
+	@Test
+	fun `関数の外のループに、break と continue を働かせない`() = assertErrors(
+		"while@a true:\n    § f()\n    break\nfun f():\n    break\n    continue@a",
+		error(5, ErrorKind.JUMP_OUTSIDE_LOOP, "break"),
+		error(6, ErrorKind.JUMP_OUTSIDE_LOOP, "continue"),
+	)
+
+	@Test
+	fun `トップレベルの return を、対応していないことを示すエラーにする`() = assertErrors(
+		"val x: int\nif true:\n    return\nelse:\n    § x = 1\nsay §x\nreturn 1",
+		error(3, ErrorKind.UNSUPPORTED_LINE, "return"),
+		error(7, ErrorKind.UNSUPPORTED_LINE, "return"),
+	)
+
+	@Test
+	fun `まだ対応していない関数の書き方を、呼び出しや中身にエラーを追加せずに報告する`() {
+		val headers = mapOf(
+			"fun f(a: int = 1):" to "=",
+			"fun f() -> int, int:" to ",",
+			"fun f(a: Player):" to "Player",
+			"fun f(a: int?):" to "?",
+			"fun f(a: int[]):" to "[",
+			"fun f(a: (int) -> bool):" to "(",
+			"fun f([at] a: int):" to "[",
+			"fun f() -> Player:" to "Player",
+			"fun f() -> int?:" to "?:",
+			"fun <T> f(a: T) -> T:" to "<",
+			"fun string.f() -> string:" to ".",
+			"fun int[].f():" to "[",
+			"fun Box<int>.f():" to "<",
+			"fun infix f(a: int) -> int:" to "infix",
+			"fun public static f():" to "public",
+			"fun operator f(a: int):" to "operator",
+		)
+		for ((header, text) in headers) {
+			assertErrors("$header\n    return this.x, y\n§ f(1, 2)\n§ 1 2", error(1, ErrorKind.UNSUPPORTED_SYNTAX, text), error(4, ErrorKind.UNEXPECTED_TOKEN, "2"))
+		}
+		assertErrors(
+			"fun f(a: int):\n    return a, a\n§ f(a = 1)\nval x, y = f(1)",
+			error(2, ErrorKind.UNSUPPORTED_SYNTAX, ","),
+			error(3, ErrorKind.UNSUPPORTED_SYNTAX, "="),
+			error(4, ErrorKind.UNSUPPORTED_SYNTAX, ","),
+		)
+		assertErrors("§ max(1, 2)", error(1, ErrorKind.UNSUPPORTED_SYNTAX, "max"))
+	}
+
+	@Test
+	fun `定義の行の間違いをエラーにし、中身を続けて調べる`() {
+		val headers = mapOf(
+			"fun" to error(1, ErrorKind.UNEXPECTED_END),
+			"fun f(a: int)" to error(1, ErrorKind.MISSING_BLOCK_COLON),
+			"fun f(a: int) -> int" to error(1, ErrorKind.MISSING_BLOCK_COLON),
+			"fun f(a):" to error(1, ErrorKind.UNEXPECTED_TOKEN, ")"),
+			"fun f(a: int,):" to error(1, ErrorKind.UNEXPECTED_TOKEN, ")"),
+			"fun f(a: int b: int):" to error(1, ErrorKind.UNEXPECTED_TOKEN, "b"),
+			"fun f(a: int:" to error(1, ErrorKind.UNCLOSED_BRACKET, "("),
+			"fun f(a: 1x):" to error(1, ErrorKind.INVALID_NUMBER, "1x"),
+			"fun f:" to error(1, ErrorKind.UNEXPECTED_TOKEN, ":"),
+			"fun f g(a: int):" to error(1, ErrorKind.UNEXPECTED_TOKEN, "g"),
+			"fun f(a: int) ->:" to error(1, ErrorKind.UNEXPECTED_TOKEN, ":"),
+			"fun f(a: int) int:" to error(1, ErrorKind.UNEXPECTED_TOKEN, "int"),
+			"fun f(a: int, if: int):" to error(1, ErrorKind.INVALID_NAME, "if"),
+			"fun f(_: int, a: int):" to error(1, ErrorKind.INVALID_NAME, "_"),
+			"fun f(a: int): return a" to error(1, ErrorKind.BLOCK_ON_SAME_LINE),
+			"fun f(a: int) -> int: say don't" to error(1, ErrorKind.BLOCK_ON_SAME_LINE),
+		)
+		for ((header, expected) in headers) {
+			val hasParameter = "(a" in header || " a: int)" in header
+			val use = if (hasParameter) "a" else "1"
+			val call = when (header) {
+				"fun" -> "say a"
+				"fun f g(a: int):" -> "§ g(1, 2) + 1"
+				else -> "§ f(1, 2) + 1"
+			}
+			assertErrors("$header\n    § print($use)\n    return $use\n    § 1 2\n$call", expected, error(4, ErrorKind.UNEXPECTED_TOKEN, "2"))
+		}
+	}
+
+	@Test
+	fun `複数行に分けた定義と呼び出しを読む`() = assertPrinted(
+		"fun f(\n    a: int, // a\n# b\n    b: int\n) -> int: // c\n    return a - b\n§ print(f(\n5,\n3))",
+		"2",
+	)
+
+	@Test
+	fun `間違いがあれば、関数も登録しない`() {
+		val kit = ScriptTestKit()
+		assertEquals(1, kit.compileErrors("fun f():\n    pass\n\$ g()").size)
+		assertEquals(null, kit.vm.findClass(ScriptTestKit.CLASS_NAME))
+	}
+
+	private fun run(source: String): ScriptTestKit = ScriptTestKit().apply {
+		load(source.trimIndent().withDollars())
+		run()
+	}
+
+	private fun assertPrinted(source: String, vararg expected: String) =
+		assertEquals(expected.toList(), run(source).printed, source)
+
+	private fun assertCompiles(source: String) = ScriptTestKit().load(source.withDollars())
+
+	private fun assertErrors(source: String, vararg expected: CompileError) =
+		assertEquals(expected.toList(), ScriptTestKit().compileErrors(source.withDollars()), source)
+
+	private fun error(line: Int, kind: ErrorKind, vararg args: String) =
+		CompileError("Test.lmc", line, kind, args.toList())
+}

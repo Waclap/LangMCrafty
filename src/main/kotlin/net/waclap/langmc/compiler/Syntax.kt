@@ -3,6 +3,27 @@
 
 package net.waclap.langmc.compiler
 
+/** 1 つのファイル。[statements] は、トップレベルのコード。 */
+internal class Script(val statements: List<Statement>, val functions: List<FunctionDeclaration>)
+
+/** `fun` で定義した関数。[hasSyntaxError] なら、[body] に書かれていた `return` が、構文木に残っているとは限らない。 */
+internal class FunctionDeclaration(
+	val line: Int,
+	val header: FunctionHeader,
+	val body: List<Statement>,
+	val hasSyntaxError: Boolean,
+)
+
+/**
+ * 関数の名前、引数、戻り値の型。[returnType] は、戻り値が無ければ [Type.NONE]。
+ *
+ * 間違いがあれば、[returnType] は [Type.UNKNOWN]。[name] は、読み取れなければ null。
+ */
+internal class FunctionHeader(val name: String?, val parameters: List<Parameter>, val returnType: Type)
+
+/** 関数の引数。間違いがあって型を読み取れなければ、[type] は [Type.UNKNOWN]。 */
+internal class Parameter(val line: Int, val name: String, val type: Type)
+
 /** 構文木の文。 */
 internal sealed interface Statement {
 	val line: Int
@@ -38,6 +59,9 @@ internal sealed interface Statement {
 
 	/** `break` か `continue`。[label] が null なら、一番内側のループに対して働く。 */
 	class Jump(override val line: Int, val kind: JumpKind, val label: String?) : Statement
+
+	/** `return`。[value] は、書かれていなければ null。 */
+	class Return(override val line: Int, val value: Expression?) : Statement
 
 	/** 何もしない行。 */
 	class Pass(override val line: Int) : Statement

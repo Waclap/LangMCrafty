@@ -64,6 +64,12 @@ enum class ErrorKind {
 	INVALID_ESCAPE,
 	INVALID_CHAR,
 	STRING_INDENT_MISMATCH,
+	NESTED_FUNCTION,
+	RESERVED_FUNCTION_NAME,
+	DUPLICATE_FUNCTION,
+	MISSING_RETURN,
+	WRONG_RETURN_COUNT,
+	UNKNOWN_FUNCTION,
 	WRONG_ARGUMENT_COUNT,
 	NO_RETURN_VALUE,
 	TYPE_MISMATCH,
@@ -74,9 +80,11 @@ enum class ErrorKind {
 	BRANCH_TYPE_MISMATCH,
 	INVALID_NAME,
 	UNKNOWN_VARIABLE,
+	TOP_LEVEL_VARIABLE,
 	DUPLICATE_VARIABLE,
 	UNASSIGNED_VARIABLE,
 	READ_ONLY_VARIABLE,
+	PARAMETER_ASSIGNMENT,
 	INVALID_ASSIGNMENT_TARGET,
 	MISSING_TYPE_AND_VALUE,
 	MISSING_CONSTANT_VALUE,
@@ -125,11 +133,11 @@ class Compiler(private val vm: Mcvm, private val host: CompilerHost) {
 		val parser = Parser(source)
 		val script = parser.parse()
 		val checker = Checker(source, host)
-		val checkedScript = checker.check(script)
+		val functions = checker.check(script)
 		val errors = (parser.errors + checker.errors).sortedBy { it.line }
 		if (errors.isNotEmpty()) return CompileResult.Failure(errors)
 
-		lineTables += generate(vm, source, checkedScript)
+		lineTables += generate(vm, source, functions)
 		return CompileResult.Success
 	}
 

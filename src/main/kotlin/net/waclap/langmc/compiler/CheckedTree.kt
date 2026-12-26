@@ -3,8 +3,20 @@
 
 package net.waclap.langmc.compiler
 
-/** 1 つの関数の中身と、その実行に必要なローカル変数の領域。 */
-internal class CheckedBody(val statements: List<CheckedStatement>, val locals: Locals)
+/** 呼び出せる関数。[returnType] は、戻り値が無ければ [Type.NONE]。 */
+internal class Function(val name: String, val parameterTypes: List<Type>, val returnType: Type) {
+	/** VM に登録するシグネチャ。 */
+	val signature = "$name(${parameterTypes.joinToString(";") { it.signature }})${returnType.signature}"
+}
+
+/** 検査済みの関数。[line] は定義の行。[locals] は、引数の値を入れる [parameters] も含む。 */
+internal class CheckedFunction(
+	val line: Int,
+	val function: Function,
+	val parameters: List<LocalVariable>,
+	val statements: List<CheckedStatement>,
+	val locals: Locals,
+)
 
 /**
  * ローカル変数。
@@ -79,6 +91,9 @@ internal sealed interface CheckedStatement {
 
 	/** [loop] を抜けるか、[loop] の条件の確認に進む。[loop] は、この文を囲むループのどれか。 */
 	class Jump(override val line: Int, val kind: JumpKind, val loop: Loop) : CheckedStatement
+
+	/** 関数から戻る。[value] の型は関数の戻り値の型と同じで、戻り値が無ければ null。 */
+	class Return(override val line: Int, val value: CheckedExpression?) : CheckedStatement
 }
 
 /** 1 つのループを表し、[CheckedStatement.Jump] の対象を示す。[label] は、無ければ null。 */
@@ -178,6 +193,15 @@ internal sealed interface CheckedExpression {
 	/** [parts] の値を順につなげた文字列。[parts] は 1 つ以上で、型はすべて `string`。 */
 	class Template(override val line: Int, val parts: List<CheckedExpression>) : CheckedExpression {
 		override val type = Type.STRING
+	}
+
+	/** [function] の呼び出し。[arguments] の型は、[Function.parameterTypes] と同じ。 */
+	class Call(
+		override val line: Int,
+		val function: Function,
+		val arguments: List<CheckedExpression>,
+	) : CheckedExpression {
+		override val type = function.returnType
 	}
 
 	/** `string` の [command] をコマンドとして実行した結果。失敗すれば 0。[text] は、[command] の値を置く一時変数。 */

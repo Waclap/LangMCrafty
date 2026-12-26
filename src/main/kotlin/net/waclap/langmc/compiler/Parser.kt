@@ -13,7 +13,10 @@ internal class Parser(private val source: SourceFile) {
 	private var indentChar: Char? = null
 	private var hasMixedIndent = false
 
-	fun parse(): List<Statement> = parseBlock(owner = null)
+	/** 読み終えた関数。ブロックの中で定義されたものも含む。 */
+	private val functions = mutableListOf<FunctionDeclaration>()
+
+	fun parse(): Script = Script(parseBlock(owner = null), functions)
 
 	/** [owner] のブロックの中身を読む。[owner] が null なら、ファイルの最後まで読む。 */
 	private fun parseBlock(owner: SourceLine?): List<Statement> {
@@ -22,13 +25,19 @@ internal class Parser(private val source: SourceFile) {
 			val errorCount = errors.size
 			// インデントがずれた行では、対応する `if` や `when` が無い原因もずれにあるとみなす。
 			if (line.head in BRANCH_HEADS && isAligned) report(line.number, ErrorKind.ELSE_WITHOUT_IF, line.head)
-			val statement = if (line.head == "case" && !isAligned) {
-				skipStatement(line)
-				null
-			} else {
-				parseLine(line)
+			val statement = when {
+				line.head == "fun" -> {
+					functions += parseFunction(line, isTopLevel = owner == null)
+					null
+				}
+				line.head == "case" && !isAligned -> {
+					skipStatement(line)
+					null
+				}
+				else -> parseLine(line)
 			}
-			if (errors.size > errorCount || !isAligned) statements += Statement.Invalid(line.number)
+			// 関数の中の間違いは、外側の代入や `break` に影響しない。
+			if (errors.size > errorCount && line.head != "fun" || !isAligned) statements += Statement.Invalid(line.number)
 			if (statement != null) statements += statement
 		}
 		return statements
@@ -86,6 +95,20 @@ internal class Parser(private val source: SourceFile) {
 		line.head == "while" -> parseWhile(line)
 		line.isCode -> parseCode(line)
 		else -> parseCommand(line, line.indent.length)
+	}
+
+	/** `fun` と、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。 */
+	private fun parseFunction(line: SourceLine, isTopLevel: Boolean): FunctionDeclaration {
+		val errorCount = errors.size
+		val lexer = Lexer(reader, line, line.indent.length + line.head.length)
+		val parser = StatementParser(lexer.tokenize())
+		val header = parseBlockStart(line, lexer, parser) { parseFunctionStart() }
+		// 対応していない書き方の関数の中身は、書かれたとおりには調べられない。
+		if (header == null && errors.last().kind == ErrorKind.UNSUPPORTED_SYNTAX) skipBlock(line)
+		val body = parseContent(line, errorCount)
+		val hasSyntaxError = errors.size > errorCount
+		if (header != null && !isTopLevel) report(line.number, ErrorKind.NESTED_FUNCTION, header.name.orEmpty())
+		return FunctionDeclaration(line.number, header ?: parser.readableHeader(line.number), body, hasSyntaxError)
 	}
 
 	/** [first] の行から、それに続く `elif` と `else` のブロックまでを読む。 */
@@ -300,7 +323,7 @@ internal class Parser(private val source: SourceFile) {
 		val CLOSING_BRACKETS = setOf(")", "]", "}")
 		val BRANCH_HEADS = setOf("elif", "else")
 		val SUPPORTED_HEADS =
-			setOf("$", "pass") + DeclarationKind.entries.map { it.keyword } + JumpKind.entries.map { it.keyword }
+			setOf("$", "pass", "return") + DeclarationKind.entries.map { it.keyword } + JumpKind.entries.map { it.keyword }
 	}
 }
 
@@ -358,6 +381,12 @@ private class StatementParser(
 				Statement.Jump(line.number, jump, label)
 			}
 			line.head == "pass" -> Statement.Pass(line.number)
+			line.head == "return" -> {
+				val value = if (current is Token.End) null else parseExpression()
+				// 複数の戻り値。
+				if (current.text == ",") unsupported(current)
+				Statement.Return(line.number, value)
+			}
 			else -> Statement.Evaluate(line.number, parseExpression())
 		}
 		expectEnd()
@@ -393,12 +422,14 @@ private class StatementParser(
 	 *
 	 * 括弧の中のもの、三項演算子のもの、`:{` で値を始めるものは除く。無ければ null。
 	 */
-	private val separator: IndexedValue<Token>? by lazy {
+	private val separator: IndexedValue<Token>? by lazy { findSeparator("->", ":") }
+
+	private fun findSeparator(vararg symbols: String): IndexedValue<Token>? {
 		var depth = 0
 		var ternaryCount = 0
 		// ラベルの `@名前` は、値として数えない。
 		val start = if (label == null) 0 else 2
-		tokens.withIndex().find { (index, token) ->
+		return tokens.withIndex().find { (index, token) ->
 			when (token.text) {
 				"(", "[", "{" -> depth++
 				")", "]", "}" -> depth = maxOf(depth - 1, 0)
@@ -406,14 +437,13 @@ private class StatementParser(
 			}
 			val isAfterValue = index > start && tokens[index - 1].let { it !is Token.Symbol || it.text in VALUE_ENDS }
 			val startsValue = !isAfterValue && tokens.getOrNull(index + 1)?.text == "{"
-			depth == 0 && (token.text == "->" || token.text == ":" && !startsValue && ternaryCount-- == 0)
+			depth == 0 && token.text in symbols && (token.text != ":" || !startsValue && ternaryCount-- == 0)
 		}
 	}
 
 	/** ブロックを始める `:` と同じ行に、中身が無いことを確かめる。 */
 	fun checkBlockContent() {
-		val (index, colon) = separator ?: return
-		if (colon.text == ":") checkBlockContent(index)
+		findSeparator(":")?.let { checkBlockContent(it.index) }
 	}
 
 	/** [colonIndex] 番目の `:` と同じ行に、中身が無いことを確かめる。 */
@@ -459,6 +489,65 @@ private class StatementParser(
 		if (current is Token.End) throw missingBlockColon()
 		expect(":")
 		return condition
+	}
+
+	/** `fun` の行を、関数の名前から行末の `:` まで読む。 */
+	fun parseFunctionStart(): FunctionHeader {
+		val name = current
+		if (name !is Token.Name) fail(UNSUPPORTED_FUNCTION_STARTS)
+		index++
+		// 修飾子は、関数の名前にも使える。
+		if (name.text in FUNCTION_MODIFIERS && current.text != "(") unsupported(name)
+		// 拡張関数。
+		if (current.text in UNSUPPORTED_RECEIVER_SUFFIXES) unsupported(current)
+		checkName(name)
+		expect("(")
+		val parameters = mutableListOf<Parameter>()
+		if (!accept(")")) {
+			do parameters += parseParameter() while (accept(","))
+			if (!accept(")")) fail(UNSUPPORTED_PARAMETER_SUFFIXES)
+		}
+		val returnType = if (accept("->")) parseType() else Type.NONE
+		if (current is Token.End) throw missingBlockColon()
+		if (!accept(":")) fail(if (returnType == Type.NONE) emptySet() else UNSUPPORTED_RETURN_SUFFIXES)
+		return FunctionHeader(name.text, parameters, returnType)
+	}
+
+	private fun parseParameter(): Parameter {
+		val name = current
+		// `[` は、前置詞付き引数の始まり。
+		if (name !is Token.Name) fail(setOf("["))
+		checkName(name)
+		index++
+		if (!accept(":")) fail(emptySet())
+		return Parameter(name.line, name.text, parseType())
+	}
+
+	/** 間違いのある `fun` の行 [line] から、読み取れる名前だけを集める。 */
+	fun readableHeader(line: Int): FunctionHeader {
+		// 括弧が閉じられていなければ、後の行はこの文の一部ではない。
+		var depth = 0
+		val isClosed = tokens.any { token ->
+			if (token.text == "(") depth++
+			token.text == ")" && --depth == 0
+		}
+		val header = if (isClosed) tokens else tokens.filter { it.line == line }
+		val open = header.indexOfFirst { it.text == "(" }
+		val name = header.getOrNull(open - 1) ?: header.firstOrNull()
+		val parameters = mutableListOf<Parameter>()
+		if (open >= 0) {
+			depth = 0
+			for ((previous, token) in header.drop(open).zipWithNext()) {
+				if (previous.text == "(") depth++
+				if (previous.text == ")") depth--
+				if (depth == 0) break
+				val isName = token is Token.Name && token.text !in INVALID_NAMES
+				if (depth == 1 && isName && (previous.text == "(" || previous.text == ",")) {
+					parameters += Parameter(token.line, token.text, Type.UNKNOWN)
+				}
+			}
+		}
+		return FunctionHeader((name as? Token.Name)?.text, parameters, Type.UNKNOWN)
 	}
 
 	private fun missingBlockColon() = SyntaxException(tokens.last().line, ErrorKind.MISSING_BLOCK_COLON)
@@ -763,6 +852,24 @@ private class StatementParser(
 
 		/** 型の名前の後に続くもののうち、まだ対応していないものの最初の記号。 */
 		val UNSUPPORTED_TYPE_SUFFIXES = setOf("?", "[")
+
+		/** `fun` の後に続くもののうち、まだ対応していないものの最初の記号。型引数と、関数型の拡張関数。 */
+		val UNSUPPORTED_FUNCTION_STARTS = setOf("<", "(")
+
+		/** 拡張関数の型の名前の後に続く記号。 */
+		val UNSUPPORTED_RECEIVER_SUFFIXES = setOf(".", "?.", "?", "[", "<")
+
+		/** 引数の型の後に続くもののうち、まだ対応していないものの最初の記号。 */
+		val UNSUPPORTED_PARAMETER_SUFFIXES = UNSUPPORTED_TYPE_SUFFIXES + "="
+
+		/** 戻り値の型の後に続くもののうち、まだ対応していないものの最初の記号。`?:` は、nullable 型とブロックの始まり。 */
+		val UNSUPPORTED_RETURN_SUFFIXES = UNSUPPORTED_TYPE_SUFFIXES + setOf(",", "?:")
+
+		/** 関数の名前の前に書く修飾子。まだ対応していない。 */
+		val FUNCTION_MODIFIERS = setOf(
+			"public", "protected", "private", "static", "abstract", "override", "open", "operator", "infix",
+			"source", "native", "literal",
+		)
 
 		/** クラスへキャストする値を始める記号。ほかの記号は、括弧で囲んだ変数の後にも続くことがある。 */
 		val CAST_VALUE_START = setOf("(", "~", "!", "#")

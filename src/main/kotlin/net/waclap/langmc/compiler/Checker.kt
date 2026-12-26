@@ -9,7 +9,19 @@ import java.math.BigInteger
 internal class Checker(private val source: SourceFile, private val host: CompilerHost) {
 	val errors = mutableListOf<CompileError>()
 
-	private val locals = Locals()
+	/** 使える関数。間違いがあって呼び出し方が分からないものは null。 */
+	private val functions = mutableMapOf<String, Function?>()
+
+	/** 調べている関数。トップレベルのコードでは null。 */
+	private var function: Function? = null
+
+	/** 調べている関数の引数。 */
+	private var parameters = emptyList<LocalVariable>()
+
+	private var locals = Locals()
+
+	/** 関数の中から使えない、トップレベルの変数。トップレベルのコードを調べ終わるまでは空。 */
+	private var topLevelVariables = emptyMap<String, LocalVariable>()
 
 	/** 今の行で使える変数。 */
 	private var variables = mutableMapOf<String, LocalVariable>()
@@ -20,10 +32,61 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	/** 今の行を囲むループ。内側のものほど後に並ぶ。 */
 	private val loops = mutableListOf<Loop>()
 
-	fun check(script: List<Statement>): CheckedBody {
-		val statements = checkBlock(script)
+	/** 最初の要素は、トップレベルのコードを持つ `main()`。 */
+	fun check(script: Script): List<CheckedFunction> {
+		for (declaration in script.functions) addFunction(declaration)
+
+		val statements = script.statements.mapNotNull { checkStatement(it) }
 		AssignmentChecker(::report).checkBlock(statements)
-		return CheckedBody(statements, locals)
+		val main = CheckedFunction(1, Function("main", emptyList(), Type.NONE), emptyList(), statements, locals)
+
+		// トップレベルの定数は、宣言の位置によらず、すべての関数で使える。
+		topLevelVariables = variables
+		val topLevelConstants = constants
+		return listOf(main) + script.functions.map { declaration ->
+			variables = mutableMapOf()
+			constants = topLevelConstants.toMutableMap()
+			checkFunction(declaration)
+		}
+	}
+
+	private fun addFunction(declaration: FunctionDeclaration) {
+		val header = declaration.header
+		val name = header.name ?: return
+		val isReserved = name == "main" || name in STANDARD_FUNCTIONS
+		val isDuplicate = name in functions
+		if (isReserved) {
+			report(declaration.line, ErrorKind.RESERVED_FUNCTION_NAME, name)
+		} else if (isDuplicate) {
+			report(declaration.line, ErrorKind.DUPLICATE_FUNCTION, name)
+		}
+		// どの定義を呼び出すつもりか分からないときは、呼び出しの間違いを報告しない。
+		val isUnknown = isReserved || isDuplicate || header.returnType == Type.UNKNOWN
+		functions[name] = if (isUnknown) null else Function(name, header.parameters.map { it.type }, header.returnType)
+	}
+
+	private fun checkFunction(declaration: FunctionDeclaration): CheckedFunction {
+		val header = declaration.header
+		val name = header.name.orEmpty()
+		val checked = Function(name, header.parameters.map { it.type }, header.returnType)
+		function = checked
+		locals = Locals()
+		parameters = header.parameters.map { parameter ->
+			val isDuplicate = parameter.name in variables || parameter.name in constants
+			if (isDuplicate) report(parameter.line, ErrorKind.DUPLICATE_VARIABLE, parameter.name)
+			constants -= parameter.name
+			val variable = locals.add(if (isDuplicate) Type.UNKNOWN else parameter.type, isReadOnly = true)
+			variables[parameter.name] = variable
+			variable
+		}
+		val statements = checkBlock(declaration.body)
+		val assignmentChecker = AssignmentChecker(::report)
+		assignmentChecker.checkBlock(statements)
+		val needsReturn = checked.returnType != Type.NONE && checked.returnType != Type.UNKNOWN
+		if (needsReturn && assignmentChecker.isEndReached && !declaration.hasSyntaxError) {
+			report(declaration.line, ErrorKind.MISSING_RETURN, name)
+		}
+		return CheckedFunction(declaration.line, checked, parameters, statements, locals)
 	}
 
 	/** [statements] を調べ、その中で宣言された変数と定数を、使えない状態に戻す。 */
@@ -52,6 +115,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			CheckedStatement.When(statement.line, checkSelection(statement.subject, statement.cases) { checkBlock(it) })
 		is Statement.While -> checkWhile(statement)
 		is Statement.Jump -> checkJump(statement)
+		is Statement.Return -> checkReturn(statement)
 		is Statement.Pass -> null
 		is Statement.InvalidDeclare -> {
 			for (name in statement.names) addUnknownVariable(name)
@@ -84,6 +148,28 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			else -> report(statement.line, ErrorKind.UNKNOWN_LABEL, label)
 		}
 		return unreadable(statement.line)
+	}
+
+	private fun checkReturn(statement: Statement.Return): CheckedStatement {
+		val line = statement.line
+		val function = function
+		if (function == null) {
+			report(line, ErrorKind.UNSUPPORTED_LINE, "return")
+			return CheckedStatement.Return(line, null)
+		}
+
+		val type = function.returnType
+		val value = when {
+			statement.value == null -> null
+			type == Type.NONE -> checkExpression(statement.value)
+			else -> checkValue(statement.value, type)
+		}
+		val expectedCount = if (type == Type.NONE) 0 else 1
+		val count = if (value == null) 0 else 1
+		if (type != Type.UNKNOWN && count != expectedCount) {
+			report(line, ErrorKind.WRONG_RETURN_COUNT, function.name, "$expectedCount", "$count")
+		}
+		return CheckedStatement.Return(line, value)
 	}
 
 	private fun checkCommand(statement: Statement.Command): CheckedStatement {
@@ -150,14 +236,24 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 
 	private fun findVariable(line: Int, name: String): LocalVariable? {
 		val variable = variables[name]
-		if (variable == null) report(line, ErrorKind.UNKNOWN_VARIABLE, name)
-		return variable
+		if (variable != null) return variable
+
+		val topLevelVariable = topLevelVariables[name]
+		// 間違いのある宣言は、関数の中でも使える定数のつもりだったかもしれない。
+		if (topLevelVariable?.type == Type.UNKNOWN) return topLevelVariable
+		report(line, if (topLevelVariable == null) ErrorKind.UNKNOWN_VARIABLE else ErrorKind.TOP_LEVEL_VARIABLE, name)
+		return null
 	}
 
 	/** 代入か増減の対象の変数。代入できない名前なら、エラーを報告して null を返す。`val` はここでは調べない。 */
 	private fun findTarget(target: Expression.Variable): LocalVariable? {
-		if (target.name !in constants) return findVariable(target.line, target.name)
-		report(target.line, ErrorKind.CONSTANT_ASSIGNMENT, target.name)
+		if (target.name in constants) {
+			report(target.line, ErrorKind.CONSTANT_ASSIGNMENT, target.name)
+			return null
+		}
+		val variable = findVariable(target.line, target.name)
+		if (variable !in parameters) return variable
+		report(target.line, ErrorKind.PARAMETER_ASSIGNMENT, target.name)
 		return null
 	}
 
@@ -409,13 +505,23 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	private fun checkCall(call: Expression.Call): CheckedExpression {
 		val line = call.line
 		return when (call.name) {
-			"print" -> checkArgument(call) { CheckedExpression.Print(line, CheckedExpression.ToText(it.line, it)) }
-			"run" -> checkArgument(call, Type.STRING) { CheckedExpression.Run(line, it, locals.commandText) }
-			"runOrThrow" -> checkArgument(call, Type.STRING) { CheckedExpression.RunOrThrow(line, it) }
-			"test" -> checkArgument(call, Type.STRING) { checkTest(line, it) }
+			in functions -> {
+				val function = functions[call.name] ?: return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+				checkArguments(call, function.parameterTypes) { CheckedExpression.Call(line, function, it) }
+			}
+			"print" -> checkArguments(call, listOf(null)) { (value) ->
+				CheckedExpression.Print(line, CheckedExpression.ToText(value.line, value))
+			}
+			"run" -> checkArguments(call, listOf(Type.STRING)) { (command) ->
+				CheckedExpression.Run(line, command, locals.commandText)
+			}
+			"runOrThrow" -> checkArguments(call, listOf(Type.STRING)) { (command) ->
+				CheckedExpression.RunOrThrow(line, command)
+			}
+			"test" -> checkArguments(call, listOf(Type.STRING)) { (condition) -> checkTest(line, condition) }
 			else -> {
-				val arguments = call.arguments.map { checkValue(it) }
-				invalid(line, ErrorKind.UNSUPPORTED_SYNTAX, call.name, parts = arguments)
+				val kind = if (call.name in STANDARD_FUNCTIONS) ErrorKind.UNSUPPORTED_SYNTAX else ErrorKind.UNKNOWN_FUNCTION
+				invalid(line, kind, call.name, parts = checkUnknownArguments(call))
 			}
 		}
 	}
@@ -428,18 +534,23 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		return CheckedExpression.Binary(line, BinaryOperator.NOT_EQUAL, result, zero)
 	}
 
-	/** 引数を 1 つだけ受け取る関数の引数を調べ、[create] に渡す。数が違えば、エラーを報告する。 */
-	private fun checkArgument(
+	/** 引数を [types] の型の値にして、[create] に渡す。どの型でもよい引数は null。数が違えば、エラーを報告する。 */
+	private fun checkArguments(
 		call: Expression.Call,
-		required: Type? = null,
-		create: (CheckedExpression) -> CheckedExpression,
+		types: List<Type?>,
+		create: (List<CheckedExpression>) -> CheckedExpression,
 	): CheckedExpression {
-		val argument = call.arguments.singleOrNull()
-		if (argument != null) return create(checkValue(argument, required))
-
-		val arguments = call.arguments.map { checkValue(it) }
-		return invalid(call.line, ErrorKind.WRONG_ARGUMENT_COUNT, call.name, "1", "${arguments.size}", parts = arguments)
+		val arguments = call.arguments
+		if (arguments.size == types.size) return create(arguments.zip(types) { argument, type -> checkValue(argument, type) })
+		return invalid(
+			call.line, ErrorKind.WRONG_ARGUMENT_COUNT, call.name, "${types.size}", "${arguments.size}",
+			parts = checkUnknownArguments(call),
+		)
 	}
+
+	/** どの引数に渡す値か分からない式を調べる。 */
+	private fun checkUnknownArguments(call: Expression.Call): List<CheckedExpression> =
+		call.arguments.map { checkValue(it, Type.UNKNOWN) }
 
 	/** エラーを報告する。[parts] は [CheckedExpression.Invalid.parts] になる。 */
 	private fun invalid(
@@ -489,6 +600,10 @@ private class AssignmentChecker(private val report: (line: Int, kind: ErrorKind,
 
 	private val names = mutableMapOf<LocalVariable, String>()
 
+	/** [checkBlock] で調べた文の後に到達する可能性があるか。 */
+	val isEndReached: Boolean
+		get() = state != null
+
 	fun checkBlock(statements: List<CheckedStatement>) {
 		for (statement in statements) checkStatement(statement)
 	}
@@ -518,6 +633,10 @@ private class AssignmentChecker(private val report: (line: Int, kind: ErrorKind,
 				if (statement.kind == JumpKind.BREAK) breakStates[statement.loop] = breakStates[statement.loop] or state
 				state = null
 			}
+			is CheckedStatement.Return -> {
+				if (statement.value != null) checkExpression(statement.value)
+				state = null
+			}
 		}
 	}
 
@@ -526,8 +645,9 @@ private class AssignmentChecker(private val report: (line: Int, kind: ErrorKind,
 		outerVariables = state?.let { it.unassigned + it.assigned }.orEmpty()
 		val condition = statement.condition
 		checkExpression(condition)
-		// 条件が定数の true なら、`break` でしか抜けない。
-		val end = state.takeUnless { condition is CheckedExpression.Constant && condition.value == true }
+		// 条件が定数の true なら、`break` でしか抜けない。条件に間違いがあれば、true のつもりだったかもしれない。
+		val isEndless = condition is CheckedExpression.Constant && condition.value == true
+		val end = state.takeUnless { isEndless || condition.type == Type.UNKNOWN }
 		checkBlock(statement.body)
 		outerVariables = previousOuterVariables
 		state = end or breakStates[statement.loop]
@@ -580,6 +700,7 @@ private class AssignmentChecker(private val report: (line: Int, kind: ErrorKind,
 			is CheckedExpression.Convert -> checkExpression(expression.value)
 			is CheckedExpression.ToText -> checkExpression(expression.value)
 			is CheckedExpression.Template -> for (part in expression.parts) checkExpression(part)
+			is CheckedExpression.Call -> for (argument in expression.arguments) checkExpression(argument)
 			is CheckedExpression.Run -> checkExpression(expression.command)
 			is CheckedExpression.RunOrThrow -> checkExpression(expression.command)
 			is CheckedExpression.Print -> checkExpression(expression.text)
@@ -711,6 +832,10 @@ private fun toDecimalNotation(text: String): String {
 	}
 	return "${sign}0x${hexDigits}p${unsigned.substringAfter('p', "0")}"
 }
+
+/** 標準関数の名前。同じ名前の関数は定義できない。 */
+private val STANDARD_FUNCTIONS =
+	setOf("run", "runOrThrow", "test", "print", "max", "min", "floorDiv", "floorMod", "format")
 
 /** 行頭の語が、これに一致する文字だけなら、直後に埋め込んだ値と合わせて 1 つのコマンドの名前になりうる。 */
 private val COMMAND_NAME = Regex("[A-Za-z0-9_.:-]*")

@@ -335,7 +335,7 @@ class LineTest {
 			"\$ print(\u30001)" to (ErrorKind.UNEXPECTED_TOKEN to "\u3000"),
 			"\$ print(1\u00a0)" to (ErrorKind.UNEXPECTED_TOKEN to "\u00a0"),
 			"\$ 1 in 2" to (ErrorKind.UNSUPPORTED_SYNTAX to "in"),
-			"\$ print(explode(1b))" to (ErrorKind.UNSUPPORTED_SYNTAX to "explode"),
+			"\$ print(explode(1b))" to (ErrorKind.UNKNOWN_FUNCTION to "explode"),
 		)
 
 		assertEquals(

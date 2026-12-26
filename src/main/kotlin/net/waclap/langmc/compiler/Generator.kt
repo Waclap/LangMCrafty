@@ -27,26 +27,35 @@ internal class LineTable(val path: String) {
 	fun lineAt(position: Int): Int? = records.lastOrNull { it.position <= position }?.line
 }
 
-/** [script] を `main()` に持つクラスとして [source] を [vm] に登録し、関数ごとの行番号の対応表を返す。 */
-internal fun generate(vm: Mcvm, source: SourceFile, script: CheckedBody): Map<McvmFunction, LineTable> {
-	val main = vm.createClass(source.className).createNormalFun(
-		"main()",
-		varSize = script.locals.variableCount,
-		longHolderSize = script.locals.longCount,
-		stringHolderSize = script.locals.stringCount,
-	)
-	val output = Output(source.path)
-	main.apply {
-		for (statement in script.statements) appendStatement(statement, output)
-		append(I.RET)
-		for (handler in output.failureHandlers) appendFailureHandler(handler, output.lines)
+/** [functions] を持つクラスとして [source] を [vm] に登録し、関数ごとの行番号の対応表を返す。 */
+internal fun generate(vm: Mcvm, source: SourceFile, functions: List<CheckedFunction>): Map<McvmFunction, LineTable> {
+	val scriptClass = vm.createClass(source.className)
+	return functions.associate { function ->
+		val image = scriptClass.createNormalFun(
+			function.function.signature,
+			varSize = function.locals.variableCount,
+			longHolderSize = function.locals.longCount,
+			stringHolderSize = function.locals.stringCount,
+		)
+		val output = Output(source)
+		image.apply {
+			output.lines.mark(codeSize, function.line)
+			// 後の引数ほど、スタックの上にある。
+			for (parameter in function.parameters.asReversed()) appendStore(parameter)
+			for (statement in function.statements) appendStatement(statement, output)
+			append(I.RET)
+			for (handler in output.failureHandlers) appendFailureHandler(handler, output.lines)
+		}
+		image to output.lines
 	}
-	return mapOf(main to output.lines)
 }
 
 /** 1 つの関数の出力中に集める情報。 */
-private class Output(path: String) {
-	val lines = LineTable(path)
+private class Output(source: SourceFile) {
+	/** 呼び出す関数を持つクラス。 */
+	val className = source.className
+
+	val lines = LineTable(source.path)
 
 	/** 関数の末尾に出力する、コマンドの失敗の処理。 */
 	val failureHandlers = mutableListOf<FailureHandler>()
@@ -71,7 +80,7 @@ private fun FrameImage.appendFailureHandler(handler: FailureHandler, lines: Line
 	// 捕まえた例外は、すでに Object スタックに積まれている。
 	appendString(lines.path)
 	appendInt(handler.line)
-	appendRuntimeCall(COMMAND_FAILED)
+	appendCall(RUNTIME_CLASS, COMMAND_FAILED)
 	if (handler.hasResult) appendInt(0)
 	append(I.JMP)
 	appendIndex(handler.end)
@@ -167,6 +176,10 @@ private fun FrameImage.appendStatement(statement: CheckedStatement, output: Outp
 			append(I.JMP)
 			appendIndex(if (statement.kind == JumpKind.BREAK) anchors.end else anchors.start)
 		}
+		is CheckedStatement.Return -> {
+			if (statement.value != null) appendExpression(statement.value, output)
+			append(I.RET)
+		}
 	}
 }
 
@@ -239,6 +252,10 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 			appendExpression(part, output)
 			if (index > 0) append(I.TADD)
 		}
+		is CheckedExpression.Call -> {
+			for (argument in expression.arguments) appendExpression(argument, output)
+			appendCall(output.className, expression.function.signature)
+		}
 		is CheckedExpression.Run -> {
 			appendExpression(expression.command, output)
 			appendStore(expression.text)
@@ -253,7 +270,7 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 		}
 		is CheckedExpression.Print -> {
 			appendExpression(expression.text, output)
-			appendRuntimeCall("print(T)")
+			appendCall(RUNTIME_CLASS, "print(T)")
 		}
 		is CheckedExpression.Invalid -> error("Line ${expression.line} has a compile error")
 	}
@@ -404,7 +421,8 @@ private fun FrameImage.appendArithmetic(operator: BinaryOperator, type: Type) {
 		append(instruction)
 	} else {
 		val signature = type.select("I", "L", "F", "D")
-		appendRuntimeCall(
+		appendCall(
+			RUNTIME_CLASS,
 			when (operator) {
 				BinaryOperator.REMAINDER -> "rem($signature;$signature)$signature"
 				BinaryOperator.POWER -> "pow($signature;$signature)$signature"
@@ -463,7 +481,7 @@ private fun FrameImage.appendToText(type: Type) {
 		Type.CHAR -> append(I.C2T)
 		Type.BYTE, Type.SHORT, Type.INT -> append(I.I2T)
 		Type.LONG -> append(I.L2T)
-		Type.FLOAT, Type.DOUBLE -> appendRuntimeCall("text(${type.signature})T")
+		Type.FLOAT, Type.DOUBLE -> appendCall(RUNTIME_CLASS, "text(${type.signature})T")
 		Type.STRING -> {}
 		Type.NONE, Type.UNKNOWN -> error("$type has no value")
 	}
@@ -490,9 +508,9 @@ private fun FrameImage.appendDrop(type: Type) {
 	}
 }
 
-/** [RUNTIME_CLASS] の関数を呼ぶ。 */
-private fun FrameImage.appendRuntimeCall(signature: String) {
+/** [className] のクラスの関数を呼ぶ。 */
+private fun FrameImage.appendCall(className: String, signature: String) {
 	append(I.FUN)
-	appendIndex(addClassPool("^$RUNTIME_CLASS"))
+	appendIndex(addClassPool("^$className"))
 	appendIndex(addSignaturePool(signature))
 }
