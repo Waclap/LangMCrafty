@@ -49,4 +49,43 @@ internal sealed interface Expression {
 	class Variable(override val line: Int, val name: String) : Expression
 
 	class Call(override val line: Int, val name: String, val arguments: List<Expression>) : Expression
+
+	/** [line] は、演算子のある行。 */
+	class Unary(override val line: Int, val operator: UnaryOperator, val value: Expression) : Expression
+
+	/** [line] は、演算子のある行。 */
+	class Binary(
+		override val line: Int,
+		val operator: BinaryOperator,
+		val left: Expression,
+		val right: Expression,
+	) : Expression
+
+	class Cast(override val line: Int, val type: Type, val value: Expression) : Expression
+}
+
+/** 前置の演算子。[rank] は優先順位で、小さいほど強く結び付く。 */
+internal enum class UnaryOperator(val symbol: String, val rank: Int) {
+	COMPLEMENT("~", 2),
+	NEGATE("-", 4),
+	PLUS("+", 4),
+}
+
+/** 二項演算子。[rank] は優先順位で、小さいほど強く結び付く。 */
+internal enum class BinaryOperator(val symbol: String, val rank: Int) {
+	POWER("**", 3),
+	MULTIPLY("*", 5),
+	DIVIDE("/", 5),
+	REMAINDER("%", 5),
+	SHIFT_LEFT("<<", 5),
+	SHIFT_RIGHT(">>", 5),
+	UNSIGNED_SHIFT_RIGHT(">>>", 5),
+	ADD("+", 6),
+	SUBTRACT("-", 6),
+	AND("&", 7),
+	XOR("^", 8),
+	OR("|", 9);
+
+	val isRightAssociative: Boolean
+		get() = this == POWER
 }

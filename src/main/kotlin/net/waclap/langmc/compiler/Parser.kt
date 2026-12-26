@@ -146,7 +146,7 @@ private class StatementParser(private val line: SourceLine, private val tokens: 
 		if (name !is Token.Name) {
 			// クラスの分解。
 			if (name.text == "(") unsupported(name)
-			fail(COMMENT_START)
+			fail(emptySet())
 		}
 		index++
 		// 複数の値の受け取り。
@@ -159,8 +159,7 @@ private class StatementParser(private val line: SourceLine, private val tokens: 
 			val declaration = "${line.head} ${name.text}: ${type.sourceName}"
 			throw SyntaxException(name.line, ErrorKind.UNSUPPORTED_SYNTAX, declaration)
 		}
-		// 型の後には、`?` や `[]` のように、まだ対応していない記号が続くことがある。
-		if (!accept("=")) fail(if (type == null) COMMENT_START else UNSUPPORTED_OPERATORS)
+		if (!accept("=")) fail(if (type == null) emptySet() else UNSUPPORTED_TYPE_SUFFIXES)
 		return Statement.Declare(line.number, name.text, line.head == "val", type, parseExpression())
 	}
 
@@ -170,7 +169,7 @@ private class StatementParser(private val line: SourceLine, private val tokens: 
 		if (type == null) {
 			// クラスか関数型。
 			if (token.text == "(" || token is Token.Name && token.text !in INVALID_NAMES) unsupported(token)
-			fail(COMMENT_START)
+			fail(emptySet())
 		}
 		index++
 		return type
@@ -180,12 +179,31 @@ private class StatementParser(private val line: SourceLine, private val tokens: 
 		if (name.text in INVALID_NAMES) throw SyntaxException(name.line, ErrorKind.INVALID_NAME, name.text)
 	}
 
-	private fun parseExpression(): Expression {
+	/** 優先順位が [weakestRank] かそれより強い演算子だけを、1 つの式として読む。 */
+	private fun parseExpression(weakestRank: Int = Int.MAX_VALUE): Expression {
+		var left = parseOperand()
+		while (true) {
+			val token = current
+			val operator = BinaryOperator.entries.find { it.symbol == token.text }
+			if (operator == null || operator.rank > weakestRank) return left
+			index++
+			val right = parseExpression(if (operator.isRightAssociative) operator.rank else operator.rank - 1)
+			left = Expression.Binary(token.line, operator, left, right)
+		}
+	}
+
+	/** 前置の演算子とキャストも含めて、二項演算子の片側を読む。 */
+	private fun parseOperand(): Expression {
 		val token = current
+		val operator = UnaryOperator.entries.find { it.symbol == token.text }
 		return when {
+			operator != null -> {
+				index++
+				parseUnary(token.line, operator)
+			}
 			token is Token.Number -> {
 				index++
-				numberLiteral(token, token.text)
+				Expression.NumberLiteral(token.line, token.text, token.suffix, token.isDecimal)
 			}
 			token is Token.StringLiteral -> {
 				index++
@@ -196,21 +214,50 @@ private class StatementParser(private val line: SourceLine, private val tokens: 
 				Expression.CharLiteral(token.line, token.value)
 			}
 			token is Token.Name -> parseName(token)
-			accept("(") -> parseParenthesized()
-			token.text == "-" -> parseNegativeNumber()
-			else -> fail()
+			accept("(") -> parseParenthesized(token.line)
+			else -> fail(UNSUPPORTED_PREFIXES)
 		}
 	}
 
-	/** `(` の次から `)` までを読む。 */
-	private fun parseParenthesized(): Expression {
-		val type = Type.named(current.text)
-		// キャスト。
-		if (type != null && tokens[index + 1].text == ")") {
-			throw SyntaxException(current.line, ErrorKind.UNSUPPORTED_SYNTAX, "(${type.sourceName})")
+	/** [operator] の次から読む。 */
+	private fun parseUnary(line: Int, operator: UnaryOperator): Expression {
+		val next = current
+		val value = parseExpression(operator.rank)
+		// 最小値も読めるように、`-` が直接付いた数値は、符号も含めて 1 つのリテラルにする。
+		if (operator == UnaryOperator.NEGATE && next is Token.Number && value is Expression.NumberLiteral) {
+			return Expression.NumberLiteral(value.line, "-${value.text}", value.suffix, value.isDecimal)
 		}
+		return Expression.Unary(line, operator, value)
+	}
+
+	/** `(` の次から、`)` か、キャストする値までを読む。 */
+	private fun parseParenthesized(line: Int): Expression {
+		val name = current
+		val next = tokens[index + 1]
+		if (name is Token.Name && next.text == ")") {
+			val type = Type.named(name.text)
+			if (type != null) {
+				index += 2
+				return Expression.Cast(line, type, parseExpression(CAST_RANK))
+			}
+			// クラスへのキャスト。`(x) - 1` は計算として読む。
+			if (name.text !in INVALID_NAMES && tokens[index + 2].startsCastValue) {
+				throw SyntaxException(line, ErrorKind.UNSUPPORTED_SYNTAX, "(${name.text})")
+			}
+		}
+		// 配列型か nullable 型へのキャスト。
+		if (Type.named(name.text) != null && next.text in UNSUPPORTED_TYPE_SUFFIXES) unsupported(next)
 		return parseExpression().also { expect(")") }
 	}
+
+	/** `(名前)` の直後にあるとき、`(名前)` をクラスへのキャストとして読むトークンか。 */
+	private val Token.startsCastValue: Boolean
+		get() = when (this) {
+			is Token.Name -> text !in INVALID_NAMES || text in UNSUPPORTED_KEYWORDS || text == "true" || text == "false"
+			is Token.Symbol -> text in CAST_VALUE_START
+			is Token.End -> false
+			else -> true
+		}
 
 	private fun parseName(name: Token.Name): Expression {
 		index++
@@ -236,16 +283,6 @@ private class StatementParser(private val line: SourceLine, private val tokens: 
 		return arguments
 	}
 
-	/** 最小値も読めるように、`-` が直接付いた数値は、符号も含めて 1 つのリテラルにする。 */
-	private fun parseNegativeNumber(): Expression {
-		val number = tokens[index + 1] as? Token.Number ?: fail()
-		index += 2
-		return numberLiteral(number, "-${number.text}")
-	}
-
-	private fun numberLiteral(number: Token.Number, text: String) =
-		Expression.NumberLiteral(number.line, text, number.suffix, number.isDecimal)
-
 	private fun accept(symbol: String): Boolean {
 		val accepted = current.let { it is Token.Symbol && it.text == symbol }
 		if (accepted) index++
@@ -268,11 +305,22 @@ private class StatementParser(private val line: SourceLine, private val tokens: 
 		throw SyntaxException(token.line, ErrorKind.UNSUPPORTED_SYNTAX, token.text)
 
 	private companion object {
-		/** まだ対応していない演算子の、最初の 1 文字または語。 */
-		val UNSUPPORTED_OPERATORS = "+-*/%&|^~!<>=?:.[]{}#".map { "$it" }.toSet() + setOf("==", "===", "in", "is")
+		const val CAST_RANK = 4
 
-		/** まだ対応していないコメントの、最初の 1 文字。 */
-		val COMMENT_START = setOf("/")
+		/** 式の後に続くもののうち、まだ対応していないものの最初の記号または語。 */
+		val UNSUPPORTED_OPERATORS = setOf(
+			"=", "+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>=", ">>>=", "==", "!=", "===", "!==",
+			"<", "<=", ">", ">=", "&&", "||", "++", "--", "?", ".", "[", "{", "!", "in", "is",
+		)
+
+		/** 式を始めるもののうち、まだ対応していないものの最初の記号。 */
+		val UNSUPPORTED_PREFIXES = setOf("!", "++", "--", "#", "[", "{", ":")
+
+		/** 型の名前の後に続くもののうち、まだ対応していないものの最初の記号。 */
+		val UNSUPPORTED_TYPE_SUFFIXES = setOf("?", "[")
+
+		/** クラスへキャストする値を始める記号。ほかの記号は、括弧で囲んだ変数の後にも続くことがある。 */
+		val CAST_VALUE_START = setOf("(", "~", "!", "#")
 
 		/** まだ対応していない式を始める語。 */
 		val UNSUPPORTED_KEYWORDS = setOf("if", "when", "new", "this", "super", "instance", "null")

@@ -70,6 +70,11 @@ internal class LineReader(source: String) {
 	/** 直前に読んだ行のすぐ次の行を返す。空行とコメントの行も飛ばさない。残っていなければ null。 */
 	fun nextRaw(): SourceLine? = lines.getOrNull(index)?.let { SourceLine(++index, it) }
 
+	/** 次に読む行を、[line] の次の行に戻す。 */
+	fun rewindTo(line: SourceLine) {
+		index = line.number
+	}
+
 	/**
 	 * 直前に読んだ行の内容 [first] と、行末の `\` でつながる続きの行を返す。
 	 *

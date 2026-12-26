@@ -195,19 +195,26 @@ class LineTest {
 	fun `式として読めない行を、行番号つきでエラーにする`() {
 		val errors = mapOf(
 			"\$" to (ErrorKind.UNEXPECTED_END to null),
-			"\$ (1" to (ErrorKind.UNEXPECTED_END to null),
-			"\$ print(1," to (ErrorKind.UNEXPECTED_END to null),
+			"\$ 1 +" to (ErrorKind.UNEXPECTED_END to null),
+			"\$ -" to (ErrorKind.UNEXPECTED_END to null),
+			"\$ (int)" to (ErrorKind.UNEXPECTED_END to null),
+			"\$ ()" to (ErrorKind.UNEXPECTED_TOKEN to ")"),
+			"\$ (1 +)" to (ErrorKind.UNEXPECTED_TOKEN to ")"),
+			"\$ * 2" to (ErrorKind.UNEXPECTED_TOKEN to "*"),
+			"\$ 1 + / 2" to (ErrorKind.UNEXPECTED_TOKEN to "/"),
+			"\$ 1 ~ 2" to (ErrorKind.UNEXPECTED_TOKEN to "~"),
+			"\$ 1 */ 2" to (ErrorKind.UNEXPECTED_TOKEN to "/"),
+			"\$ 1]" to (ErrorKind.UNEXPECTED_TOKEN to "]"),
+			"\$ (1) 2" to (ErrorKind.UNEXPECTED_TOKEN to "2"),
+			"\$ (int) in" to (ErrorKind.INVALID_NAME to "in"),
 			"\$ print(1))" to (ErrorKind.UNEXPECTED_TOKEN to ")"),
 			"\$ print(,)" to (ErrorKind.UNEXPECTED_TOKEN to ","),
 			"\$ 1 2" to (ErrorKind.UNEXPECTED_TOKEN to "2"),
 			"\$ あ" to (ErrorKind.UNEXPECTED_TOKEN to "あ"),
 			"\$ 😀" to (ErrorKind.UNEXPECTED_TOKEN to "😀"),
-			"\$ 1 + 2" to (ErrorKind.UNSUPPORTED_SYNTAX to "+"),
-			"\$ -(1)" to (ErrorKind.UNSUPPORTED_SYNTAX to "-"),
 			"\$ count" to (ErrorKind.UNKNOWN_VARIABLE to "count"),
 			"\$ print(\"1abc\" 'a')" to (ErrorKind.UNEXPECTED_TOKEN to "'a'"),
 			"\$ 1 \"a b\"" to (ErrorKind.UNEXPECTED_TOKEN to "\"a b\""),
-			"\$ \"a\" + \"b\"" to (ErrorKind.UNSUPPORTED_SYNTAX to "+"),
 			"\$ if (true) 1 else 2" to (ErrorKind.UNSUPPORTED_SYNTAX to "if"),
 			"\$ print(if (true) 1 else 2)" to (ErrorKind.UNSUPPORTED_SYNTAX to "if"),
 			"\$ when (1):" to (ErrorKind.UNSUPPORTED_SYNTAX to "when"),
@@ -237,6 +244,128 @@ class LineTest {
 			compileErrors("\$ print(300b)\nfor 0..<10: (i)\n\$ print(print(1))"),
 		)
 	}
+
+	@Test
+	fun `コードの行のコメントを無視する`() {
+		assertPrinted(
+			"""
+			${'$'} print(1) // print(2)
+			${'$'} print(/* a */ 2 /**/ + /* " ' ( */ 1)//b
+			val x /* 名前 */ : /* 型 */ int = 4 // = 5
+			${'$'} print(x)// \
+			${'$'} print("// a /* b */") // "
+			${'$'} print('/') /* ' */
+			${'$'} print(8 */* a */ 2)
+			${'$'} print(8/*/ a */+ 2)
+			""".trimIndent(),
+			"1", "3", "4", "// a /* b */", "/", "16", "10",
+		)
+		assertPrinted("\$ print(1) // \"\"\"\n\$ print(2) // (\n\$ print(3)", "1", "2", "3")
+	}
+
+	@Test
+	fun `複数行にわたるコメントの後を、同じ文の続きとして読む`() {
+		assertPrinted("\$ print(1) /* a\nfor (\n  # \"\"\"\n*/\n\$ print(2)", "1", "2")
+		assertPrinted("val x = 1 /*\n b */ + 2\n\$ print(x)", "3")
+		assertErrors("\$ 1 /*\n*/ 2\n\$ 3 4", unexpected(2, "2"), unexpected(3, "4"))
+	}
+
+	@Test
+	fun `閉じられていないコメントを、開始の行のエラーだけにする`() {
+		for (comment in listOf("/* a", "/*/", "/*")) {
+			val error = CompileError("Test.lmc", 2, ErrorKind.UNCLOSED_COMMENT)
+			assertErrors("say a\n\$ print(1) $comment\nfor\n\$ 1 2", error)
+			assertErrors("say a\n\$ print(1 $comment\nfor\n\$ 1 2", error)
+		}
+	}
+
+	@Test
+	fun `括弧の中の改行を、式の区切りとして扱わない`() {
+		assertPrinted(
+			"""
+			val total = (1
+			    + 2
+
+			# コメント )
+			        # コメント )
+			  - 4 // )
+			  /* ) */
+			  // )
+			* 5
+			)
+			${'$'} print(
+			total
+			)
+			${'$'} print((
+			        "a" + (
+			"b")
+			)
+			    + "c")
+			""".trimIndent(),
+			"-17", "abc",
+		)
+	}
+
+	@Test
+	fun `続きの行では、行頭のキーワードを調べない`() {
+		assertErrors("\$ print(1 +\nfor)", CompileError("Test.lmc", 2, ErrorKind.INVALID_NAME, listOf("for")))
+		assertPrinted("val L = 1\nval data = 2\n\$ print(\nL +\ndata\n)", "3")
+	}
+
+	@Test
+	fun `ドットで始まる行を、前のコードの行の続きとして読む`() {
+		fun error(line: Int, text: String) =
+			CompileError("Test.lmc", line, ErrorKind.UNSUPPORTED_SYNTAX, listOf(text))
+
+		assertErrors("val x = 1\n  .f()\n.g()\n\$ 1 2", error(2, "."), unexpected(4, "2"))
+		assertErrors("val x = 1 // a\n\n  # b\n    ?.f(\n1)\n\$ 1 2", error(4, "?"), unexpected(6, "2"))
+		assertErrors("throw a\n.f(\n)\n\$ 1 2", unsupported(1, "throw"), unexpected(4, "2"))
+		assertEquals(listOf("say a", ".b"), run("say a\n.b"))
+	}
+
+	@Test
+	fun `閉じられていない括弧を、その行のエラーにし、後の文を続けて調べる`() {
+		fun unclosed(line: Int, bracket: String) =
+			CompileError("Test.lmc", line, ErrorKind.UNCLOSED_BRACKET, listOf(bracket))
+
+		assertErrors("\$ (1", unclosed(1, "("))
+		assertErrors("\$ print(1,", unclosed(1, "("))
+		assertErrors("\$ print((1 + 2)\nsay a\n\$ 1 2", unclosed(1, "("), unexpected(3, "2"))
+		assertErrors("\$ print(1\nsay don't\nsay /* \$ (\n\$ 1 2", unclosed(1, "("), unexpected(4, "2"))
+		assertErrors("\$ print(\n    1,\n    (2,\n    for\n\$ 1 2", unclosed(1, "("), unexpected(5, "2"))
+		assertErrors("\$ (1\n\$ (2\n\$ (3", unclosed(1, "("), unclosed(2, "("), unclosed(3, "("))
+		assertErrors("\$ print(1]\n\$ 1 2", unclosed(1, "("), unexpected(2, "2"))
+		assertErrors("\$ print([1)\n\$ 1 2", unclosed(1, "["), unexpected(2, "2"))
+		assertErrors("\$ print({\n1)\n\$ 1 2", unclosed(1, "{"), unexpected(3, "2"))
+		assertErrors("class A(\n    val b = (\nval c = 1 2", unsupported(1, "class"), unexpected(3, "2"))
+
+		val quotes = "\"\"\""
+		assertErrors("\$ f($quotes\nfor\n$quotes, 1\n\$ 1 2", unclosed(1, "("), unexpected(4, "2"))
+	}
+
+	@Test
+	fun `続きの行の間違いを、元の行番号で報告する`() {
+		assertErrors(
+			"val x = (1\n\n    + 300b\n    + 1)\nval y = (1 +\n    2 3)",
+			CompileError("Test.lmc", 3, ErrorKind.NUMBER_OUT_OF_RANGE, listOf("300b", "byte")),
+			unexpected(6, "3"),
+		)
+	}
+
+	private fun assertPrinted(source: String, vararg expected: String) {
+		val kit = ScriptTestKit()
+		kit.load(source)
+
+		kit.run()
+
+		assertEquals(expected.toList(), kit.printed)
+	}
+
+	private fun assertErrors(source: String, vararg expected: CompileError) =
+		assertEquals(expected.toList(), compileErrors(source), source)
+
+	private fun unexpected(line: Int, token: String) =
+		CompileError("Test.lmc", line, ErrorKind.UNEXPECTED_TOKEN, listOf(token))
 
 	private fun run(source: String): List<String> = ScriptTestKit().run {
 		load(source)

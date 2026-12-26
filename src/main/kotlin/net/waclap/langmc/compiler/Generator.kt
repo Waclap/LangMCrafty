@@ -47,6 +47,16 @@ private fun FrameImage.appendExpression(expression: CheckedExpression) {
 			appendExpression(expression.value)
 			appendConvert(expression.value.type, expression.type)
 		}
+		is CheckedExpression.Unary -> {
+			appendExpression(expression.value)
+			appendUnary(expression.operator, expression.type)
+		}
+		is CheckedExpression.Binary -> {
+			appendExpression(expression.left)
+			if (expression.operator == BinaryOperator.UNSIGNED_SHIFT_RIGHT) appendUnsigned(expression.type)
+			appendExpression(expression.right)
+			appendBinary(expression.operator, expression.type)
+		}
 		is CheckedExpression.ToText -> {
 			appendExpression(expression.value)
 			appendToText(expression.value.type)
@@ -116,16 +126,90 @@ private fun FrameImage.appendStore(variable: LocalVariable) {
 	appendIndex(variable.index)
 }
 
-/** スタックの一番上にある [from] の値を、[to] の値に置き換える。 */
-private fun FrameImage.appendConvert(from: Type, to: Type) {
+private fun FrameImage.appendUnary(operator: UnaryOperator, type: Type) {
 	append(
-		when (from to to) {
-			Type.INT to Type.FLOAT -> I.I2F
-			Type.INT to Type.DOUBLE -> I.I2D
-			Type.FLOAT to Type.DOUBLE -> I.F2D
-			else -> error("Cannot convert $from to $to")
+		when (operator) {
+			UnaryOperator.NEGATE -> type.select(I.INEG, I.LNEG, I.FNEG, I.DNEG)
+			UnaryOperator.COMPLEMENT -> if (type == Type.LONG) I.LINV else I.IINV
+			UnaryOperator.PLUS -> error("$operator has no instruction")
 		},
 	)
+	appendNarrow(type)
+}
+
+/** スタックの上にある 2 つの値を計算し、[type] の値に置き換える。 */
+private fun FrameImage.appendBinary(operator: BinaryOperator, type: Type) {
+	val isLong = type == Type.LONG
+	val instruction = when (operator) {
+		BinaryOperator.ADD ->
+			if (type == Type.STRING) I.TADD else type.select(I.IADD, I.LADD, I.FADD, I.DADD)
+		BinaryOperator.SUBTRACT -> type.select(I.ISUB, I.LSUB, I.FSUB, I.DSUB)
+		BinaryOperator.MULTIPLY -> type.select(I.IMUL, I.LMUL, I.FMUL, I.DMUL)
+		BinaryOperator.DIVIDE -> type.select(I.IDIV, I.LDIV, I.FDIV, I.DDIV)
+		BinaryOperator.REMAINDER -> type.select(I.IREM, I.LREM, null, null)
+		// VM の整数のべき乗は、負の指数で例外にならない場合がある。
+		BinaryOperator.POWER -> type.select(null, null, I.FPOW, I.DPOW)
+		BinaryOperator.SHIFT_LEFT -> if (isLong) I.LSHL else I.ISHL
+		BinaryOperator.SHIFT_RIGHT -> if (isLong) I.LSHR else I.ISHR
+		BinaryOperator.UNSIGNED_SHIFT_RIGHT -> null
+		BinaryOperator.AND -> if (isLong) I.LAND else I.IAND
+		BinaryOperator.XOR -> if (isLong) I.LXOR else I.IXOR
+		BinaryOperator.OR -> if (isLong) I.LOR else I.IOR
+	}
+	if (instruction != null) {
+		append(instruction)
+	} else {
+		val signature = type.select("I", "L", "F", "D")
+		appendRuntimeCall(
+			when (operator) {
+				BinaryOperator.REMAINDER -> "rem($signature;$signature)$signature"
+				BinaryOperator.POWER -> "pow($signature;$signature)$signature"
+				else -> "ushr($signature;I)$signature"
+			},
+		)
+	}
+	appendNarrow(type)
+}
+
+/** 数値型の値を計算するときの型に合うものを選ぶ。`byte` と `short` は `int` として計算する。 */
+private fun <T> Type.select(int: T, long: T, float: T, double: T): T = when (this) {
+	Type.LONG -> long
+	Type.FLOAT -> float
+	Type.DOUBLE -> double
+	else -> int
+}
+
+/** スタックの一番上にある [type] の値を、同じビットの符号なしの値にする。`int` と `long` では何もしない。 */
+private fun FrameImage.appendUnsigned(type: Type) {
+	val mask = when (type) {
+		Type.BYTE -> 0xFF
+		Type.SHORT -> 0xFFFF
+		else -> return
+	}
+	appendInt(mask)
+	append(I.IAND)
+}
+
+/** スタックの一番上にある `int` の値を、下位のビットだけを残して [type] の範囲に収める。 */
+private fun FrameImage.appendNarrow(type: Type) {
+	when (type) {
+		Type.CHAR -> append(I.I2C)
+		Type.BYTE -> append(I.I2B)
+		Type.SHORT -> append(I.I2S)
+		else -> {}
+	}
+}
+
+/** スタックの一番上にある [from] の値を、[to] の値に置き換える。数値型と `char` だけを変換できる。 */
+private fun FrameImage.appendConvert(from: Type, to: Type) {
+	val instruction = when (from) {
+		Type.LONG -> to.select(I.L2I, null, I.L2F, I.L2D)
+		Type.FLOAT -> to.select(I.F2I, I.F2L, null, I.F2D)
+		Type.DOUBLE -> to.select(I.D2I, I.D2L, I.D2F, null)
+		else -> to.select(null, I.I2L, I.I2F, I.I2D)
+	}
+	if (instruction != null) append(instruction)
+	appendNarrow(to)
 }
 
 /** スタックの一番上にある [type] の値を、文字列に置き換える。 */

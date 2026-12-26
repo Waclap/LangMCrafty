@@ -386,7 +386,7 @@ class LiteralTest {
 		assertEquals(
 			listOf(
 				error(3, ErrorKind.UNEXPECTED_TOKEN, "2"),
-				error(6, ErrorKind.UNEXPECTED_END),
+				error(4, ErrorKind.UNCLOSED_BRACKET, "("),
 				error(7, ErrorKind.UNEXPECTED_TOKEN, QUOTES),
 			),
 			compileErrors("\$ print($QUOTES\na\n$QUOTES 2)\n\$ print($QUOTES\na\n$QUOTES\n\$ 1 $QUOTES\na$QUOTES"),

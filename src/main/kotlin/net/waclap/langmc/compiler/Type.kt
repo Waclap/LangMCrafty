@@ -31,6 +31,19 @@ internal enum class Type(val signature: String) {
 		else -> false
 	}
 
+	val isInteger: Boolean
+		get() = this == BYTE || this == SHORT || this == INT || this == LONG
+
+	val isNumber: Boolean
+		get() = isInteger || this == FLOAT || this == DOUBLE
+
+	/** 自動変換で [other] と揃えた型。揃えられなければ null。 */
+	infix fun commonWith(other: Type): Type? = when {
+		this == other || other widensTo this -> this
+		this widensTo other -> other
+		else -> null
+	}
+
 	companion object {
 		/** ソースに [name] と書く型。無ければ null。 */
 		fun named(name: String): Type? = entries.find { it.sourceName == name && it != NONE && it != UNKNOWN }

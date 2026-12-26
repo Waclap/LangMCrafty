@@ -62,6 +62,25 @@ internal sealed interface CheckedExpression {
 		override val type = variable.type
 	}
 
+	/** [value] の型は [type] と同じ。[operator] は [UnaryOperator.PLUS] にならない。 */
+	class Unary(
+		override val line: Int,
+		val operator: UnaryOperator,
+		val value: CheckedExpression,
+	) : CheckedExpression {
+		override val type = value.type
+	}
+
+	/** [left] の型は [type] と同じ。[right] の型も、`int` になるシフトを除いて同じ。 */
+	class Binary(
+		override val line: Int,
+		val operator: BinaryOperator,
+		val left: CheckedExpression,
+		val right: CheckedExpression,
+	) : CheckedExpression {
+		override val type = left.type
+	}
+
 	/** [value] を [type] に変換する。 */
 	class Convert(
 		override val line: Int,
