@@ -4,6 +4,8 @@
 package net.waclap.langmc.compiler
 
 import net.waclap.mcvm.interpreter.Mcvm
+import net.waclap.mcvm.interpreter.McvmRuntimeException
+import net.waclap.mcvm.model.McvmFunction
 
 /**
  * コンパイルするファイル。
@@ -79,8 +81,18 @@ sealed interface CompileResult {
 	data class Failure(val errors: List<CompileError>) : CompileResult
 }
 
+/**
+ * 実行時の例外。位置が分からないときは、[path] と [line] が null になる。
+ *
+ * @property kind 例外のクラス名。VM の組み込みの例外では、`mcvm.lang.` を除く。
+ */
+data class ScriptError(val kind: String, val message: String?, val path: String?, val line: Int?)
+
 /** `.lmc` のファイルをコンパイルし、確定前の [vm] に登録する。1 つの [vm] に対して 1 つだけ作る。 */
 class Compiler(private val vm: Mcvm, host: CompilerHost) {
+	/** 登録した関数ごとの、行番号の対応表。 */
+	private val lineTables = mutableMapOf<McvmFunction, LineTable>()
+
 	init {
 		registerRuntime(vm, host)
 	}
@@ -98,7 +110,19 @@ class Compiler(private val vm: Mcvm, host: CompilerHost) {
 		val errors = (parser.errors + checker.errors).sortedBy { it.line }
 		if (errors.isNotEmpty()) return CompileResult.Failure(errors)
 
-		generate(vm, source.className, checkedScript)
+		lineTables += generate(vm, source, checkedScript)
 		return CompileResult.Success
+	}
+
+	/** 実行を止めた [exception] の内容と、起きた行を返す。命令数の上限による例外は渡さない。 */
+	fun describe(exception: McvmRuntimeException): ScriptError {
+		val lines = lineTables[exception.originFunction]
+		return ScriptError(
+			// クラス名が無いのは、呼び出す関数の指定が正しくないときなど、例外のオブジェクトが無い場合だけ。
+			exception.exceptionClassName?.removePrefix("mcvm.lang.") ?: "McvmRuntimeException",
+			exception.exceptionMessage,
+			lines?.path,
+			lines?.lineAt(exception.originPc),
+		)
 	}
 }

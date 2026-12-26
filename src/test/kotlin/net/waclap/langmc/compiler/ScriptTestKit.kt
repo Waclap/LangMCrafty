@@ -6,9 +6,11 @@ package net.waclap.langmc.compiler
 import com.google.gson.JsonParser
 import java.io.File
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import net.waclap.mcvm.interpreter.Mcvm
 import net.waclap.mcvm.interpreter.McvmCommandExecutor
+import net.waclap.mcvm.interpreter.McvmRuntimeException
 
 /** 実行時の警告。 */
 data class Warning(val path: String, val line: Int, val message: String)
@@ -42,7 +44,7 @@ class ScriptTestKit {
 		}
 	}
 
-	private val compiler = Compiler(
+	val compiler = Compiler(
 		vm,
 		CompilerHost(
 			commandExists = { true },
@@ -59,6 +61,9 @@ class ScriptTestKit {
 	}
 
 	fun run() = vm.invokeStatic(CLASS_NAME, "main()")
+
+	/** 実行が例外で止まることを確かめ、その例外を返す。 */
+	fun runError(): ScriptError = compiler.describe(assertFailsWith<McvmRuntimeException> { run() })
 
 	/** [source] のコンパイルが失敗し、すべての言語の文言がエラーの値を過不足なく使うことを確かめ、エラーを返す。 */
 	fun compileErrors(source: String): List<CompileError> =
