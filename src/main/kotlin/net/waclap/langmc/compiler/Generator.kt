@@ -129,6 +129,8 @@ private fun FrameImage.appendStatement(statement: CheckedStatement, output: Outp
 				appendDrop(expression.type)
 			}
 		}
+		// 値は、最初の代入で入る。
+		is CheckedStatement.Declare -> {}
 		is CheckedStatement.If -> {
 			val end = createAnchor()
 			for (branch in statement.branches) {

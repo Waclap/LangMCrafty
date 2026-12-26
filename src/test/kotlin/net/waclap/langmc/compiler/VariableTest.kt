@@ -268,8 +268,6 @@ class VariableTest {
 	@Test
 	fun `まだ対応していない宣言と代入を、そのことを示すエラーにする`() {
 		val errors = mapOf(
-			"val a: int" to "val a: int",
-			"var b:string" to "var b: string",
 			"val c, _, d = f()" to ",",
 			"val (e, _) = f()" to "(",
 			"val g: Player = 1" to "Player",
@@ -306,7 +304,6 @@ class VariableTest {
 			"val x = 300b" to error(1, ErrorKind.NUMBER_OUT_OF_RANGE, "300b", "byte"),
 			"val x = print(1)" to error(1, ErrorKind.NO_RETURN_VALUE),
 			"val x" to error(1, ErrorKind.MISSING_TYPE_AND_VALUE, "x"),
-			"val x: int" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "val x: int"),
 			"val x: Player = 1" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "Player"),
 			"val _, x = f()" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, ","),
 			"val (_, x) = f()" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "("),
@@ -324,10 +321,249 @@ class VariableTest {
 
 	@Test
 	fun `読み取れなかった宣言の変数には、代入してもエラーを追加しない`() {
-		for (declaration in listOf("var x = 1 2", "val x: int", "val x")) {
+		for (declaration in listOf("var x = 1 2", "val x: int 1", "val x")) {
 			assertEquals(1, compileErrors("$declaration\n\$ x = \"a\"\n\$ x = 1").size, declaration)
 		}
 	}
+
+	@Test
+	fun `初期値の無い変数を宣言し、後から値を入れる`() {
+		val values = mapOf(
+			"bool" to "true", "char" to "'a'", "byte" to "1b", "short" to "2s", "int" to "3", "long" to "4l",
+			"float" to "0.5", "double" to "0.25d", "string" to "\"text\"",
+		)
+		val declarations = values.keys.joinToString("\n") { "val val_$it: $it\nvar var_$it: $it // コメント" }
+		val assignments = values.entries.joinToString("\n") { (type, value) -> "\$ val_$type = $value\n\$ var_$type = val_$type" }
+
+		assertEquals(
+			listOf("true", "a", "1", "2", "3", "4", "0.5", "0.25", "text"),
+			print("$declarations\n$assignments\n" + values.keys.joinToString("\n") { "\$ print(var_$it)" }),
+		)
+		// 宣言に書いた型の値として読む。
+		assertEquals(listOf("0.1"), print("val x: double\n\$ x = 0.1\n\$ print(x)"))
+		assertErrors("val x: int\n\$ x = \"a\"\n\$ print(x)", error(2, ErrorKind.TYPE_MISMATCH, "int", "string"))
+	}
+
+	@Test
+	fun `値が入っていない変数の使用を、同じ道筋では最初の 1 か所だけエラーにする`() {
+		val uses = listOf(
+			"\$ print(x)", "say \$x", "say \${x + 1}", "val s = \"\$x\"", "val y = -x", "\$ x = x + 1", "\$ x += 1", "\$ x++", "\$ --x",
+			"\$ x += (x = 1)", "\$ print(x + (x = 1))", "\$ run(\"say \$x\")", "if x == 1:\n    pass", "while x == 1:\n    pass",
+			"when x:\n    case 1:\n        pass",
+			"\$ print((double) x)", "\$ runOrThrow(\"\$x\")",
+		)
+		for (kind in listOf("var", "val")) {
+			for (use in uses) {
+				assertErrors("$kind x: int\n$use\n\$ print(x)", error(2, ErrorKind.UNASSIGNED_VARIABLE, "x"))
+			}
+		}
+		for (use in listOf("when 1:\n    case x, 2:\n        pass", "val y = when 1:\n    case x -> 1\n    else -> 2")) {
+			assertErrors("var x: int\n$use\n\$ print(x)", error(3, ErrorKind.UNASSIGNED_VARIABLE, "x"))
+		}
+		assertErrors("var x: int\n\$ print(true ? x : 1)", error(2, ErrorKind.UNASSIGNED_VARIABLE, "x"))
+		assertErrors(
+			"var x: int\nvar y: int\n\$ print(1 +\nx)\n\$ x = y",
+			error(4, ErrorKind.UNASSIGNED_VARIABLE, "x"),
+			error(5, ErrorKind.UNASSIGNED_VARIABLE, "y"),
+		)
+	}
+
+	@Test
+	fun `すべての分岐で値を入れた変数だけを、分岐の後で使える`() {
+		val assigned = listOf(
+			"if c:\n    \$ x = 1\nelse:\n    \$ x = 2",
+			"if c:\n    \$ x = 1\nelif !c:\n    \$ x = 2\nelse:\n    \$ x = 3",
+			"when i:\n    case 1:\n        \$ x = 1\n    else:\n        \$ x = 2",
+			"\$ c ? (x = 1) : (x = 2)",
+			"val y = when i:\n    case 1 -> x = 1\n    else -> x = 2",
+			"val y = (x = 1) == 1 && c",
+			"if (x = 1) == 2:\n    pass",
+			"while (x = 1) == 2:\n    pass",
+			"when (x = 1):\n    case 5:\n        pass",
+			// 最初の `case` の最初の値は、必ず計算する。
+			"when 1:\n    case (x = 1), 2:\n        pass",
+		)
+		val unassigned = listOf(
+			"if c:\n    \$ x = 1",
+			"if c:\n    pass\nelse:\n    \$ x = 1",
+			"if c:\n    \$ x = 1\nelif !c:\n    pass\nelse:\n    \$ x = 3",
+			"if c:\n    \$ x = 1\nelif !c:\n    \$ x = 2",
+			"when i:\n    case 1:\n        \$ x = 1",
+			"when i:\n    case 1:\n        \$ x = 1\n    else:\n        pass",
+			"when i:\n    case 2, (x = 1):\n        pass",
+			"\$ c ? (x = 1) : 2",
+			"\$ c && (x = 1) == 1",
+			"\$ c || (x = 1) == 1",
+			"while c:\n    \$ x = 1\n    break",
+		)
+		for (source in assigned) {
+			assertEquals(1, print("val c = true\nval i = 1\nvar x: int\n$source\n\$ print(x)").size, source)
+		}
+		for (source in unassigned) {
+			val start = "val c = true\nval i = 1\nvar x: int\n$source"
+			assertErrors("$start\n\$ print(x)", error(start.lines().size + 1, ErrorKind.UNASSIGNED_VARIABLE, "x"))
+		}
+		// 分岐の中では、その分岐までに入れた値を使える。
+		assertEquals(
+			listOf("1", "2", "3"),
+			print(
+				"val c = true\nvar x: int\nvar y: int\nif (x = 1) == 1 && c:\n    \$ print(x)\n" +
+					"when 2:\n    case (y = 2):\n        \$ print(y)\n\$ print((y = 3) == 3 ? y : 0)",
+			),
+		)
+	}
+
+	@Test
+	fun `書かれた順に値を入れて使う`() {
+		assertEquals(
+			listOf("3", "2", "5.0", "4"),
+			print(
+				"var x: int\n\$ print(1 + (x = 2))\n\$ print(x)\nvar f: float\n\$ print(((f = 2.0) == 2.0 ? 3 : 1) + f)\n" +
+					"var y: int\nwhen (y = 4) == 4 ? 1 : 2:\n    case y - 3:\n        \$ print(y)",
+			),
+		)
+		assertErrors(
+			"var f: float\n\$ print((f == 2.0 ? 3 : 1) + (f = 2.0))\nvar x: int\nwhen x == 1 ? 1 : 2:\n    case (x = 1):\n        pass",
+			error(2, ErrorKind.UNASSIGNED_VARIABLE, "f"),
+			error(4, ErrorKind.UNASSIGNED_VARIABLE, "x"),
+		)
+	}
+
+	@Test
+	fun `ループの後では、抜けるどの道筋でも値が入る変数だけを使える`() {
+		val start = "val c = true\nvar x: int\n"
+		val assigned = listOf(
+			"while true:\n    \$ x = 1\n    break",
+			"while (true):\n    if c:\n        \$ x = 1\n        break\n    pass",
+			"const LOOP = 1 == 1\nwhile LOOP:\n    if c:\n        \$ x = 1\n        break\n    else:\n        continue",
+			"while@a true:\n    while true:\n        \$ x = 1\n        break@a",
+			"while@a true:\n    while c:\n        \$ x = 1\n        break@a\n    \$ x = 2\n    break",
+			"while true:\n    when 1:\n        case 1:\n            \$ x = 1\n        else:\n            continue\n    break",
+			"if c:\n    \$ x = 1\nelse:\n    while true:\n        pass",
+		)
+		val unassigned = listOf(
+			"while true:\n    if c:\n        break\n    \$ x = 1\n    break",
+			"while c:\n    \$ x = 1",
+			"while@a true:\n    while true:\n        if c:\n            break@a\n        \$ x = 1\n        break\n    break",
+			"while@a (c ? c : c):\n    while true:\n        \$ x = 1\n        continue@a",
+		)
+		for (source in assigned) assertEquals(1, print("$start$source\n\$ print(x)").size, source)
+		for (source in unassigned) {
+			val line = "$start$source".lines().size + 1
+			assertErrors("$start$source\n\$ print(x)", error(line, ErrorKind.UNASSIGNED_VARIABLE, "x"))
+		}
+		// 前の繰り返しで入れた値は、次の繰り返しの始めでは、入っているとは限らない。
+		assertErrors(
+			"${start}var i = 0\nwhile i++ < 2:\n    if i == 2:\n        \$ print(x)\n    \$ x = i",
+			error(6, ErrorKind.UNASSIGNED_VARIABLE, "x"),
+		)
+	}
+
+	@Test
+	fun `到達しない場所での使用と代入は、エラーにしない`() {
+		assertEquals(
+			listOf("1"),
+			print(
+				"val c = true\nval x: int\nwhile c:\n    break\n    \$ print(x)\n    \$ x = 2\n    var y: int\n    while c:\n" +
+					"        if c:\n            break\n        \$ y = 1\n    \$ print(y)\n\$ x = 1\n\$ print(x)",
+			),
+		)
+		ScriptTestKit().load("var x: int\nwhile true:\n    pass\n\$ print(x)")
+	}
+
+	@Test
+	fun `初期値の無い val には、値が入っていない場所で 1 回だけ代入できる`() {
+		assertEquals(
+			listOf("1", "2", "3"),
+			print("val c = false\nval x: int\nif !c:\n    \$ x = 1\nelse:\n    \$ x = 2\n\$ print(x)\nval y: int\n\$ print((y = 2))\n" +
+				"val z: int\n\$ c ? (z = 1) : (z = 3)\n\$ print(z)"),
+		)
+
+		val second = mapOf(
+			"\$ x = 1\n\$ x = 2" to 4,
+			"\$ x = 1\n\$ x += 2" to 4,
+			"\$ x = 1\n\$ x++" to 4,
+			"\$ print((x = 1) + (x = 2))" to 3,
+			"if c:\n    \$ x = 1\n\$ x = 2" to 5,
+			"\$ c && (x = 1) == 1\n\$ x = 2" to 4,
+			"when 1:\n    case (x = 1):\n        pass\n    case 2:\n        \$ x = 2" to 7,
+			"while true:\n    if c:\n        \$ x = 1\n        break\n    break\n\$ x = 2" to 5,
+			// ループの中の代入は、2 回実行される可能性がある。
+			"while c:\n    \$ x = 1" to 4,
+			"while true:\n    \$ x = 1\n    break" to 4,
+			"while (x = 1) == 2:\n    pass" to 3,
+			"while c:\n    while c:\n        say \${x = 1}" to 5,
+			"while c:\n    val y: int\n    while c:\n        \$ x = 1\n    \$ y = 1" to 6,
+		)
+		for ((source, line) in second) {
+			val errors = compileErrors("val c = true\nval x: int\n$source")
+			assertEquals(error(line, ErrorKind.READ_ONLY_VARIABLE, "x"), errors.first(), source)
+			assertEquals(if ("break\n\$" in source) 2 else 1, errors.size, source)
+		}
+	}
+
+	@Test
+	fun `ループの中で宣言した変数には、繰り返すたびに値を入れ直す`() {
+		assertEquals(
+			listOf("a1", "a2"),
+			print("var i = 0\nwhile i++ < 2:\n    val x: string\n    \$ x = \"a\$i\"\n    \$ print(x)"),
+		)
+		assertErrors(
+			"var i = 0\nwhile i++ < 2:\n    var x: string\n    if i == 1:\n        \$ x = \"a\"\n    \$ print(x)",
+			error(6, ErrorKind.UNASSIGNED_VARIABLE, "x"),
+		)
+	}
+
+	@Test
+	fun `ほかの間違いで読み取れなかった代入や break から、値が入っていないエラーを追加しない`() {
+		val sources = mapOf(
+			"\$ x = 1 2" to 1,
+			"say \${x = }" to 1,
+			"if c:\n    \$ x = 1 2\nelse:\n    \$ x = 1" to 1,
+			"if (x = 1) == :\n    pass" to 1,
+			"if c:\n    \$ x = 1\nelif (x = 1:\n    pass\nelse:\n    \$ x = 1" to 1,
+			"when 1:\n    case 1 2:\n        \$ x = 1\n    else:\n        \$ x = 1" to 1,
+			"when 1:\n    \$ x = 1" to 1,
+			"for a: (b)\n    \$ x = 1" to 1,
+			"while true:\n    if c:\n        break 1\n    \$ x = 1\n    break" to 1,
+			"if c:\n    \$ x = 1\npass 1\nelse:\n    \$ x = 2" to 2,
+			"if c:\n        \$ x = 1\n    \$ x = 2\n\$ x = 3" to 1,
+			"\$ print(1 + (x = 1 + true))" to 1,
+			"\$ print(true + (x = 1))" to 1,
+			"\$ print((x = 1), 1)" to 1,
+			"\$ unknown((x = 1))" to 1,
+			"\$ -((x = 1) == 1)" to 1,
+			"\$ y = (x = 1)" to 1,
+			"\$ c ? (x = 1) : ((x = 1) == 1)" to 1,
+			"val y: bool = x = 1" to 1,
+			"val y = (string) (x = 1)" to 1,
+			"val y = z\n\$ print(y + (x = 1))" to 1,
+			"const y = (x = 1)" to 1,
+			"val x = 1" to 1,
+			"if c:\n    val x = 1\nelse:\n    val x = 2" to 2,
+		)
+		for (kind in listOf("var", "val")) {
+			for ((source, count) in sources) {
+				val errors = compileErrors("val c = true\n$kind x: int\n$source\n\$ print(x)")
+				assertEquals(count, errors.size, "$source\n$errors")
+				assertEquals(emptyList(), errors.filter { it.kind == ErrorKind.UNASSIGNED_VARIABLE }, source)
+			}
+		}
+		assertErrors(
+			"var x: int\nwhile@a true:\n    if true:\n        break@b\n    else:\n        \$ x = 1\n    break\n\$ print(x)",
+			error(4, ErrorKind.UNKNOWN_LABEL, "b"),
+		)
+	}
+
+	@Test
+	fun `ほかの間違いがあっても、値が入っていない変数の使用を報告する`() = assertErrors(
+		"var x: int\n\$ print(1 + true)\nif 1:\n    \$ x = 1\n\$ print(x)\n\$ 1 +\nvar y: int\n\$ print(y)",
+		error(2, ErrorKind.INVALID_OPERANDS, "+", "int", "bool"),
+		error(3, ErrorKind.TYPE_MISMATCH, "bool", "int"),
+		error(5, ErrorKind.UNASSIGNED_VARIABLE, "x"),
+		error(6, ErrorKind.UNEXPECTED_END),
+		error(8, ErrorKind.UNASSIGNED_VARIABLE, "y"),
+	)
 
 	@Test
 	fun `定数を宣言して、値、文字列、コマンドで使う`() {

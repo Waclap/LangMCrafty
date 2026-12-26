@@ -19,9 +19,17 @@ internal class Parser(private val source: SourceFile) {
 	private fun parseBlock(owner: SourceLine?): List<Statement> {
 		val statements = mutableListOf<Statement>()
 		readBlock(owner) { line, isAligned ->
+			val errorCount = errors.size
 			// インデントがずれた行では、対応する `if` や `when` が無い原因もずれにあるとみなす。
 			if (line.head in BRANCH_HEADS && isAligned) report(line.number, ErrorKind.ELSE_WITHOUT_IF, line.head)
-			if (line.head == "case" && !isAligned) skipStatement(line) else parseLine(line)?.let { statements += it }
+			val statement = if (line.head == "case" && !isAligned) {
+				skipStatement(line)
+				null
+			} else {
+				parseLine(line)
+			}
+			if (errors.size > errorCount || !isAligned) statements += Statement.Invalid(line.number)
+			if (statement != null) statements += statement
 		}
 		return statements
 	}
@@ -484,8 +492,7 @@ private class StatementParser(
 		if (current is Token.End) {
 			if (isConst) throw SyntaxException(name.line, ErrorKind.MISSING_CONSTANT_VALUE, name.text)
 			if (type == null) throw SyntaxException(name.line, ErrorKind.MISSING_TYPE_AND_VALUE, name.text)
-			val declaration = "${kind.keyword} ${name.text}: ${type.sourceName}"
-			throw SyntaxException(name.line, ErrorKind.UNSUPPORTED_SYNTAX, declaration)
+			return Statement.Declare(line, name.text, kind, type, value = null)
 		}
 		if (!accept("=")) fail(if (type == null) emptySet() else UNSUPPORTED_TYPE_SUFFIXES)
 		return Statement.Declare(line, name.text, kind, type, parseExpression())

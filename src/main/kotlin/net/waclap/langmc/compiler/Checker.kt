@@ -20,7 +20,11 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	/** 今の行を囲むループ。内側のものほど後に並ぶ。 */
 	private val loops = mutableListOf<Loop>()
 
-	fun check(script: List<Statement>) = CheckedBody(checkBlock(script), locals)
+	fun check(script: List<Statement>): CheckedBody {
+		val statements = checkBlock(script)
+		AssignmentChecker(::report).checkBlock(statements)
+		return CheckedBody(statements, locals)
+	}
 
 	/** [statements] を調べ、その中で宣言された変数と定数を、使えない状態に戻す。 */
 	private fun checkBlock(statements: List<Statement>): List<CheckedStatement> {
@@ -53,7 +57,11 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			for (name in statement.names) addUnknownVariable(name)
 			null
 		}
+		is Statement.Invalid -> unreadable(statement.line)
 	}
+
+	/** 代入や `break` が書かれていたかもしれない、間違いのある文。 */
+	private fun unreadable(line: Int) = CheckedStatement.Evaluate(line, CheckedExpression.Invalid(line, parts = null))
 
 	private fun checkWhile(statement: Statement.While): CheckedStatement {
 		val line = statement.line
@@ -67,7 +75,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		return CheckedStatement.While(line, loop, condition, body)
 	}
 
-	private fun checkJump(statement: Statement.Jump): CheckedStatement? {
+	private fun checkJump(statement: Statement.Jump): CheckedStatement {
 		val label = statement.label
 		val loop = loops.lastOrNull { label == null || it.label == label }
 		when {
@@ -75,7 +83,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			label == null || loops.isEmpty() -> report(statement.line, ErrorKind.JUMP_OUTSIDE_LOOP, statement.kind.keyword)
 			else -> report(statement.line, ErrorKind.UNKNOWN_LABEL, label)
 		}
-		return null
+		return unreadable(statement.line)
 	}
 
 	private fun checkCommand(statement: Statement.Command): CheckedStatement {
@@ -95,21 +103,32 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	}
 
 	private fun checkDeclare(statement: Statement.Declare): CheckedStatement? {
-		val value = checkValue(statement.value, statement.type)
-		val constant = if (statement.kind == DeclarationKind.CONST) checkConstant(value) else null
+		val line = statement.line
 		val name = statement.name
+		val value = statement.value?.let { checkValue(it, statement.type) }
+		val constant = if (statement.kind == DeclarationKind.CONST) value?.let { checkConstant(it) } else null
 		if (name in variables || name in constants) {
-			report(statement.line, ErrorKind.DUPLICATE_VARIABLE, name)
+			report(line, ErrorKind.DUPLICATE_VARIABLE, name)
 			addUnknownVariable(name)
+			// 宣言済みの変数への代入のつもりだったかもしれない。
+			return unreadable(line)
+		}
+		if (constant != null) {
+			constants[name] = constant
 			return null
 		}
 		if (statement.kind == DeclarationKind.CONST) {
-			if (constant != null) constants[name] = constant else addUnknownVariable(name)
-			return null
+			addUnknownVariable(name)
+			return CheckedStatement.Evaluate(line, CheckedExpression.Invalid(line, listOfNotNull(value)))
 		}
-		val variable = locals.add(statement.type ?: value.type, isReadOnly = statement.kind == DeclarationKind.VAL)
+		val type = statement.type ?: value?.type ?: Type.UNKNOWN
+		val variable = locals.add(type, isReadOnly = statement.kind == DeclarationKind.VAL, hasInitialValue = value != null)
 		variables[name] = variable
-		return CheckedStatement.Evaluate(statement.line, CheckedExpression.Assign(statement.line, variable, value))
+		return if (value == null) {
+			CheckedStatement.Declare(line, name, variable)
+		} else {
+			CheckedStatement.Evaluate(line, CheckedExpression.Assign(line, variable, value))
+		}
 	}
 
 	/** 定数の値 [value] を計算する。計算できなければ null。 */
@@ -174,7 +193,10 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			required == null || value.type == required -> value
 			required == Type.UNKNOWN || value.type == Type.UNKNOWN -> value
 			value.type widensTo required -> value.convertTo(required)
-			else -> invalid(expression.line, ErrorKind.TYPE_MISMATCH, required.sourceName, value.type.sourceName)
+			else -> invalid(
+				expression.line, ErrorKind.TYPE_MISMATCH, required.sourceName, value.type.sourceName,
+				parts = listOf(value),
+			)
 		}
 	}
 
@@ -185,7 +207,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		if (constants.size == parts.size) {
 			return CheckedExpression.Constant(template.line, Type.STRING, constants.joinToString("") { toText(it.value) })
 		}
-		if (parts.any { it.type == Type.UNKNOWN }) return CheckedExpression.Invalid(template.line)
+		if (parts.any { it.type == Type.UNKNOWN }) return CheckedExpression.Invalid(template.line, parts)
 		val texts = parts.map { part ->
 			if (part is CheckedExpression.Constant) {
 				CheckedExpression.Constant(part.line, Type.STRING, toText(part.value))
@@ -212,9 +234,9 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		val operator = unary.operator
 		val value = checkOperand(unary.value, required.takeIf { operator.isSign })
 		return when {
-			value.type == Type.UNKNOWN -> CheckedExpression.Invalid(unary.line)
+			value.type == Type.UNKNOWN -> CheckedExpression.Invalid(unary.line, listOf(value))
 			!operator.accepts(value.type) ->
-				invalid(unary.line, ErrorKind.INVALID_OPERAND, operator.symbol, value.type.sourceName)
+				invalid(unary.line, ErrorKind.INVALID_OPERAND, operator.symbol, value.type.sourceName, parts = listOf(value))
 			operator == UnaryOperator.PLUS -> value
 			else -> CheckedExpression.Unary(unary.line, operator, value)
 		}
@@ -235,7 +257,8 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			right = checkOperand(binary.right)
 			left = checkOperand(binary.left, right.type)
 		}
-		if (left.type == Type.UNKNOWN || right.type == Type.UNKNOWN) return CheckedExpression.Invalid(binary.line)
+		val operands = listOf(left, right)
+		if (operands.any { it.type == Type.UNKNOWN }) return CheckedExpression.Invalid(binary.line, operands)
 
 		// シフトでは、右側は `int` のままで、結果は左側の型になる。
 		val type = when {
@@ -247,6 +270,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			return invalid(
 				binary.line, ErrorKind.INVALID_OPERANDS,
 				operator.symbol, left.type.sourceName, right.type.sourceName,
+				parts = operands,
 			)
 		}
 		val convertedRight = if (operator.isShift) right else right.convertTo(type)
@@ -258,15 +282,18 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		val condition = checkValue(conditional.condition, Type.BOOL)
 		val whenTrue = checkExpression(conditional.whenTrue, required)
 		val whenFalse = checkExpression(conditional.whenFalse, required)
+		val result = CheckedExpression.Conditional(line, condition, whenTrue, whenFalse)
+		val parts = listOf(result)
 		return when {
-			whenTrue.type == Type.UNKNOWN || whenFalse.type == Type.UNKNOWN -> CheckedExpression.Invalid(line)
-			whenTrue.type == whenFalse.type -> CheckedExpression.Conditional(line, condition, whenTrue, whenFalse)
+			whenTrue.type == Type.UNKNOWN || whenFalse.type == Type.UNKNOWN -> CheckedExpression.Invalid(line, parts)
+			whenTrue.type == whenFalse.type -> result
 			// 片方だけに値が無い。
-			whenTrue.type == Type.NONE -> invalid(whenTrue.line, ErrorKind.NO_RETURN_VALUE)
-			whenFalse.type == Type.NONE -> invalid(whenFalse.line, ErrorKind.NO_RETURN_VALUE)
+			whenTrue.type == Type.NONE -> invalid(whenTrue.line, ErrorKind.NO_RETURN_VALUE, parts = parts)
+			whenFalse.type == Type.NONE -> invalid(whenFalse.line, ErrorKind.NO_RETURN_VALUE, parts = parts)
 			else -> invalid(
 				line, ErrorKind.BRANCH_TYPE_MISMATCH,
 				whenTrue.type.sourceName, whenFalse.type.sourceName,
+				parts = parts,
 			)
 		}
 	}
@@ -291,8 +318,8 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		val operands = selection.cases.flatMap { it.values.orEmpty() } + selection.subject
 		// 前の行の間違いで型が不明な変数があれば、この式のエラーは増えない。
 		val isInvalid = errors.size > errorCount || (contents + operands).any { it.type == Type.UNKNOWN }
-		if (type == null || isInvalid) return CheckedExpression.Invalid(expression.line)
-		return CheckedExpression.When(expression.line, type, selection)
+		val result = CheckedExpression.When(expression.line, type ?: Type.UNKNOWN, selection)
+		return if (type == null || isInvalid) CheckedExpression.Invalid(expression.line, listOf(result)) else result
 	}
 
 	/** `when` の [subject] と [cases] の値を、`==` と同じ規則で比べられるようにする。中身は [checkContent] で調べる。 */
@@ -325,6 +352,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 				type?.let { operand.convertTo(it) } ?: invalid(
 					value.line, ErrorKind.INVALID_OPERANDS,
 					BinaryOperator.EQUAL.symbol, subjectType.sourceName, operand.type.sourceName,
+					parts = listOf(operand),
 				)
 			}
 			CheckedCase(operands, checkContent(case.content))
@@ -335,7 +363,8 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	/** 値のある式を調べる。[checkValue] と違い、[required] の型の値にはしない。 */
 	private fun checkOperand(expression: Expression, required: Type? = null): CheckedExpression {
 		val value = checkExpression(expression, required)
-		return if (value.type == Type.NONE) invalid(expression.line, ErrorKind.NO_RETURN_VALUE) else value
+		if (value.type != Type.NONE) return value
+		return invalid(expression.line, ErrorKind.NO_RETURN_VALUE, parts = listOf(value))
 	}
 
 	private fun checkCast(cast: Expression.Cast): CheckedExpression {
@@ -343,9 +372,9 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		val from = value.type
 		val to = cast.type
 		return when {
-			from == Type.UNKNOWN -> CheckedExpression.Invalid(cast.line)
+			from == Type.UNKNOWN -> CheckedExpression.Invalid(cast.line, listOf(value))
 			from == to || from.isCastable && to.isCastable -> value.convertTo(to)
-			else -> invalid(cast.line, ErrorKind.INVALID_CAST, from.sourceName, to.sourceName)
+			else -> invalid(cast.line, ErrorKind.INVALID_CAST, from.sourceName, to.sourceName, parts = listOf(value))
 		}
 	}
 
@@ -354,12 +383,12 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		val variable = findTarget(target)
 		if (variable == null) {
 			checkValue(assign.value, Type.UNKNOWN)
-			return CheckedExpression.Invalid(assign.line)
+			return CheckedExpression.Invalid(assign.line, parts = null)
 		}
 
-		if (variable.isReadOnly) report(target.line, ErrorKind.READ_ONLY_VARIABLE, target.name)
+		if (variable.isReadOnly && variable.hasInitialValue) report(target.line, ErrorKind.READ_ONLY_VARIABLE, target.name)
 		val value = assign.operator?.let { Expression.Binary(assign.line, it, target, assign.value) } ?: assign.value
-		return CheckedExpression.Assign(assign.line, variable, checkValue(value, variable.type))
+		return CheckedExpression.Assign(target.line, variable, checkValue(value, variable.type))
 	}
 
 	private fun checkIncrement(increment: Expression.Increment): CheckedExpression {
@@ -371,25 +400,24 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		if (type == Type.UNKNOWN) return CheckedExpression.Invalid(line)
 		if (!type.isNumber) return invalid(line, ErrorKind.INVALID_OPERAND, operator.symbol.repeat(2), type.sourceName)
 
-		if (variable.isReadOnly) report(target.line, ErrorKind.READ_ONLY_VARIABLE, target.name)
+		if (variable.isReadOnly && variable.hasInitialValue) report(target.line, ErrorKind.READ_ONLY_VARIABLE, target.name)
 		val one = CheckedExpression.Constant(line, type, parseNumber("1", type) ?: return CheckedExpression.Invalid(line))
-		val value = CheckedExpression.Binary(line, operator, CheckedExpression.Variable(line, variable), one)
-		return CheckedExpression.Assign(line, variable, value, increment.isPostfix)
+		val value = CheckedExpression.Binary(line, operator, CheckedExpression.Variable(target.line, variable), one)
+		return CheckedExpression.Assign(target.line, variable, value, increment.isPostfix)
 	}
 
 	private fun checkCall(call: Expression.Call): CheckedExpression {
 		val line = call.line
 		return when (call.name) {
-			"print" -> checkArgument(call)?.let { CheckedExpression.Print(line, CheckedExpression.ToText(it.line, it)) }
-			"run" -> checkArgument(call, Type.STRING)?.let { CheckedExpression.Run(line, it, locals.commandText) }
-			"runOrThrow" -> checkArgument(call, Type.STRING)?.let { CheckedExpression.RunOrThrow(line, it) }
-			"test" -> checkArgument(call, Type.STRING)?.let { checkTest(line, it) }
+			"print" -> checkArgument(call) { CheckedExpression.Print(line, CheckedExpression.ToText(it.line, it)) }
+			"run" -> checkArgument(call, Type.STRING) { CheckedExpression.Run(line, it, locals.commandText) }
+			"runOrThrow" -> checkArgument(call, Type.STRING) { CheckedExpression.RunOrThrow(line, it) }
+			"test" -> checkArgument(call, Type.STRING) { checkTest(line, it) }
 			else -> {
-				for (argument in call.arguments) checkValue(argument)
-				report(line, ErrorKind.UNSUPPORTED_SYNTAX, call.name)
-				null
+				val arguments = call.arguments.map { checkValue(it) }
+				invalid(line, ErrorKind.UNSUPPORTED_SYNTAX, call.name, parts = arguments)
 			}
-		} ?: CheckedExpression.Invalid(line)
+		}
 	}
 
 	private fun checkTest(line: Int, condition: CheckedExpression): CheckedExpression {
@@ -400,23 +428,194 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		return CheckedExpression.Binary(line, BinaryOperator.NOT_EQUAL, result, zero)
 	}
 
-	/** 引数を 1 つだけ受け取る関数の引数を調べる。数が違えば、エラーを報告して null を返す。 */
-	private fun checkArgument(call: Expression.Call, required: Type? = null): CheckedExpression? {
+	/** 引数を 1 つだけ受け取る関数の引数を調べ、[create] に渡す。数が違えば、エラーを報告する。 */
+	private fun checkArgument(
+		call: Expression.Call,
+		required: Type? = null,
+		create: (CheckedExpression) -> CheckedExpression,
+	): CheckedExpression {
 		val argument = call.arguments.singleOrNull()
-		if (argument != null) return checkValue(argument, required)
+		if (argument != null) return create(checkValue(argument, required))
 
-		for (extra in call.arguments) checkValue(extra)
-		report(call.line, ErrorKind.WRONG_ARGUMENT_COUNT, call.name, "1", "${call.arguments.size}")
-		return null
+		val arguments = call.arguments.map { checkValue(it) }
+		return invalid(call.line, ErrorKind.WRONG_ARGUMENT_COUNT, call.name, "1", "${arguments.size}", parts = arguments)
 	}
 
-	private fun invalid(line: Int, kind: ErrorKind, vararg args: String): CheckedExpression {
+	/** エラーを報告する。[parts] は [CheckedExpression.Invalid.parts] になる。 */
+	private fun invalid(
+		line: Int,
+		kind: ErrorKind,
+		vararg args: String,
+		parts: List<CheckedExpression> = emptyList(),
+	): CheckedExpression {
 		report(line, kind, *args)
-		return CheckedExpression.Invalid(line)
+		return CheckedExpression.Invalid(line, parts)
 	}
 
 	private fun report(line: Int, kind: ErrorKind, vararg args: String) {
 		errors += CompileError(source.path, line, kind, args.toList())
+	}
+}
+
+/**
+ * 初期値の無い変数の、ある場所まで来たときの状態。変数を宣言する前は、どちらの集合にも入らない。
+ *
+ * @property unassigned 値が入っていない可能性のある変数。ほかの変数には、必ず値が入っている。
+ * @property assigned 値が入っている可能性のある変数。
+ */
+private class Assignments(val unassigned: Set<LocalVariable>, val assigned: Set<LocalVariable>)
+
+/** 2 つの道筋が合流した後の状態。到達しない道筋は null で表し、結果に影響しない。 */
+private infix fun Assignments?.or(other: Assignments?): Assignments? = when {
+	this == null || this === other -> other
+	other == null -> this
+	else -> Assignments(unassigned + other.unassigned, assigned + other.assigned)
+}
+
+/**
+ * 1 つの関数の中身を実行する順にたどり、値が入っていない可能性のある変数の使用と、`val` への 2 回目の代入を調べる。
+ *
+ * [Checker] はリテラルの型を決めるために実行と違う順で式を調べることがあるので、検査済みの木を別にたどる。
+ */
+private class AssignmentChecker(private val report: (line: Int, kind: ErrorKind, name: String) -> Unit) {
+	/** 今の場所の状態。到達しない場所では null で、間違いを報告しない。 */
+	private var state: Assignments? = NOTHING_DECLARED
+
+	/** 一番内側のループの外で宣言された変数。ループの中で代入すると、2 回以上実行される可能性がある。 */
+	private var outerVariables = emptySet<LocalVariable>()
+
+	/** ループを `break` で抜けるときの状態。 */
+	private val breakStates = mutableMapOf<Loop, Assignments?>()
+
+	private val names = mutableMapOf<LocalVariable, String>()
+
+	fun checkBlock(statements: List<CheckedStatement>) {
+		for (statement in statements) checkStatement(statement)
+	}
+
+	private fun checkStatement(statement: CheckedStatement) {
+		when (statement) {
+			is CheckedStatement.Command -> checkExpression(statement.command)
+			is CheckedStatement.Evaluate -> checkExpression(statement.expression)
+			is CheckedStatement.Declare -> {
+				names[statement.variable] = statement.name
+				state = state?.let { Assignments(it.unassigned + statement.variable, it.assigned) }
+			}
+			is CheckedStatement.If -> {
+				var end: Assignments? = null
+				for (branch in statement.branches) {
+					if (branch.condition != null) checkExpression(branch.condition)
+					val next = state.takeIf { branch.condition != null }
+					checkBlock(branch.body)
+					end = end or state
+					state = next
+				}
+				state = end or state
+			}
+			is CheckedStatement.When -> checkSelection(statement.selection) { checkBlock(it) }
+			is CheckedStatement.While -> checkWhile(statement)
+			is CheckedStatement.Jump -> {
+				if (statement.kind == JumpKind.BREAK) breakStates[statement.loop] = breakStates[statement.loop] or state
+				state = null
+			}
+		}
+	}
+
+	private fun checkWhile(statement: CheckedStatement.While) {
+		val previousOuterVariables = outerVariables
+		outerVariables = state?.let { it.unassigned + it.assigned }.orEmpty()
+		val condition = statement.condition
+		checkExpression(condition)
+		// 条件が定数の true なら、`break` でしか抜けない。
+		val end = state.takeUnless { condition is CheckedExpression.Constant && condition.value == true }
+		checkBlock(statement.body)
+		outerVariables = previousOuterVariables
+		state = end or breakStates[statement.loop]
+	}
+
+	private fun <T> checkSelection(selection: Selection<T>, checkContent: (T) -> Unit) {
+		checkExpression(selection.subject)
+		var end: Assignments? = null
+		for (case in selection.cases) {
+			// 値が合うと、その後の値は計算しない。
+			val matched = case.values.orEmpty().map { value ->
+				checkExpression(value)
+				state
+			}
+			val next = state.takeIf { case.values != null }
+			if (matched.isNotEmpty()) state = matched.reduce { first, second -> first or second }
+			checkContent(case.content)
+			end = end or state
+			state = next
+		}
+		state = end or state
+	}
+
+	private fun checkExpression(expression: CheckedExpression) {
+		when (expression) {
+			is CheckedExpression.Constant -> {}
+			is CheckedExpression.Variable -> checkUse(expression)
+			is CheckedExpression.Unary -> checkExpression(expression.value)
+			is CheckedExpression.Binary -> {
+				checkExpression(expression.left)
+				val skipped = state
+				checkExpression(expression.right)
+				val operator = expression.operator
+				if (operator == BinaryOperator.LOGICAL_AND || operator == BinaryOperator.LOGICAL_OR) state = skipped or state
+			}
+			is CheckedExpression.Conditional -> {
+				checkExpression(expression.condition)
+				val start = state
+				checkExpression(expression.whenTrue)
+				val end = state
+				state = start
+				checkExpression(expression.whenFalse)
+				state = end or state
+			}
+			is CheckedExpression.When -> checkSelection(expression.selection) { checkExpression(it) }
+			is CheckedExpression.Assign -> {
+				checkExpression(expression.value)
+				assign(expression)
+			}
+			is CheckedExpression.Convert -> checkExpression(expression.value)
+			is CheckedExpression.ToText -> checkExpression(expression.value)
+			is CheckedExpression.Template -> for (part in expression.parts) checkExpression(part)
+			is CheckedExpression.Run -> checkExpression(expression.command)
+			is CheckedExpression.RunOrThrow -> checkExpression(expression.command)
+			is CheckedExpression.Print -> checkExpression(expression.text)
+			is CheckedExpression.Invalid -> {
+				val parts = expression.parts
+				if (parts != null) {
+					for (part in parts) checkExpression(part)
+				} else if (state != null) {
+					// どの変数に値が入ったか分からないので、ここまでに宣言した変数については、以後の間違いを報告しない。
+					state = NOTHING_DECLARED
+				}
+			}
+		}
+	}
+
+	private fun checkUse(use: CheckedExpression.Variable) {
+		val current = state ?: return
+		val variable = use.variable
+		if (variable !in current.unassigned) return
+		report(use.line, ErrorKind.UNASSIGNED_VARIABLE, names.getValue(variable))
+		// 同じ原因の間違いを、後の行で繰り返さない。
+		state = Assignments(current.unassigned - variable, current.assigned)
+	}
+
+	private fun assign(assign: CheckedExpression.Assign) {
+		val current = state ?: return
+		val variable = assign.variable
+		if (variable !in current.unassigned && variable !in current.assigned) return
+		if (variable.isReadOnly && (variable in current.assigned || variable in outerVariables)) {
+			report(assign.line, ErrorKind.READ_ONLY_VARIABLE, names.getValue(variable))
+		}
+		state = Assignments(current.unassigned - variable, current.assigned + variable)
+	}
+
+	private companion object {
+		val NOTHING_DECLARED = Assignments(emptySet(), emptySet())
 	}
 }
 

@@ -13,13 +13,13 @@ internal sealed interface Statement {
 	/** 式を実行し、値を捨てる行。 */
 	class Evaluate(override val line: Int, val expression: Expression) : Statement
 
-	/** 変数か定数の宣言。[type] は、省略されていれば null。 */
+	/** 変数か定数の宣言。[type] と [value] は、省略されていれば null。両方が null になることと、定数の [value] が null になることは無い。 */
 	class Declare(
 		override val line: Int,
 		val name: String,
 		val kind: DeclarationKind,
 		val type: Type?,
-		val value: Expression,
+		val value: Expression?,
 	) : Statement
 
 	/** `if` と、それに続く `elif` と `else`。[branches] を上から順に調べ、最初に条件に合ったものだけを実行する。 */
@@ -44,6 +44,9 @@ internal sealed interface Statement {
 
 	/** 間違いがあって読み取れなかった宣言。[names] を使う後の行で、エラーを追加しないために残す。 */
 	class InvalidDeclare(override val line: Int, val names: List<String>) : Statement
+
+	/** 構文かインデントに間違いのある文の、直前に置く目印。その文に書かれていた代入や `break` は、構文木に残っているとは限らない。 */
+	class Invalid(override val line: Int) : Statement
 }
 
 /** [condition] が true のときに実行するブロック。`else` と、条件に間違いがあって読み取れなかったときは、[condition] が null。 */

@@ -9,10 +9,17 @@ internal class CheckedBody(val statements: List<CheckedStatement>, val locals: L
 /**
  * ローカル変数。
  *
+ * @property hasInitialValue 宣言で値が入るか。false なら、`val` でも後から 1 回だけ代入できる。
  * @property index 変数リストの番号。
  * @property holder 値を置くホルダーの番号。値を変数リストに直接置く型では使わない。
  */
-internal class LocalVariable(val type: Type, val isReadOnly: Boolean, val index: Int, val holder: Int)
+internal class LocalVariable(
+	val type: Type,
+	val isReadOnly: Boolean,
+	val hasInitialValue: Boolean,
+	val index: Int,
+	val holder: Int,
+)
 
 /** 1 つの関数のローカル変数に、専用の番号を割り当てる。 */
 internal class Locals {
@@ -30,13 +37,13 @@ internal class Locals {
 	 */
 	val commandText: LocalVariable by lazy { add(Type.STRING, isReadOnly = false) }
 
-	fun add(type: Type, isReadOnly: Boolean): LocalVariable {
+	fun add(type: Type, isReadOnly: Boolean, hasInitialValue: Boolean = true): LocalVariable {
 		val holder = when (type) {
 			Type.LONG, Type.DOUBLE -> longCount++
 			Type.STRING -> stringCount++
 			else -> 0
 		}
-		return LocalVariable(type, isReadOnly, variableCount++, holder)
+		return LocalVariable(type, isReadOnly, hasInitialValue, variableCount++, holder)
 	}
 }
 
@@ -53,6 +60,9 @@ internal sealed interface CheckedStatement {
 
 	/** 式を実行し、値を捨てる。 */
 	class Evaluate(override val line: Int, val expression: CheckedExpression) : CheckedStatement
+
+	/** 初期値の無い [variable] の、[name] という名前での宣言。 */
+	class Declare(override val line: Int, val name: String, val variable: LocalVariable) : CheckedStatement
 
 	/** [branches] を上から順に調べ、最初に条件に合ったものだけを実行する。 */
 	class If(override val line: Int, val branches: List<CheckedBranch>) : CheckedStatement
@@ -142,7 +152,7 @@ internal sealed interface CheckedExpression {
 	/**
 	 * 変数の初期化、代入、増減。[value] の型は、[variable] の型と同じ。
 	 *
-	 * 式の値は、代入した後の [variable] の値。[isPostfix] が true なら、[value] を計算する前の値。
+	 * [line] は、代入先が書かれた行。式の値は、代入した後の [variable] の値。[isPostfix] が true なら、[value] を計算する前の値。
 	 */
 	class Assign(
 		override val line: Int,
@@ -188,8 +198,12 @@ internal sealed interface CheckedExpression {
 		override val type = Type.NONE
 	}
 
-	/** 間違いのある式。エラーがあれば出力しないので、[generate] には渡らない。 */
-	class Invalid(override val line: Int) : CheckedExpression {
+	/**
+	 * 間違いのある式。エラーがあれば出力しないので、[generate] には渡らない。
+	 *
+	 * [parts] は、間違いを除いて調べられた部分で、実行する順に並ぶ。どの変数に代入するつもりだったか分からないときは null。
+	 */
+	class Invalid(override val line: Int, val parts: List<CheckedExpression>? = emptyList()) : CheckedExpression {
 		override val type = Type.UNKNOWN
 	}
 }
