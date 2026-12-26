@@ -22,14 +22,12 @@
 			}
 		]
 	},
-	"mixins": [
-		"langmc.mixins.json"
-	],
 	"depends": {
 		"fabricloader": ">=0.20.1",
 		"minecraft": "~26.2",
 		"java": ">=25",
 		"fabric-api": "*",
-		"fabric-language-kotlin": "*"
+		"fabric-language-kotlin": "*",
+		"mcvm": "*"
 	}
 }
