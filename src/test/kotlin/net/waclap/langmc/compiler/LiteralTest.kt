@@ -152,6 +152,52 @@ class LiteralTest {
 	}
 
 	@Test
+	fun `接尾辞の無いリテラルを、最初から必要な型の値として読む`() {
+		val literals = listOf(
+			Triple("double", "0.1", "0.1"),
+			Triple("double", "-0.1", "-0.1"),
+			Triple("double", "((0.1))", "0.1"),
+			Triple("double", "(- 0.1)", "-0.1"),
+			Triple("double", "1e39", "1${"0".repeat(39)}.0"),
+			Triple("double", "16777217", "16777217.0"),
+			Triple("double", "9007199254740991", "9007199254740991.0"),
+			Triple("double", "0xFFFFFFFF", "4294967295.0"),
+			Triple("float", "2147483648", "2147483600.0"),
+			Triple("float", "(-3)", "-3.0"),
+			Triple("float", "0b101", "5.0"),
+			Triple("float", "0x10b", "267.0"),
+			// 接尾辞があれば、その型で読んでから変換する。
+			Triple("double", "0.1f", "0.10000000149011612"),
+		)
+		val kit = ScriptTestKit()
+		kit.load(
+			literals.withIndex().joinToString("\n") { (index, literal) ->
+				val (type, text) = literal
+				"val a$index: $type = $text\nvar b$index: $type = 0\n\$ b$index = $text\n\$ print(a$index)\n\$ print(b$index)"
+			},
+		)
+
+		kit.run()
+
+		assertEquals(literals.flatMap { (_, _, text) -> listOf(text, text) }, kit.printed)
+	}
+
+	@Test
+	fun `必要な型に収まらないリテラルを、その型の範囲のエラーにする`() {
+		assertEquals(
+			listOf(
+				error(1, ErrorKind.NUMBER_OUT_OF_RANGE, "1e39", "float"),
+				error(2, ErrorKind.NUMBER_OUT_OF_RANGE, "9".repeat(39), "float"),
+				error(3, ErrorKind.NUMBER_OUT_OF_RANGE, "1e400", "double"),
+				error(4, ErrorKind.NUMBER_OUT_OF_RANGE, "2147483648", "int"),
+			),
+			compileErrors(
+				"val a: float = 1e39\nval b: float = ${"9".repeat(39)}\nval c: double = 1e400\nval d: long = 2147483648",
+			),
+		)
+	}
+
+	@Test
 	fun `数値として正しくない表記をエラーにする`() {
 		val literals = listOf(
 			"12abc", "1_000", "0x", "0xG", "0b12", "0x1Fp", "0b1p", "1e", "1.5s", "1.5b", "1e3l", "0x1p3s", "2ll",

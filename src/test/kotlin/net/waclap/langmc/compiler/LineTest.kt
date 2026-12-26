@@ -204,7 +204,7 @@ class LineTest {
 			"\$ 😀" to (ErrorKind.UNEXPECTED_TOKEN to "😀"),
 			"\$ 1 + 2" to (ErrorKind.UNSUPPORTED_SYNTAX to "+"),
 			"\$ -(1)" to (ErrorKind.UNSUPPORTED_SYNTAX to "-"),
-			"\$ count" to (ErrorKind.UNSUPPORTED_SYNTAX to "count"),
+			"\$ count" to (ErrorKind.UNKNOWN_VARIABLE to "count"),
 			"\$ print(\"1abc\" 'a')" to (ErrorKind.UNEXPECTED_TOKEN to "'a'"),
 			"\$ 1 \"a b\"" to (ErrorKind.UNEXPECTED_TOKEN to "\"a b\""),
 			"\$ \"a\" + \"b\"" to (ErrorKind.UNSUPPORTED_SYNTAX to "+"),

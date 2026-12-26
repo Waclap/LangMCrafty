@@ -8,9 +8,15 @@ import net.waclap.mcvm.interpreter.McvmPrimitiveInstructions as I
 import net.waclap.mcvm.model.FrameImage
 
 /** [script] を `main()` に持つクラス [className] を [vm] に登録する。 */
-internal fun generate(vm: Mcvm, className: String, script: List<CheckedStatement>) {
-	vm.createClass(className).createNormalFun("main()").apply {
-		for (statement in script) appendStatement(statement)
+internal fun generate(vm: Mcvm, className: String, script: CheckedBody) {
+	val main = vm.createClass(className).createNormalFun(
+		"main()",
+		varSize = script.locals.variableCount,
+		longHolderSize = script.locals.longCount,
+		stringHolderSize = script.locals.stringCount,
+	)
+	main.apply {
+		for (statement in script.statements) appendStatement(statement)
 		append(I.RET)
 	}
 }
@@ -25,6 +31,10 @@ private fun FrameImage.appendStatement(statement: CheckedStatement) {
 			appendExpression(statement.expression)
 			appendDrop(statement.expression.type)
 		}
+		is CheckedStatement.Assign -> {
+			appendExpression(statement.value)
+			appendStore(statement.variable)
+		}
 	}
 }
 
@@ -32,6 +42,11 @@ private fun FrameImage.appendStatement(statement: CheckedStatement) {
 private fun FrameImage.appendExpression(expression: CheckedExpression) {
 	when (expression) {
 		is CheckedExpression.Constant -> appendConstant(expression.value)
+		is CheckedExpression.Variable -> appendLoad(expression.variable)
+		is CheckedExpression.Convert -> {
+			appendExpression(expression.value)
+			appendConvert(expression.value.type, expression.type)
+		}
 		is CheckedExpression.ToText -> {
 			appendExpression(expression.value)
 			appendToText(expression.value.type)
@@ -72,6 +87,45 @@ private fun FrameImage.appendLong(value: Long) {
 private fun FrameImage.appendString(value: String) {
 	append(I.STR_EX)
 	appendConst4(addStringPool(value))
+}
+
+private fun FrameImage.appendLoad(variable: LocalVariable) {
+	append(
+		when (variable.type) {
+			Type.LONG, Type.DOUBLE -> I.PUSH_L
+			Type.STRING -> I.PUSH_T
+			else -> I.LOAD
+		},
+	)
+	appendIndex(variable.index)
+}
+
+/** スタックの一番上にある値を取り出し、[variable] に入れる。 */
+private fun FrameImage.appendStore(variable: LocalVariable) {
+	val pop = when (variable.type) {
+		Type.LONG, Type.DOUBLE -> I.POP_L
+		Type.STRING -> I.POP_T
+		else -> null
+	}
+	if (pop != null) {
+		// 値をホルダーに置き、変数リストに入れるホルダーの番号を積む。
+		append(pop)
+		appendIndex(variable.holder)
+	}
+	append(I.STORE)
+	appendIndex(variable.index)
+}
+
+/** スタックの一番上にある [from] の値を、[to] の値に置き換える。 */
+private fun FrameImage.appendConvert(from: Type, to: Type) {
+	append(
+		when (from to to) {
+			Type.INT to Type.FLOAT -> I.I2F
+			Type.INT to Type.DOUBLE -> I.I2D
+			Type.FLOAT to Type.DOUBLE -> I.F2D
+			else -> error("Cannot convert $from to $to")
+		},
+	)
 }
 
 /** スタックの一番上にある [type] の値を、文字列に置き換える。 */

@@ -3,6 +3,36 @@
 
 package net.waclap.langmc.compiler
 
+/** 1 つの関数の中身と、その実行に必要なローカル変数の領域。 */
+internal class CheckedBody(val statements: List<CheckedStatement>, val locals: Locals)
+
+/**
+ * ローカル変数。
+ *
+ * @property index 変数リストの番号。
+ * @property holder 値を置くホルダーの番号。値を変数リストに直接置く型では使わない。
+ */
+internal class LocalVariable(val type: Type, val isReadOnly: Boolean, val index: Int, val holder: Int)
+
+/** 1 つの関数のローカル変数に、専用の番号を割り当てる。 */
+internal class Locals {
+	var variableCount = 0
+		private set
+	var longCount = 0
+		private set
+	var stringCount = 0
+		private set
+
+	fun add(type: Type, isReadOnly: Boolean): LocalVariable {
+		val holder = when (type) {
+			Type.LONG, Type.DOUBLE -> longCount++
+			Type.STRING -> stringCount++
+			else -> 0
+		}
+		return LocalVariable(type, isReadOnly, variableCount++, holder)
+	}
+}
+
 /** 検査済みの木の文。 */
 internal sealed interface CheckedStatement {
 	val line: Int
@@ -11,6 +41,13 @@ internal sealed interface CheckedStatement {
 
 	/** 式を実行し、値を捨てる。 */
 	class Evaluate(override val line: Int, val expression: CheckedExpression) : CheckedStatement
+
+	/** 初期値の代入も含む。[value] の型は、[variable] の型と同じ。 */
+	class Assign(
+		override val line: Int,
+		val variable: LocalVariable,
+		val value: CheckedExpression,
+	) : CheckedStatement
 }
 
 /** 検査済みの木の式。 */
@@ -20,6 +57,17 @@ internal sealed interface CheckedExpression {
 
 	/** [value] は、[type] に対応する Kotlin の型の値。 */
 	class Constant(override val line: Int, override val type: Type, val value: Any) : CheckedExpression
+
+	class Variable(override val line: Int, val variable: LocalVariable) : CheckedExpression {
+		override val type = variable.type
+	}
+
+	/** [value] を [type] に変換する。 */
+	class Convert(
+		override val line: Int,
+		override val type: Type,
+		val value: CheckedExpression,
+	) : CheckedExpression
 
 	/** [value] を、埋め込みと同じ規則で文字列にする。 */
 	class ToText(override val line: Int, val value: CheckedExpression) : CheckedExpression {

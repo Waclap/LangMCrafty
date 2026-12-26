@@ -23,4 +23,16 @@ internal enum class Type(val signature: String) {
 
 	/** ソースでの表記。 */
 	val sourceName: String = name.lowercase()
+
+	/** キャストを書かなくても、[target] の値に変換できるか。同じ型では false。 */
+	infix fun widensTo(target: Type): Boolean = when (this) {
+		INT -> target == FLOAT || target == DOUBLE
+		FLOAT -> target == DOUBLE
+		else -> false
+	}
+
+	companion object {
+		/** ソースに [name] と書く型。無ければ null。 */
+		fun named(name: String): Type? = entries.find { it.sourceName == name && it != NONE && it != UNKNOWN }
+	}
 }

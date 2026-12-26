@@ -6,7 +6,7 @@
   "langmc.error.unsupported_embedding": "`\\$` and embedded values in command lines are not supported yet",
   "langmc.error.unsupported_syntax": "`%s` is not supported yet",
   "langmc.error.unexpected_token": "`%s` cannot be written here",
-  "langmc.error.unexpected_end": "The expression ends before it is complete",
+  "langmc.error.unexpected_end": "The statement ends before it is complete",
   "langmc.error.invalid_number": "`%s` is not a valid number",
   "langmc.error.number_out_of_range": "`%s` is out of the range of `%s`",
   "langmc.error.unclosed_quote": "There is no closing `%1$s` for this `%1$s`",
@@ -14,5 +14,11 @@
   "langmc.error.invalid_char": "`%s` is not a valid char. Write exactly one character that fits in 16 bits between `'`",
   "langmc.error.string_indent_mismatch": "The indentation of this line must start with the same spaces or tabs as the line of the closing `\"\"\"`",
   "langmc.error.wrong_argument_count": "Wrong number of arguments. `%s` takes %s, but %s given",
-  "langmc.error.no_return_value": "This function does not return a value, so its call cannot be used as a value"
+  "langmc.error.no_return_value": "This function does not return a value, so its call cannot be used as a value",
+  "langmc.error.type_mismatch": "Type mismatch. `%s` is required, but this is `%s`",
+  "langmc.error.invalid_name": "`%s` cannot be used as a name",
+  "langmc.error.unknown_variable": "There is no variable `%s` that can be used here. Declare it before this line, in this block or an outer one",
+  "langmc.error.duplicate_variable": "A variable `%s` can already be used here. Choose another name",
+  "langmc.error.read_only_variable": "`%s` is declared with `val`, so it cannot be reassigned. Declare it with `var` to change its value",
+  "langmc.error.missing_type_and_value": "`%s` needs a type or an initial value"
 }

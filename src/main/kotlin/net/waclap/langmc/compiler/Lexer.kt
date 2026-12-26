@@ -44,13 +44,14 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 	private val text: String
 		get() = line.source
 
-	/** この文の最初の間違い。 */
-	private var error: SyntaxException? = null
+	/** [tokenize] で見つかった最初の間違い。 */
+	var error: SyntaxException? = null
+		private set
 
 	/**
 	 * 最後の要素は [Token.End]。
 	 *
-	 * 間違いがあっても、続きの行が別の文として読まれないように、文の終わりまで読んでから伝える。
+	 * 間違いがあっても、続きの行が別の文として読まれないように、文の終わりまで読む。
 	 */
 	fun tokenize(): List<Token> {
 		val tokens = mutableListOf<Token>()
@@ -58,7 +59,6 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 		while (index < line.indent.length + line.text.length) {
 			if (text[index].isSpaceOrTab) index++ else tokens += readToken()
 		}
-		error?.let { throw it }
 		return tokens + Token.End(line.number)
 	}
 
@@ -70,7 +70,10 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 			char == '\'' -> readChar()
 			char in '0'..'9' -> readNumber()
 			char.isNameChar -> Token.Name(line.number, text.nameAt(index)).also { index += it.text.length }
-			else -> Token.Symbol(line.number, text.characterAt(index)).also { index += it.text.length }
+			else -> {
+				val symbol = EQUALITY.matchAt(text, index)?.value ?: text.characterAt(index)
+				Token.Symbol(line.number, symbol).also { index += symbol.length }
+			}
 		}
 	}
 
@@ -192,6 +195,9 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 	private companion object {
 		/** `$名前` か、`${式}` の始まり。 */
 		val EMBEDDING = Regex("""\$(?:\{|[A-Za-z_][A-Za-z0-9_]*)""")
+
+		/** 代入の `=` と区別する記号。 */
+		val EQUALITY = Regex("={2,3}")
 
 		const val MULTILINE_QUOTE = "\"\"\""
 
