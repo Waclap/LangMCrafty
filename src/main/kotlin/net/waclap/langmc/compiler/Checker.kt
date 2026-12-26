@@ -4,6 +4,7 @@
 package net.waclap.langmc.compiler
 
 import java.math.BigInteger
+import java.util.BitSet
 
 /** 構文木の型と名前を調べ、検査済みの木にする。間違いは [errors] に集める。 */
 internal class Checker(private val source: SourceFile, private val host: CompilerHost) {
@@ -22,6 +23,8 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	private var unusableParameters = emptySet<String>()
 
 	private var locals = Locals()
+
+	private val constantEvaluator = ConstantEvaluator()
 
 	/** 関数の中から使えない、トップレベルの変数。トップレベルのコードを調べ終わるまでは空。 */
 	private var topLevelVariables = emptyMap<String, LocalVariable>()
@@ -55,6 +58,8 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 
 	private fun addFunction(declaration: FunctionDeclaration) {
 		val header = declaration.header
+		// どの名前のつもりか分からないので、どれを呼び出してもエラーを追加しない。
+		for (name in header.otherNames) functions.putIfAbsent(name, null)
 		val name = header.name ?: return
 		val isReserved = name == "main" || name in STANDARD_FUNCTIONS
 		val isDuplicate = name in functions
@@ -168,10 +173,11 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 
 	private fun checkWhile(statement: Statement.While): CheckedStatement {
 		val line = statement.line
-		val label = statement.label
-		if (label != null && loops.any { it.label == label }) report(line, ErrorKind.DUPLICATE_LABEL, label)
+		for (label in statement.labels) {
+			if (loops.any { label in it.labels }) report(line, ErrorKind.DUPLICATE_LABEL, label)
+		}
 		val condition = statement.condition?.let { checkValue(it, Type.BOOL) } ?: CheckedExpression.Invalid(line)
-		val loop = Loop(label)
+		val loop = Loop(statement.labels)
 		loops += loop
 		val body = checkBlock(statement.body)
 		loops.removeLast()
@@ -180,7 +186,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 
 	private fun checkJump(statement: Statement.Jump): CheckedStatement {
 		val label = statement.label
-		val loop = loops.lastOrNull { label == null || it.label == label }
+		val loop = loops.lastOrNull { label == null || label in it.labels }
 		when {
 			loop != null -> return CheckedStatement.Jump(statement.line, statement.kind, loop)
 			label == null || loops.isEmpty() -> report(statement.line, ErrorKind.JUMP_OUTSIDE_LOOP, statement.kind.keyword)
@@ -210,7 +216,8 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		if (multiple != null && types.isNotEmpty()) {
 			// 数が違う原因は、複数の戻り値をそのまま返そうとしたことにある。
 			report(multiple.line, ErrorKind.MULTIPLE_RETURN_VALUES, "${multiple.valueTypes.size}")
-		} else {
+		} else if (expressions.none { value -> value is Expression.When && value.cases.any { it.content == null } }) {
+			// `when` に読み取れない値があれば、複数の値を選ぼうとしたのかもしれない。
 			report(line, ErrorKind.WRONG_RETURN_COUNT, function.name, "${types.size}", "${values.size}")
 		}
 		return CheckedStatement.Return(line, values)
@@ -249,7 +256,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		}
 		if (statement.kind == DeclarationKind.CONST) {
 			addUnknownVariable(name)
-			return CheckedStatement.Evaluate(line, CheckedExpression.Invalid(line, listOfNotNull(value)))
+			return CheckedStatement.InvalidConstant(line, value ?: CheckedExpression.Invalid(line))
 		}
 		val type = statement.type ?: value?.type ?: Type.UNKNOWN
 		val variable = locals.add(type, isReadOnly = statement.kind == DeclarationKind.VAL, hasInitialValue = value != null)
@@ -264,11 +271,13 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	private fun checkReceive(statement: Statement.Receive): CheckedStatement {
 		val line = statement.line
 		val names = statement.names
+		val errorCount = errors.size
 		val value = checkExpression(statement.value)
 		val types = value.valueTypes
 		if (value.type == Type.NONE) {
 			report(value.line, ErrorKind.NO_RETURN_VALUE)
-		} else if (value.type != Type.UNKNOWN && types.size != names.size) {
+		} else if (value.type != Type.UNKNOWN && types.size != names.size && errors.size == errorCount) {
+			// 式に間違いがあれば、直すと値の数も変わるかもしれない。
 			report(line, ErrorKind.WRONG_VARIABLE_COUNT, "${types.size}", "${names.size}")
 		}
 
@@ -296,9 +305,9 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	/** 定数の値 [value] を計算する。計算できなければ null。 */
 	private fun checkConstant(value: CheckedExpression): CheckedExpression.Constant? {
 		val result = try {
-			evaluateConstant(value)
+			constantEvaluator.evaluate(value)
 		} catch (e: ConstantException) {
-			report(e.line, e.kind)
+			report(e.line, e.kind, *e.args)
 			null
 		}
 		return result?.let { CheckedExpression.Constant(value.line, value.type, it) }
@@ -380,9 +389,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		val parts = template.parts.map { checkValue(it) }
 		// 定数だけを埋め込んだ結果は、埋め込みの無い文字列と同じように扱う。
 		val constants = parts.filterIsInstance<CheckedExpression.Constant>()
-		if (constants.size == parts.size) {
-			return CheckedExpression.Constant(template.line, Type.STRING, constants.joinToString("") { toText(it.value) })
-		}
+		if (constants.size == parts.size) return joinConstants(template.line, constants)
 		if (parts.any { it.type == Type.UNKNOWN }) return CheckedExpression.Invalid(template.line, parts)
 		val texts = parts.map { part ->
 			if (part is CheckedExpression.Constant) {
@@ -392,6 +399,16 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			}
 		}
 		return CheckedExpression.Template(template.line, texts)
+	}
+
+	private fun joinConstants(line: Int, constants: List<CheckedExpression.Constant>): CheckedExpression {
+		val text = try {
+			constantEvaluator.join(line, constants.map { toText(it.value) })
+		} catch (e: ConstantException) {
+			report(e.line, e.kind, *e.args)
+			null
+		}
+		return if (text == null) CheckedExpression.Invalid(line) else CheckedExpression.Constant(line, Type.STRING, text)
 	}
 
 	private fun checkNumber(literal: Expression.NumberLiteral, required: Type?): CheckedExpression {
@@ -767,10 +784,22 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 /**
  * 初期値の無い変数の、ある場所まで来たときの状態。変数を宣言する前は、どちらの集合にも入らない。
  *
+ * 集合の要素は [LocalVariable.index]。変数が多くても複製に時間がかからないように、ビットで表す。作った後は変更しない。
+ *
  * @property unassigned 値が入っていない可能性のある変数。ほかの変数には、必ず値が入っている。
  * @property assigned 値が入っている可能性のある変数。
  */
-private class Assignments(val unassigned: Set<LocalVariable>, val assigned: Set<LocalVariable>)
+private class Assignments(val unassigned: BitSet, val assigned: BitSet)
+
+private operator fun BitSet.contains(variable: LocalVariable): Boolean = this[variable.index]
+
+private operator fun BitSet.plus(variable: LocalVariable): BitSet = copy().apply { set(variable.index) }
+
+private operator fun BitSet.minus(variable: LocalVariable): BitSet = copy().apply { clear(variable.index) }
+
+private operator fun BitSet.plus(other: BitSet): BitSet = copy().apply { or(other) }
+
+private fun BitSet.copy() = clone() as BitSet
 
 /** 2 つの道筋が合流した後の状態。到達しない道筋は null で表し、結果に影響しない。 */
 private infix fun Assignments?.or(other: Assignments?): Assignments? = when {
@@ -789,12 +818,15 @@ private class AssignmentChecker(private val report: (line: Int, kind: ErrorKind,
 	private var state: Assignments? = NOTHING_DECLARED
 
 	/** 一番内側のループの外で宣言された変数。ループの中で代入すると、2 回以上実行される可能性がある。 */
-	private var outerVariables = emptySet<LocalVariable>()
+	private var outerVariables = BitSet()
 
 	/** ループを `break` で抜けるときの状態。 */
 	private val breakStates = mutableMapOf<Loop, Assignments?>()
 
 	private val names = mutableMapOf<LocalVariable, String>()
+
+	/** 間違いを報告済みの定数の式を調べているか。 */
+	private var isInInvalidConstant = false
 
 	/** [checkBlock] で調べた文の後に到達する可能性があるか。 */
 	val isEndReached: Boolean
@@ -808,6 +840,11 @@ private class AssignmentChecker(private val report: (line: Int, kind: ErrorKind,
 		when (statement) {
 			is CheckedStatement.Command -> checkExpression(statement.command)
 			is CheckedStatement.Evaluate -> checkExpression(statement.expression)
+			is CheckedStatement.InvalidConstant -> {
+				isInInvalidConstant = true
+				checkExpression(statement.value)
+				isInInvalidConstant = false
+			}
 			is CheckedStatement.Receive -> checkExpression(statement.value)
 			is CheckedStatement.Declare -> {
 				names[statement.variable] = statement.name
@@ -839,7 +876,7 @@ private class AssignmentChecker(private val report: (line: Int, kind: ErrorKind,
 
 	private fun checkWhile(statement: CheckedStatement.While) {
 		val previousOuterVariables = outerVariables
-		outerVariables = state?.let { it.unassigned + it.assigned }.orEmpty()
+		outerVariables = state?.let { it.unassigned + it.assigned } ?: BitSet()
 		val condition = statement.condition
 		checkExpression(condition)
 		// 条件が定数の true なら、`break` でしか抜けない。条件に間違いがあれば、true のつもりだったかもしれない。
@@ -928,7 +965,7 @@ private class AssignmentChecker(private val report: (line: Int, kind: ErrorKind,
 	private fun checkUse(use: CheckedExpression.Variable) {
 		val current = state ?: return
 		val variable = use.variable
-		if (variable !in current.unassigned) return
+		if (variable !in current.unassigned || isInInvalidConstant) return
 		report(use.line, ErrorKind.UNASSIGNED_VARIABLE, names.getValue(variable))
 		// 同じ原因の間違いを、後の行で繰り返さない。
 		state = Assignments(current.unassigned - variable, current.assigned)
@@ -945,7 +982,7 @@ private class AssignmentChecker(private val report: (line: Int, kind: ErrorKind,
 	}
 
 	private companion object {
-		val NOTHING_DECLARED = Assignments(emptySet(), emptySet())
+		val NOTHING_DECLARED = Assignments(BitSet(), BitSet())
 	}
 }
 

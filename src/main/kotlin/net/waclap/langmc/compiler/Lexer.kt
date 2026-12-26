@@ -6,6 +6,9 @@ package net.waclap.langmc.compiler
 /** 文の途中で見つかった構文エラー。その文の残りを読むのをやめるために投げる。 */
 internal class SyntaxException(val line: Int, val kind: ErrorKind, vararg val args: String) : Exception()
 
+/** 式とブロックを合わせた入れ子の上限。コンパイラの再帰で、スレッドのスタックが足りなくなることを防ぐ。 */
+internal const val MAX_NESTING = 256
+
 internal sealed interface Token {
 	val line: Int
 
@@ -83,20 +86,35 @@ private class TextBuilder {
 /**
  * [line] の [index] 文字目から始まる文を、トークンに分ける。
  *
- * 文が次の行に続くときは、その行を [reader] から読み進める。
+ * 文が次の行に続くときは、その行を [reader] から読み進める。[depth] は、文を囲むブロックの段数。
  */
-internal class Lexer(private val reader: LineReader, private var line: SourceLine, private var index: Int) {
+internal class Lexer(
+	private val reader: LineReader,
+	private var line: SourceLine,
+	private var index: Int,
+	private val depth: Int,
+) {
 	private val text: String
 		get() = line.source
 
-	/** [tokenize] か [readCommand] で見つかった最初の間違い。 */
-	var error: SyntaxException? = null
-		private set
+	/** [tokenize] か [readCommand] で見つかった間違い。閉じられていないものがあれば、その後の間違いは含まない。 */
+	val errors: List<SyntaxException>
+		get() {
+			val last = foundErrors.lastOrNull() ?: return emptyList()
+			// `'don't'` の最後の `'` は、2 つ目の `'` で文字が終わったために余ったもの。
+			val isLeftover = last.kind == ErrorKind.UNCLOSED_QUOTE && last.args.contentEquals(arrayOf("'")) && last.line == splitCharLine
+			return if (isLeftover) foundErrors.dropLast(1) else foundErrors
+		}
+	private val foundErrors = mutableListOf<SyntaxException>()
+
+	/** `'don't'` のように、正しくない文字の後に語が続いている行。 */
+	private var splitCharLine: Int? = null
 
 	/** まだ閉じられていない括弧。 */
 	private val openBrackets = mutableListOf<OpenBracket>()
 
-	private var isInEmbedding = false
+	/** 今の位置を囲む `${}` の数。 */
+	private var embeddingDepth = 0
 
 	/** 埋め込みを閉じる `}` を、この位置より前で探す。`\` でつないだコマンド行では、元の行の終わり。 */
 	private var embeddingLimit = Int.MAX_VALUE
@@ -104,12 +122,16 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 	/** 閉じられていない `${` があった行。この行の後の `${` は、文字として読む。 */
 	private var unclosedLine: SourceLine? = null
 
-	private class OpenBracket(val token: Token) {
+	/** [start] は、行の中での位置。 */
+	private class OpenBracket(val token: Token, val start: Int) {
 		/** 次の行に進む前の、最後の行。まだ進んでいなければ null。 */
 		var lastLine: SourceLine? = null
 
-		/** [lastLine] までに見つかった最初の間違い。 */
-		var error: SyntaxException? = null
+		/** [lastLine] までに見つかった間違いの数。 */
+		var errorCount = 0
+
+		val position: Pair<Int, Int>
+			get() = token.line to start
 	}
 
 	/**
@@ -123,12 +145,14 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 		while (isReading) {
 			when {
 				// 行末の空白は、トークンとして読まない。
-				index >= line.indent.length + line.text.length -> isReading = continueToNextLine()
+				index >= line.indent.length + line.text.length ->
+					isReading = continueToNextLine(hasBackslash = tokens.lastOrNull()?.text == "\\")
 				skipSpaceOrComment() -> {}
 				else -> {
+					val start = index
 					val token = readToken()
 					tokens += token
-					isReading = checkBracket(token)
+					isReading = checkBracket(token, start)
 				}
 			}
 		}
@@ -176,13 +200,17 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 		return builder.build()
 	}
 
-	/** 文が次の行に続いていれば、その行に進んで true を返す。 */
-	private fun continueToNextLine(): Boolean {
+	/** 文が次の行に続いていれば、その行に進んで true を返す。[hasBackslash] は、行末に `\` があれば true。 */
+	private fun continueToNextLine(hasBackslash: Boolean): Boolean {
 		val next = reader.peek()
-		if (openBrackets.isEmpty()) {
-			if (next == null || !next.text.startsWith(".") && !next.text.startsWith("?.")) return false
-		} else if (next == null) {
-			reportUnclosed(openBrackets.first())
+		val outermost = openBrackets.firstOrNull()
+		if (outermost == null) {
+			// `\` は Parser がエラーにする。続けて書いたつもりのすぐ次の行は、別の文として読まない。
+			val isContinued = hasBackslash && next?.number == line.number + 1
+			if (next == null || !isContinued && !next.text.startsWith(".") && !next.text.startsWith("?.")) return false
+		} else if (next == null || next.startsStatement || outermost.position in reader.unclosedBrackets) {
+			reader.unclosedBrackets += openBrackets.map { it.position }
+			reportUnclosed(outermost)
 			return false
 		}
 
@@ -190,17 +218,17 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 			// これより外側の括弧には、すでに記録してある。
 			if (bracket.lastLine != null) break
 			bracket.lastLine = line
-			bracket.error = error
+			bracket.errorCount = foundErrors.size
 		}
 		line = reader.next() ?: return false
 		index = line.indent.length
 		return true
 	}
 
-	/** [token] が括弧なら、対応を調べる。対応しない括弧で閉じられていれば、文の終わりとして false を返す。 */
-	private fun checkBracket(token: Token): Boolean {
+	/** 行の [start] 文字目にある [token] が括弧なら、対応を調べる。対応しない括弧で閉じられていれば、文の終わりとして false を返す。 */
+	private fun checkBracket(token: Token, start: Int): Boolean {
 		if (token !is Token.Symbol) return true
-		if (token.text in BRACKETS) openBrackets += OpenBracket(token)
+		if (token.text in BRACKETS) openBrackets += OpenBracket(token, start)
 		if (token.text !in BRACKETS.values) return true
 
 		// 余分な閉じ括弧は、Parser がエラーにする。
@@ -216,11 +244,10 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 	 * 後の行はこの文の続きではなかったとみなし、そこで見つかった間違いを取り消して、行を読み直せるようにする。
 	 */
 	private fun reportUnclosed(bracket: OpenBracket) {
-		bracket.lastLine?.let {
-			error = bracket.error
-			reader.rewindTo(it)
-		}
-		report(bracket.token.line, ErrorKind.UNCLOSED_BRACKET, bracket.token.text)
+		val lastLine = bracket.lastLine
+		if (lastLine != null) reader.rewindTo(lastLine)
+		val errorCount = if (lastLine == null) foundErrors.size else bracket.errorCount
+		replaceErrors(errorCount, bracket.token.line, ErrorKind.UNCLOSED_BRACKET, bracket.token.text)
 	}
 
 	/** [index] に空白かコメントがあれば、読み飛ばして true を返す。 */
@@ -244,7 +271,10 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 				return
 			}
 
+			val isKnownUnclosed = embeddingDepth == 0 && reader.unclosedCommentLine?.let { line.number >= it } == true
+			if (isKnownUnclosed) reader.skipToEnd()
 			if (!moveToNextRawLine()) {
+				if (embeddingDepth == 0) reader.unclosedCommentLine = reader.unclosedCommentLine ?: firstLine
 				report(firstLine, ErrorKind.UNCLOSED_COMMENT)
 				return
 			}
@@ -253,7 +283,7 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 
 	/** コメントか文字列の途中で、次の行に進む。続きの行が無いときと、`${}` の中では、行の終わりに進んで false を返す。 */
 	private fun moveToNextRawLine(): Boolean {
-		val next = if (isInEmbedding) null else reader.nextRaw()
+		val next = if (embeddingDepth > 0) null else reader.nextRaw()
 		line = next ?: line
 		index = if (next == null) text.length else 0
 		return next != null
@@ -290,9 +320,9 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 
 	private fun readString(): Token.StringLiteral {
 		val start = index++
-		val previousError = error
+		val errorCount = foundErrors.size
 		val builder = TextBuilder()
-		if (!readText("\"", builder)) reportUnclosedQuote(line.number, "\"", previousError)
+		if (!readText("\"", builder)) replaceErrors(errorCount, line.number, ErrorKind.UNCLOSED_QUOTE, "\"")
 		return Token.StringLiteral(line.number, text.substring(start, index), builder.build())
 	}
 
@@ -301,7 +331,7 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 
 	private fun readMultilineString(): Token.StringLiteral {
 		val firstLine = line.number
-		val previousError = error
+		val errorCount = foundErrors.size
 		index += MULTILINE_QUOTE.length
 		val lines = mutableListOf<StringLine>()
 		while (true) {
@@ -311,10 +341,10 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 			val builder = TextBuilder()
 			val isClosed = readText(MULTILINE_QUOTE, builder)
 			lines += StringLine(line.number, indent, builder.build())
-			if (isClosed) break
+			if (isClosed || isTooDeep) break
 
 			if (!moveToNextRawLine()) {
-				reportUnclosedQuote(firstLine, MULTILINE_QUOTE, previousError)
+				replaceErrors(errorCount, firstLine, ErrorKind.UNCLOSED_QUOTE, MULTILINE_QUOTE)
 				break
 			}
 		}
@@ -332,6 +362,7 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 		if (last !== first && first.indent.isEmpty() && first.parts.isEmpty()) contents.removeFirst()
 
 		val builder = TextBuilder()
+		var hasMismatch = false
 		for ((index, content) in contents.withIndex()) {
 			if (index > 0) builder += '\n'
 			when {
@@ -340,7 +371,11 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 				// 開始の `"""` と同じ行には、字下げが無い。
 				content === first -> builder += content.indent
 				else -> {
-					if (!content.indent.startsWith(margin)) report(content.number, ErrorKind.STRING_INDENT_MISMATCH)
+					// 閉じる `"""` の字下げだけが間違っていることもあるので、最初の行だけを報告する。
+					if (!content.indent.startsWith(margin) && !hasMismatch) {
+						report(content.number, ErrorKind.STRING_INDENT_MISMATCH)
+						hasMismatch = true
+					}
 					builder += content.indent.removePrefix(margin)
 				}
 			}
@@ -351,12 +386,17 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 
 	private fun readChar(): Token.CharLiteral {
 		val start = index++
-		val previousError = error
+		val errorCount = foundErrors.size
 		val builder = TextBuilder()
-		if (!readText("'", builder)) reportUnclosedQuote(line.number, "'", previousError)
+		if (!readText("'", builder)) replaceErrors(errorCount, line.number, ErrorKind.UNCLOSED_QUOTE, "'")
 		val literal = text.substring(start, index)
 		val value = (builder.build().singleOrNull() as? TextPart.Literal)?.value?.singleOrNull()
-		if (value == null) report(line.number, ErrorKind.INVALID_CHAR, literal)
+		// 中のエスケープの間違いは、報告済み。
+		if (value == null && foundErrors.size == errorCount) {
+			report(line.number, ErrorKind.INVALID_CHAR, literal)
+			val next = (index..<text.length).firstOrNull { !text[it].isSpaceOrTab }
+			if (next != null && text[next].isNameChar) splitCharLine = line.number
+		}
 		return Token.CharLiteral(line.number, literal, value ?: ' ')
 	}
 
@@ -402,20 +442,26 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 		}
 		if (text.getOrNull(index) != '{' || line === unclosedLine) return TextPart.Literal("$")
 
+		if (depth + embeddingDepth >= MAX_NESTING) {
+			report(line.number, ErrorKind.NESTING_TOO_DEEP, "$MAX_NESTING")
+			// 外側の埋め込みは閉じられないまま終わるが、入れ子の間違いだけを残す。
+			index = text.length
+			return TextPart.Literal("")
+		}
+
 		val start = ++index
-		val previousError = error
-		val wasInEmbedding = isInEmbedding
-		isInEmbedding = true
+		val errorCount = foundErrors.size
+		embeddingDepth++
 		val tokens = readEmbeddedTokens()
-		isInEmbedding = wasInEmbedding
+		embeddingDepth--
 		if (tokens != null) {
 			if (tokens.size == 1) report(line.number, ErrorKind.EMPTY_EMBEDDING)
 			return TextPart.Embedded(tokens)
 		}
 
+		if (isTooDeep) return TextPart.Literal("")
 		// 閉じる `}` を探す間に、文字列の終わりまで読んでいるかもしれないので、`${` の次から文字として読み直す。
-		error = previousError
-		report(line.number, ErrorKind.UNCLOSED_EMBEDDING)
+		replaceErrors(errorCount, line.number, ErrorKind.UNCLOSED_EMBEDDING)
 		unclosedLine = line
 		index = start
 		return TextPart.Literal("\${")
@@ -446,14 +492,20 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 		return null
 	}
 
-	/** [quote] が閉じられていないことを報告する。中の間違いは取り消し、[previousError] より後の最初の間違いとする。 */
-	private fun reportUnclosedQuote(line: Int, quote: String, previousError: SyntaxException?) {
-		error = previousError
-		report(line, ErrorKind.UNCLOSED_QUOTE, quote)
+	/** 埋め込みの入れ子が上限を超えたか。その行の残りは読まない。 */
+	private val isTooDeep: Boolean
+		get() = foundErrors.lastOrNull()?.kind == ErrorKind.NESTING_TOO_DEEP
+
+	/** 閉じられていないことを報告する。その中で見つかった、[errorCount] 件目より後の間違いは取り消す。 */
+	private fun replaceErrors(errorCount: Int, line: Int, kind: ErrorKind, vararg args: String) {
+		if (isTooDeep) return
+		foundErrors.subList(errorCount, foundErrors.size).clear()
+		report(line, kind, *args)
 	}
 
+	/** 閉じられていないものの後は、書かれたとおりに区切れていないので、間違いを報告しない。 */
 	private fun report(line: Int, kind: ErrorKind, vararg args: String) {
-		error = error ?: SyntaxException(line, kind, *args)
+		if (foundErrors.lastOrNull()?.kind !in UNCLOSED_KINDS) foundErrors += SyntaxException(line, kind, *args)
 	}
 
 	private companion object {
@@ -464,6 +516,11 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 		val BRACKETS = mapOf("(" to ")", "[" to "]", "{" to "}")
 
 		const val MULTILINE_QUOTE = "\"\"\""
+
+		val UNCLOSED_KINDS = setOf(
+			ErrorKind.UNCLOSED_QUOTE, ErrorKind.UNCLOSED_BRACKET, ErrorKind.UNCLOSED_COMMENT, ErrorKind.UNCLOSED_EMBEDDING,
+			ErrorKind.NESTING_TOO_DEEP,
+		)
 
 		/** `\` の後の文字と、変換した後の文字。 */
 		val ESCAPES = mapOf(

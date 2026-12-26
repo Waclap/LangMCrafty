@@ -19,6 +19,7 @@
   "langmc.error.unsupported_syntax": "`%s` is not supported yet",
   "langmc.error.unexpected_token": "`%s` cannot be written here",
   "langmc.error.unexpected_end": "The statement ends before it is complete",
+  "langmc.error.nesting_too_deep": "The nesting of expressions and blocks is deeper than %s levels. Long chains such as `a + b + c` also count. Split this into several lines with variables, or move part of it to a function",
   "langmc.error.missing_else_value": "An expression that chooses a value with `%s` needs `%s` and a value after it",
   "langmc.error.missing_ternary_space": "`%s` of the ternary operator needs a space on both sides",
   "langmc.error.invalid_number": "`%s` is not a valid number",
@@ -66,6 +67,9 @@
   "langmc.error.not_constant": "The value of this `const` cannot be decided at compile time. Variables, function calls, and assignments cannot be used in it",
   "langmc.error.division_by_zero": "The value of this `const` divides an integer by 0",
   "langmc.error.negative_exponent": "The value of this `const` raises an integer to a negative power. Use `float` or `double` to calculate it",
+  "langmc.error.constant_text_too_long": "The strings calculated at compile time from the constants in this file exceed %s characters in total. Use `val` instead of `const` for long strings",
   "langmc.error.invalid_command": "This command cannot be executed: %s",
-  "langmc.error.unknown_command": "There is no command `%s`. To run the line as an expression, such as a function call, start it with `$` and a space"
+  "langmc.error.unknown_command": "There is no command `%s`. To run the line as an expression, such as a function call, start it with `$` and a space",
+  "langmc.error.function_too_large": "The function `%s` is too large to run. Split it into several functions",
+  "langmc.error.top_level_too_large": "The top-level code of this file is too large to run. Move part of it to functions"
 }

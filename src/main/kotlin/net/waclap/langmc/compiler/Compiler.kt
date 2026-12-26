@@ -52,6 +52,7 @@ enum class ErrorKind {
 	UNSUPPORTED_SYNTAX,
 	UNEXPECTED_TOKEN,
 	UNEXPECTED_END,
+	NESTING_TOO_DEEP,
 	MISSING_ELSE_VALUE,
 	MISSING_TERNARY_SPACE,
 	INVALID_NUMBER,
@@ -99,8 +100,11 @@ enum class ErrorKind {
 	NOT_CONSTANT,
 	DIVISION_BY_ZERO,
 	NEGATIVE_EXPONENT,
+	CONSTANT_TEXT_TOO_LONG,
 	INVALID_COMMAND,
-	UNKNOWN_COMMAND;
+	UNKNOWN_COMMAND,
+	FUNCTION_TOO_LARGE,
+	TOP_LEVEL_TOO_LARGE;
 
 	val translationKey: String = "langmc.error.${name.lowercase()}"
 }
@@ -141,11 +145,26 @@ class Compiler(private val vm: Mcvm, private val host: CompilerHost) {
 		val script = parser.parse()
 		val checker = Checker(source, host)
 		val functions = checker.check(script)
-		val errors = (parser.errors + checker.errors).sortedBy { it.line }
+		// 1 つの行の複数の場所で同じ間違いが見つかったときは、1 件にまとめる。
+		val errors = (parser.errors + checker.errors).distinct().sortedBy { it.line }
 		if (errors.isNotEmpty()) return CompileResult.Failure(errors)
+
+		// デフォルト値を計算する関数の名前は、`関数名:引数名`。これだけが大きすぎるときも、元の関数の行のエラーにする。
+		val largeNames = findTooLarge(vm.config, source, functions).map { it.function.name.substringBefore(':') }.toSet()
+		val sizeErrors = functions.filter { it.function.name in largeNames }.map { sizeError(source, it) }
+		if (sizeErrors.isNotEmpty()) return CompileResult.Failure(sizeErrors.sortedBy { it.line })
 
 		lineTables += generate(vm, source, functions)
 		return CompileResult.Success
+	}
+
+	private fun sizeError(source: SourceFile, large: CheckedFunction): CompileError {
+		val name = large.function.name
+		return if (name == "main") {
+			CompileError(source.path, large.line, ErrorKind.TOP_LEVEL_TOO_LARGE)
+		} else {
+			CompileError(source.path, large.line, ErrorKind.FUNCTION_TOO_LARGE, listOf(name))
+		}
 	}
 
 	/** 実行を止めた [exception] の内容と、起きた行を返す。命令数の上限による例外は渡さない。 */

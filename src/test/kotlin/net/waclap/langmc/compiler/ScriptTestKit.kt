@@ -58,12 +58,13 @@ val COMMAND_FAILURES = mapOf(
 class ScriptTestKit(
 	commandExists: (name: String) -> Boolean = { true },
 	findCommandError: (command: String) -> String? = { null },
+	vm: Mcvm = Mcvm.create(),
 ) {
 	val commands = mutableListOf<String>()
 	val printed = mutableListOf<String>()
 	val warnings = mutableListOf<Warning>()
 
-	val vm: Mcvm = Mcvm.create().apply {
+	val vm: Mcvm = vm.apply {
 		commandExecutor = McvmCommandExecutor { command ->
 			commands += command
 			val words = command.removePrefix("execute if ").split(' ')

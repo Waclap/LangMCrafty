@@ -82,6 +82,9 @@ internal sealed interface CheckedStatement {
 	/** 式を実行し、値を捨てる。 */
 	class Evaluate(override val line: Int, val expression: CheckedExpression) : CheckedStatement
 
+	/** 値を決められない定数の宣言。エラーを報告済みなので、[generate] には渡らない。 */
+	class InvalidConstant(override val line: Int, val value: CheckedExpression) : CheckedStatement
+
 	/** 複数の値を返す [value] を計算し、結果を順に [variables] に入れる。null に対応する値は捨てる。 */
 	class Receive(
 		override val line: Int,
@@ -112,8 +115,8 @@ internal sealed interface CheckedStatement {
 	class Return(override val line: Int, val values: List<CheckedExpression>) : CheckedStatement
 }
 
-/** 1 つのループを表し、[CheckedStatement.Jump] の対象を示す。[label] は、無ければ null。 */
-internal class Loop(val label: String?)
+/** 1 つのループを表し、[CheckedStatement.Jump] の対象を示す。[labels] は、間違いのあるループを除いて 1 つ以下。 */
+internal class Loop(val labels: List<String>)
 
 /** `bool` の [condition] が true のときに実行するブロック。`else` では、[condition] が null。 */
 internal class CheckedBranch(val condition: CheckedExpression?, val body: List<CheckedStatement>)

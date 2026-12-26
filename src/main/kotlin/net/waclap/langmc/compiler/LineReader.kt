@@ -27,12 +27,18 @@ internal class SourceLine(val number: Int, val source: String) {
 			}
 		}
 
+	/** 式の途中には書けない語で始まる行か。閉じられていない括弧の後でも、続きの行ではなく次の文とみなす。 */
+	val startsStatement: Boolean
+		get() = isCode && head in STATEMENT_KEYWORDS
+
 	private companion object {
 		val TOP_KEYWORDS = setOf(
 			"package", "import", "args", "const", "val", "var", "if", "else", "elif", "when", "while", "for",
 			"continue", "break", "fun", "return", "try", "catch", "finally", "throw", "pass", "command", "class",
 			"struct", "enum", "interface", "constructor", "L", "^",
 		)
+
+		val STATEMENT_KEYWORDS = setOf("$", "const", "val", "var", "fun", "return")
 
 		/** 実行者や位置を変える構文。同じ名前のコマンドと区別するため、直後が `(` のときだけキーワードになる。 */
 		val SOURCE_KEYWORDS = setOf(
@@ -51,9 +57,18 @@ internal val Char.isSpaceOrTab: Boolean
 
 /** ソースを、文の単位で先頭から読む。 */
 internal class LineReader(source: String) {
-	// 末尾の改行の後ろは、行として数えない。
-	private val lines = source.lines().let { if (it.last().isEmpty()) it.dropLast(1) else it }
+	// 末尾の改行の後ろは、行として数えない。先頭の BOM は、エディターが付けることがある。
+	private val lines = source.removePrefix("\uFEFF").lines().let { if (it.last().isEmpty()) it.dropLast(1) else it }
 	private var index = 0
+
+	/** 閉じられていないと分かった括弧の、行番号と行の中での位置。読み直した行で、もう一度ファイルの最後まで探さないために使う。 */
+	val unclosedBrackets = mutableSetOf<Pair<Int, Int>>()
+
+	/** この番号の行から後では、次の行に続くコメントは閉じられていない。まだ見つかっていなければ null。 */
+	var unclosedCommentLine: Int? = null
+
+	/** この番号より前の行には、[skipToClosing] で探す行が無い。 */
+	private var closingSearchEnd = 0
 
 	/** 次の文の最初の行を、読み進めずに返す。空行とコメントの行は飛ばす。残っていなければ null。 */
 	fun peek(): SourceLine? {
@@ -70,9 +85,33 @@ internal class LineReader(source: String) {
 	/** 直前に読んだ行のすぐ次の行を返す。空行とコメントの行も飛ばさない。残っていなければ null。 */
 	fun nextRaw(): SourceLine? = lines.getOrNull(index)?.let { SourceLine(++index, it) }
 
+	/** 残りの行を読み飛ばす。 */
+	fun skipToEnd() {
+		index = lines.size
+	}
+
 	/** 次に読む行を、[line] の次の行に戻す。 */
 	fun rewindTo(line: SourceLine) {
 		index = line.number
+	}
+
+	/**
+	 * 閉じられていない括弧か埋め込みの続きの行を、閉じ括弧か `:` で始まる行まで読み飛ばす。
+	 *
+	 * プログラムとして読む行より前に無ければ、続きの行は無かったとみなして何もしない。
+	 */
+	fun skipToClosing() {
+		// 間違いのある行ごとに同じ範囲を探すと、時間が行数の 2 乗に比例する。
+		if (index < closingSearchEnd) return
+		for (position in index..<lines.size) {
+			val line = SourceLine(position + 1, lines[position])
+			if (line.head in CLOSING_HEADS) {
+				index = position + 1
+				return
+			}
+			closingSearchEnd = position + 1
+			if (line.isCode) return
+		}
 	}
 
 	/**
@@ -86,5 +125,9 @@ internal class LineReader(source: String) {
 			parts += nextRaw()?.text ?: break
 		}
 		return parts
+	}
+
+	private companion object {
+		val CLOSING_HEADS = setOf(")", "]", "}", ":")
 	}
 }

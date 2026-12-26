@@ -5,7 +5,12 @@ package net.waclap.langmc.compiler
 
 import net.waclap.mcvm.interpreter.Mcvm
 import net.waclap.mcvm.interpreter.McvmPrimitiveInstructions as I
+import net.waclap.mcvm.memory.McvmConfig
+import net.waclap.mcvm.memory.StackType
+import net.waclap.mcvm.model.DefinitionError
 import net.waclap.mcvm.model.FrameImage
+import net.waclap.mcvm.model.McvmClass
+import net.waclap.mcvm.model.McvmDefinitionException
 import net.waclap.mcvm.model.McvmFunction
 
 /** 1 つの関数の、コードの位置と、[path] のファイルの行番号の対応表。 */
@@ -31,22 +36,46 @@ internal class LineTable(val path: String) {
 internal fun generate(vm: Mcvm, source: SourceFile, functions: List<CheckedFunction>): Map<McvmFunction, LineTable> {
 	val scriptClass = vm.createClass(source.className)
 	return functions.associate { function ->
-		val image = scriptClass.createNormalFun(
-			function.function.signature,
-			varSize = function.locals.variableCount,
-			longHolderSize = function.locals.longCount,
-			stringHolderSize = function.locals.stringCount,
-		)
 		val output = Output(source)
-		image.apply {
-			output.lines.mark(codeSize, function.line)
-			// 後の引数ほど、スタックの上にある。
-			for (parameter in function.parameters.asReversed()) appendStore(parameter)
-			for (statement in function.statements) appendStatement(statement, output)
-			append(I.RET)
-			for (handler in output.failureHandlers) appendFailureHandler(handler, output.lines)
+		scriptClass.appendFunction(function, output) to output.lines
+	}
+}
+
+/**
+ * [functions] のうち、[config] の VM の上限を超えるため、登録できないか、必ず実行に失敗するものを返す。
+ *
+ * 登録した関数は取り消せないので、使い捨ての VM に出力して確かめる。
+ */
+internal fun findTooLarge(config: McvmConfig, source: SourceFile, functions: List<CheckedFunction>): List<CheckedFunction> {
+	val scriptClass = Mcvm.create(config).createClass(source.className)
+	return functions.filter { function ->
+		val locals = function.locals
+		val output = Output(source)
+		try {
+			scriptClass.appendFunction(function, output)
+			locals.variableCount > config.varListSize || locals.longCount > config.longHolderSize ||
+				locals.stringCount > config.stringHolderSize || output.stack.exceeds(config)
+		} catch (e: McvmDefinitionException) {
+			if (e.error != DefinitionError.POOL_LIMIT_EXCEEDED && e.error != DefinitionError.OPERAND_OUT_OF_RANGE) throw e
+			true
 		}
-		image to output.lines
+	}
+}
+
+private fun McvmClass.appendFunction(function: CheckedFunction, output: Output): FrameImage {
+	val image = createNormalFun(
+		function.function.signature,
+		varSize = function.locals.variableCount,
+		longHolderSize = function.locals.longCount,
+		stringHolderSize = function.locals.stringCount,
+	)
+	return image.apply {
+		output.lines.mark(codeSize, function.line)
+		// 後の引数ほど、スタックの上にある。
+		appendStoreAll(function.parameters, function.parameters.map { it.type }, output.stack)
+		for (statement in function.statements) appendStatement(statement, output)
+		append(I.RET)
+		for (handler in output.failureHandlers) appendFailureHandler(handler, output.lines)
 	}
 }
 
@@ -62,7 +91,58 @@ private class Output(source: SourceFile) {
 
 	/** ループの、アンカーの番号。 */
 	val loopAnchors = mutableMapOf<Loop, LoopAnchors>()
+
+	val stack = StackUsage()
 }
+
+/**
+ * 1 つの関数が、型ごとのスタックに同時に積む値の数。
+ *
+ * 引数と戻り値も、スタックに置かれたまま受け渡されるので、数に含む。引数を積めるかは、呼び出す側の関数で調べる。
+ */
+private class StackUsage {
+	/** 計算の途中で、スタックに残している値の数。番号は [StackType] の順。 */
+	private val heldCounts = IntArray(StackType.entries.size)
+	private val maxCounts = IntArray(StackType.entries.size)
+
+	/** すでに積んだ [type] の値を、[release] まで残すことを記録する。 */
+	fun hold(type: Type) {
+		heldCounts[type.stackType.ordinal]++
+	}
+
+	/** [hold] で残した [type] の値を取り出すことを記録する。 */
+	fun release(type: Type) {
+		heldCounts[type.stackType.ordinal]--
+	}
+
+	/** [append] が出力するコードの実行中、すでに計算した [type] の値がスタックに残ることを記録する。 */
+	inline fun holding(type: Type, append: () -> Unit) {
+		hold(type)
+		append()
+		release(type)
+	}
+
+	/** 残している値の上に、[types] の値を積むことを記録する。 */
+	fun push(types: List<Type>) {
+		for (type in types) {
+			hold(type)
+			val index = type.stackType.ordinal
+			maxCounts[index] = maxOf(maxCounts[index], heldCounts[index])
+		}
+		types.forEach(::release)
+	}
+
+	/** [config] の VM のスタックに収まらなければ true。 */
+	fun exceeds(config: McvmConfig): Boolean = StackType.entries.any { maxCounts[it.ordinal] > config.stackSize(it) }
+}
+
+/** この型の値を積むスタック。 */
+private val Type.stackType: StackType
+	get() = when (this) {
+		Type.LONG, Type.DOUBLE -> StackType.LONG
+		Type.STRING -> StackType.STRING
+		else -> StackType.INT
+	}
 
 /** [start] は条件の確認を始める位置、[end] はループの次の位置。 */
 private class LoopAnchors(val start: Int, val end: Int)
@@ -120,19 +200,20 @@ private fun FrameImage.appendStatement(statement: CheckedStatement, output: Outp
 				}
 			} else {
 				appendExpression(command, output)
-				appendStore(statement.text)
+				appendStore(statement.text, output.stack)
 				appendProtected(statement.line, hasResult = false, output) {
 					appendLoad(statement.text)
 					append(I.SRUN)
 				}
 			}
 		}
+		is CheckedStatement.InvalidConstant -> error("Line ${statement.line} has a compile error")
 		is CheckedStatement.Evaluate -> {
 			val expression = statement.expression
 			if (expression is CheckedExpression.Assign) {
 				// 値を使わないので、スタックに残さない。
 				appendExpression(expression.value, output)
-				appendStore(expression.variable)
+				appendStore(expression.variable, output.stack)
 			} else {
 				appendExpression(expression, output)
 				for (type in expression.valueTypes.asReversed()) appendDrop(type)
@@ -140,10 +221,7 @@ private fun FrameImage.appendStatement(statement: CheckedStatement, output: Outp
 		}
 		is CheckedStatement.Receive -> {
 			appendExpression(statement.value, output)
-			// 後の戻り値ほど、スタックの上にある。
-			for ((type, variable) in statement.value.valueTypes.zip(statement.variables).asReversed()) {
-				if (variable == null) appendDrop(type) else appendStore(variable)
-			}
+			appendStoreAll(statement.variables, statement.value.valueTypes, output.stack)
 		}
 		// 値は、最初の代入で入る。
 		is CheckedStatement.Declare -> {}
@@ -184,7 +262,7 @@ private fun FrameImage.appendStatement(statement: CheckedStatement, output: Outp
 			appendIndex(if (statement.kind == JumpKind.BREAK) anchors.end else anchors.start)
 		}
 		is CheckedStatement.Return -> {
-			for (value in statement.values) appendExpression(value, output)
+			appendOperands(statement.values, output)
 			append(I.RET)
 		}
 	}
@@ -194,7 +272,7 @@ private fun FrameImage.appendStatement(statement: CheckedStatement, output: Outp
 private fun <T> FrameImage.appendSelection(selection: Selection<T>, output: Output, appendContent: (T) -> Unit) {
 	val variable = selection.variable
 	appendExpression(selection.subject, output)
-	appendStore(variable)
+	appendStore(variable, output.stack)
 	val end = createAnchor()
 	for (case in selection.cases) {
 		val next = createAnchor()
@@ -203,7 +281,7 @@ private fun <T> FrameImage.appendSelection(selection: Selection<T>, output: Outp
 			for (value in case.values) {
 				appendLoad(variable)
 				if (variable.type != value.type) appendConvert(variable.type, value.type)
-				appendExpression(value, output)
+				output.stack.holding(value.type) { appendExpression(value, output) }
 				appendComparison(BinaryOperator.EQUAL, value.type)
 				append(I.SETF, I.JIF)
 				appendIndex(content)
@@ -220,11 +298,21 @@ private fun <T> FrameImage.appendSelection(selection: Selection<T>, output: Outp
 	placeAnchor(end)
 }
 
+/** [expressions] を順に計算し、すべての値をスタックに積む。 */
+private fun FrameImage.appendOperands(expressions: List<CheckedExpression>, output: Output) {
+	for (expression in expressions) {
+		appendExpression(expression, output)
+		expression.valueTypes.forEach(output.stack::hold)
+	}
+	for (expression in expressions) expression.valueTypes.forEach(output.stack::release)
+}
+
 /** [expression] を計算し、値があればスタックに積む。後に続くコードの行は、呼び出す前の行に戻る。 */
 private fun FrameImage.appendExpression(expression: CheckedExpression, output: Output) {
 	val lines = output.lines
 	val outerLine = lines.currentLine
 	lines.mark(codeSize, expression.line)
+	output.stack.push(expression.valueTypes)
 	when (expression) {
 		is CheckedExpression.Constant -> appendConstant(expression.value)
 		is CheckedExpression.Variable -> appendLoad(expression.variable)
@@ -246,33 +334,48 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 		}
 		is CheckedExpression.When -> appendSelection(expression.selection, output) { appendExpression(it, output) }
 		is CheckedExpression.Assign -> {
-			if (expression.isPostfix) appendLoad(expression.variable)
-			appendExpression(expression.value, output)
-			if (!expression.isPostfix) appendDuplicate(expression.type)
-			appendStore(expression.variable)
+			// 式の値として、`++` などを後に書いたときは代入の前の値、ほかは代入した値を残す。
+			if (expression.isPostfix) {
+				appendLoad(expression.variable)
+				output.stack.holding(expression.type) {
+					appendExpression(expression.value, output)
+					appendStore(expression.variable, output.stack)
+				}
+			} else {
+				appendExpression(expression.value, output)
+				appendDuplicate(expression.type)
+				output.stack.holding(expression.type) {
+					output.stack.push(expression.valueTypes)
+					appendStore(expression.variable, output.stack)
+				}
+			}
 		}
 		is CheckedExpression.ToText -> {
 			appendExpression(expression.value, output)
 			appendToText(expression.value.type)
 		}
 		is CheckedExpression.Template -> expression.parts.forEachIndexed { index, part ->
-			appendExpression(part, output)
-			if (index > 0) append(I.TADD)
+			if (index == 0) {
+				appendExpression(part, output)
+			} else {
+				output.stack.holding(Type.STRING) { appendExpression(part, output) }
+				append(I.TADD)
+			}
 		}
 		is CheckedExpression.Call -> {
-			for (argument in expression.arguments) appendExpression(argument, output)
+			appendOperands(expression.arguments, output)
 			appendCall(output.className, expression.function.signature)
 		}
 		is CheckedExpression.WithTemporaries -> {
 			for (temporary in expression.temporaries) {
 				appendExpression(temporary.value, output)
-				appendStore(temporary.variable)
+				appendStore(temporary.variable, output.stack)
 			}
 			appendExpression(expression.value, output)
 		}
 		is CheckedExpression.Run -> {
 			appendExpression(expression.command, output)
-			appendStore(expression.text)
+			appendStore(expression.text, output.stack)
 			appendProtected(expression.line, hasResult = true, output) {
 				appendLoad(expression.text)
 				append(I.SEVAL)
@@ -287,13 +390,11 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 			appendCall(RUNTIME_CLASS, "print(T)")
 		}
 		is CheckedExpression.Calculate -> {
-			appendExpression(expression.left, output)
-			appendExpression(expression.right, output)
+			appendOperands(listOf(expression.left, expression.right), output)
 			appendNumberFunction(expression.function, expression.type)
 		}
 		is CheckedExpression.Format -> {
-			appendExpression(expression.value, output)
-			appendExpression(expression.digits, output)
+			appendOperands(listOf(expression.value, expression.digits), output)
 			appendCall(RUNTIME_CLASS, "format(${expression.value.type.signature};I)T")
 		}
 		is CheckedExpression.Invalid -> error("Line ${expression.line} has a compile error")
@@ -342,8 +443,18 @@ private fun FrameImage.appendLoad(variable: LocalVariable) {
 	appendIndex(variable.index)
 }
 
+/** スタックに順に積まれた [types] の値を取り出し、[variables] に入れる。null のところの値は捨てる。 */
+private fun FrameImage.appendStoreAll(variables: List<LocalVariable?>, types: List<Type>, stack: StackUsage) {
+	types.forEach(stack::hold)
+	// 後の値ほど、スタックの上にある。
+	for ((type, variable) in types.zip(variables).asReversed()) {
+		if (variable == null) appendDrop(type) else appendStore(variable, stack)
+		stack.release(type)
+	}
+}
+
 /** スタックの一番上にある値を取り出し、[variable] に入れる。 */
-private fun FrameImage.appendStore(variable: LocalVariable) {
+private fun FrameImage.appendStore(variable: LocalVariable, stack: StackUsage) {
 	val pop = when (variable.type) {
 		Type.LONG, Type.DOUBLE -> I.POP_L
 		Type.STRING -> I.POP_T
@@ -353,6 +464,7 @@ private fun FrameImage.appendStore(variable: LocalVariable) {
 		// 値をホルダーに置き、変数リストに入れるホルダーの番号を積む。
 		append(pop)
 		appendIndex(variable.holder)
+		stack.push(listOf(Type.INT))
 	}
 	append(I.STORE)
 	appendIndex(variable.index)
@@ -379,12 +491,12 @@ private fun FrameImage.appendBinary(binary: CheckedExpression.Binary, output: Ou
 		operator == BinaryOperator.LOGICAL_AND -> appendSelect({ appendExpression(binary.right, output) }, { appendInt(0) })
 		operator == BinaryOperator.LOGICAL_OR -> appendSelect({ appendInt(1) }, { appendExpression(binary.right, output) })
 		operator.isComparison -> {
-			appendExpression(binary.right, output)
+			output.stack.holding(type) { appendExpression(binary.right, output) }
 			appendComparison(operator, type)
 		}
 		else -> {
 			if (operator == BinaryOperator.UNSIGNED_SHIFT_RIGHT) appendUnsigned(type)
-			appendExpression(binary.right, output)
+			output.stack.holding(type) { appendExpression(binary.right, output) }
 			appendArithmetic(operator, type)
 		}
 	}

@@ -394,9 +394,13 @@ class LiteralTest {
 	}
 
 	@Test
-	fun `1 つの文に間違いが続いても、最初の 1 件だけを報告し、文の終わりまで読む`() {
+	fun `1 つの文に間違いが続いても、すべて報告し、文の終わりまで読む`() {
 		assertEquals(
-			listOf(error(1, ErrorKind.INVALID_ESCAPE, "\\q"), error(4, ErrorKind.INVALID_NUMBER, "1x")),
+			listOf(
+				error(1, ErrorKind.INVALID_ESCAPE, "\\q"),
+				error(1, ErrorKind.INVALID_CHAR, "''"),
+				error(4, ErrorKind.INVALID_NUMBER, "1x"),
+			),
 			compileErrors("\$ print(\"\\q\", '', $QUOTES\nfor\n$QUOTES)\n\$ print(1x, $QUOTES\nfor\n$QUOTES)"),
 		)
 	}

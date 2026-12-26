@@ -18,8 +18,14 @@ internal class FunctionDeclaration(
  * 関数の名前、引数、戻り値の型。
  *
  * 間違いがあれば、[returnTypes] は [Type.UNKNOWN] だけになる。[name] は、読み取れなければ null。
+ * [otherNames] は、間違いがあって、[name] のほかに関数の名前かもしれない語。
  */
-internal class FunctionHeader(val name: String?, val parameters: List<Parameter>, val returnTypes: List<Type>)
+internal class FunctionHeader(
+	val name: String?,
+	val parameters: List<Parameter>,
+	val returnTypes: List<Type>,
+	val otherNames: List<String> = emptyList(),
+)
 
 /** 関数の引数。[default] は、デフォルト値が無ければ null。間違いがあって型を読み取れなければ、[type] は [Type.UNKNOWN]。 */
 internal class Parameter(val line: Int, val name: String, val type: Type, val default: Expression?)
@@ -60,10 +66,10 @@ internal sealed interface Statement {
 	/** `when` の文。[subject] を [cases] の値と上から順に比べ、最初に合ったものだけを実行する。間違いがあれば、[subject] は null。 */
 	class When(override val line: Int, val subject: Expression?, val cases: List<Case<List<Statement>>>) : Statement
 
-	/** [condition] が true の間、[body] を繰り返す。[label] は無ければ null。間違いがあって読み取れなければ、[condition] は null。 */
+	/** [condition] が true の間、[body] を繰り返す。[labels] は、間違いが無ければ 1 つ以下。間違いがあって読み取れなければ、[condition] は null。 */
 	class While(
 		override val line: Int,
-		val label: String?,
+		val labels: List<String>,
 		val condition: Expression?,
 		val body: List<Statement>,
 	) : Statement

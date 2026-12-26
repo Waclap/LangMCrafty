@@ -19,6 +19,7 @@
   "langmc.error.unsupported_syntax": "`%s` には、まだ対応していません",
   "langmc.error.unexpected_token": "ここに `%s` は書けません",
   "langmc.error.unexpected_end": "文が途中で終わっています",
+  "langmc.error.nesting_too_deep": "式とブロックの入れ子が、%s 段を超えています。`a + b + c` のように長く続く式も、1 つごとに 1 段と数えます。変数を使って複数の行に分けるか、一部を関数に移してください",
   "langmc.error.missing_else_value": "`%s` で値を選ぶ式には、`%s` と、その後の値が必要です",
   "langmc.error.missing_ternary_space": "三項演算子の `%s` の前後には、空白が必要です",
   "langmc.error.invalid_number": "`%s` は、数値として正しくありません",
@@ -66,6 +67,9 @@
   "langmc.error.not_constant": "`const` の値を、コンパイル時に決められません。変数、関数の呼び出し、代入は使えません",
   "langmc.error.division_by_zero": "`const` の値の計算で、整数を 0 で割っています",
   "langmc.error.negative_exponent": "`const` の値の計算で、整数の指数が負になっています。`float` か `double` で計算してください",
+  "langmc.error.constant_text_too_long": "定数からコンパイル時に作る文字列が、このファイルの合計で %s 文字を超えています。長い文字列には `const` ではなく `val` を使ってください",
   "langmc.error.invalid_command": "このコマンドは実行できません: %s",
-  "langmc.error.unknown_command": "`%s` というコマンドはありません。関数の呼び出しなどの式を実行する場合は、行頭に `$` と空白を付けてください"
+  "langmc.error.unknown_command": "`%s` というコマンドはありません。関数の呼び出しなどの式を実行する場合は、行頭に `$` と空白を付けてください",
+  "langmc.error.function_too_large": "関数 `%s` が大きすぎて、実行できません。複数の関数に分けてください",
+  "langmc.error.top_level_too_large": "このファイルのトップレベルのコードが大きすぎて、実行できません。一部を関数に移してください"
 }
