@@ -1,0 +1,181 @@
+// Copyright 2026 Waclap
+// SPDX-License-Identifier: Apache-2.0
+
+package net.waclap.langmc.compiler
+
+import net.waclap.mcvm.interpreter.Mcvm
+import net.waclap.mcvm.interpreter.McvmRuntimeException
+import net.waclap.mcvm.model.McvmFunction
+
+/**
+ * コンパイルするファイル。
+ *
+ * @property className VM に登録するクラス名。
+ * @property path エラーの表示に使うパス。
+ */
+class SourceFile(val className: String, val path: String, val text: String)
+
+/**
+ * コンパイルと実行に必要で、Minecraft が無いとできない処理。
+ *
+ * @property commandExists 行頭の語が、コマンドとして存在するか。
+ * @property findCommandError 固定のコマンドの構文と権限を調べ、間違いの内容を返す。正しければ null。空のコマンドも渡す。
+ * @property print `print` の出力先。
+ * @property warn 実行時の警告の出力先。
+ */
+class CompilerHost(
+	val commandExists: (name: String) -> Boolean,
+	val findCommandError: (command: String) -> String?,
+	val print: (text: String) -> Unit,
+	val warn: (path: String, line: Int, message: String) -> Unit,
+)
+
+/** コンパイルエラーの種類。文言は、言語ファイルの [translationKey] にある。 */
+enum class ErrorKind {
+	MIXED_INDENT,
+	INCONSISTENT_INDENT,
+	MISSING_CONTINUATION,
+	MISSING_BLOCK_COLON,
+	BLOCK_ON_SAME_LINE,
+	EMPTY_BLOCK,
+	ELSE_WITHOUT_IF,
+	MISSING_CASE,
+	INVALID_WHEN_LINE,
+	CASE_AFTER_ELSE,
+	WRONG_CASE_SEPARATOR,
+	WHEN_NOT_AT_LINE_END,
+	JUMP_OUTSIDE_LOOP,
+	SPACED_LABEL,
+	UNKNOWN_LABEL,
+	DUPLICATE_LABEL,
+	UNSUPPORTED_LINE,
+	UNSUPPORTED_SYNTAX,
+	UNEXPECTED_TOKEN,
+	UNEXPECTED_END,
+	NESTING_TOO_DEEP,
+	MISSING_ELSE_VALUE,
+	MISSING_TERNARY_SPACE,
+	INVALID_NUMBER,
+	NUMBER_OUT_OF_RANGE,
+	UNCLOSED_QUOTE,
+	UNCLOSED_BRACKET,
+	UNCLOSED_COMMENT,
+	UNCLOSED_EMBEDDING,
+	EMPTY_EMBEDDING,
+	INVALID_ESCAPE,
+	INVALID_CHAR,
+	STRING_INDENT_MISMATCH,
+	NESTED_FUNCTION,
+	RESERVED_FUNCTION_NAME,
+	DUPLICATE_FUNCTION,
+	MISSING_RETURN,
+	WRONG_RETURN_COUNT,
+	UNKNOWN_FUNCTION,
+	MISSING_DEFAULT_VALUE,
+	PARAMETER_IN_DEFAULT_VALUE,
+	MISSING_ARGUMENT,
+	TOO_MANY_ARGUMENTS,
+	UNKNOWN_ARGUMENT,
+	DUPLICATE_ARGUMENT,
+	NO_RETURN_VALUE,
+	MULTIPLE_RETURN_VALUES,
+	WRONG_VARIABLE_COUNT,
+	TYPE_MISMATCH,
+	INVALID_OPERAND,
+	INVALID_OPERANDS,
+	CHAINED_COMPARISON,
+	INVALID_CAST,
+	BRANCH_TYPE_MISMATCH,
+	INVALID_NAME,
+	UNKNOWN_VARIABLE,
+	TOP_LEVEL_VARIABLE,
+	DUPLICATE_VARIABLE,
+	UNASSIGNED_VARIABLE,
+	READ_ONLY_VARIABLE,
+	PARAMETER_ASSIGNMENT,
+	INVALID_ASSIGNMENT_TARGET,
+	MISSING_TYPE_AND_VALUE,
+	MISSING_CONSTANT_VALUE,
+	CONSTANT_ASSIGNMENT,
+	NOT_CONSTANT,
+	DIVISION_BY_ZERO,
+	NEGATIVE_EXPONENT,
+	CONSTANT_TEXT_TOO_LONG,
+	INVALID_COMMAND,
+	UNKNOWN_COMMAND,
+	FUNCTION_TOO_LARGE,
+	TOP_LEVEL_TOO_LARGE;
+
+	val translationKey: String = "langmc.error.${name.lowercase()}"
+}
+
+/** [args] は、文言の `%s` に順に入れる値。 */
+data class CompileError(val path: String, val line: Int, val kind: ErrorKind, val args: List<String> = emptyList())
+
+sealed interface CompileResult {
+	data object Success : CompileResult
+
+	/** [errors] は 1 件以上で、行番号の順に並ぶ。 */
+	data class Failure(val errors: List<CompileError>) : CompileResult
+}
+
+/**
+ * 実行時の例外。位置が分からないときは、[path] と [line] が null になる。
+ *
+ * @property kind 例外のクラス名。VM の組み込みの例外では、`mcvm.lang.` を除く。
+ */
+data class ScriptError(val kind: String, val message: String?, val path: String?, val line: Int?)
+
+/** `.lmc` のファイルをコンパイルし、確定前の [vm] に登録する。1 つの [vm] に対して 1 つだけ作る。 */
+class Compiler(private val vm: Mcvm, private val host: CompilerHost) {
+	/** 登録した関数ごとの、行番号の対応表。 */
+	private val lineTables = mutableMapOf<McvmFunction, LineTable>()
+
+	init {
+		registerRuntime(vm, host)
+	}
+
+	/**
+	 * [source] を、トップレベルのコードを `main()` に持つクラスとして登録する。
+	 *
+	 * ソースに間違いがあるときは、何も登録しない。
+	 */
+	fun compile(source: SourceFile): CompileResult {
+		val parser = Parser(source)
+		val script = parser.parse()
+		val checker = Checker(source, host)
+		val functions = checker.check(script)
+		// 1 つの行の複数の場所で同じ間違いが見つかったときは、1 件にまとめる。
+		val errors = (parser.errors + checker.errors).distinct().sortedBy { it.line }
+		if (errors.isNotEmpty()) return CompileResult.Failure(errors)
+
+		// デフォルト値を計算する関数の名前は、`関数名:引数名`。これだけが大きすぎるときも、元の関数の行のエラーにする。
+		val largeNames = findTooLarge(vm.config, source, functions).map { it.function.name.substringBefore(':') }.toSet()
+		val sizeErrors = functions.filter { it.function.name in largeNames }.map { sizeError(source, it) }
+		if (sizeErrors.isNotEmpty()) return CompileResult.Failure(sizeErrors.sortedBy { it.line })
+
+		lineTables += generate(vm, source, functions)
+		return CompileResult.Success
+	}
+
+	private fun sizeError(source: SourceFile, large: CheckedFunction): CompileError {
+		val name = large.function.name
+		return if (name == "main") {
+			CompileError(source.path, large.line, ErrorKind.TOP_LEVEL_TOO_LARGE)
+		} else {
+			CompileError(source.path, large.line, ErrorKind.FUNCTION_TOO_LARGE, listOf(name))
+		}
+	}
+
+	/** 実行を止めた [exception] の内容と、起きた行を返す。命令数の上限による例外は渡さない。 */
+	fun describe(exception: McvmRuntimeException): ScriptError {
+		val lines = lineTables[exception.originFunction]
+		return ScriptError(
+			// クラス名が無いのは、呼び出す関数の指定が正しくないときなど、例外のオブジェクトが無い場合だけ。
+			exception.exceptionClassName?.removePrefix("mcvm.lang.") ?: "McvmRuntimeException",
+			if (exception.exception == null) exception.message else exception.exceptionMessage,
+			lines?.path,
+			lines?.lineAt(exception.originPc),
+		)
+	}
+}

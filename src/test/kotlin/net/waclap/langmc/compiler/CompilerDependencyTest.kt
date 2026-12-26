@@ -5,17 +5,18 @@ package net.waclap.langmc.compiler
 
 import java.io.File
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 
 class CompilerDependencyTest {
 	@Test
 	fun `コンパイラのソースは Minecraft に依存しない`() {
+		val sources = File("src/main/kotlin/net/waclap/langmc/compiler").walk().filter { it.isFile }.toList()
 		// ディレクトリが無いとき、walk は何も返さない。
-		val violations = File("src/main/kotlin/net/waclap/langmc/compiler").walk()
-			.filter { it.isFile && it.extension == "kt" }
+		assertContains(sources.map { it.name }, "Compiler.kt")
+		val violations = sources
 			.flatMap { file -> forbiddenImports(file.readText()).map { "${file.invariantSeparatorsPath}: $it" } }
 			.sorted()
-			.toList()
 
 		assertEquals("", violations.joinToString("\n"), "コンパイラのソースに、禁止した import があります")
 	}

@@ -1,0 +1,120 @@
+// Copyright 2026 Waclap
+// SPDX-License-Identifier: Apache-2.0
+
+package net.waclap.langmc.compiler
+
+import net.waclap.mcvm.interpreter.BuiltinExceptionKind
+import net.waclap.mcvm.interpreter.Mcvm
+import net.waclap.mcvm.interpreter.throwException
+import net.waclap.mcvm.memory.popDouble
+import net.waclap.mcvm.memory.popFloat
+import net.waclap.mcvm.memory.pushDouble
+import net.waclap.mcvm.memory.pushFloat
+import net.waclap.mcvm.model.McvmInstance
+import net.waclap.mcvm.model.McvmModel
+
+/** [registerRuntime] で登録するクラス。`:` は言語の名前に使えないので、スクリプトのクラスと重ならない。 */
+internal const val RUNTIME_CLASS = "lmc:runtime"
+
+/**
+ * コマンドの実行中に捕まえた例外、ファイルのパス、行番号を受け取る関数。
+ *
+ * コマンドの失敗なら警告を出し、ほかの例外は投げ直す。
+ */
+internal const val COMMAND_FAILED = "commandFailed(^mcvm.lang.Exception;T;I)"
+
+/** VM の命令に無い処理を、[RUNTIME_CLASS] の関数として [vm] に登録する。 */
+internal fun registerRuntime(vm: Mcvm, host: CompilerHost) {
+	vm.createClass(RUNTIME_CLASS).apply {
+		createNativeFun(COMMAND_FAILED).setProcess {
+			val line = it.popInt()
+			val path = it.popString()
+			val exception = it.popObject()
+			if (path == null || exception == null) return@setProcess
+			val isCommandFailure =
+				exception is McvmInstance && exception.mcvmClass isChildOf vm.builtins[BuiltinExceptionKind.COMMAND]
+			if (!isCommandFailure) it.throwException(exception)
+			host.warn(path, line, vm.builtins.messageOf(exception).orEmpty())
+		}
+		createNativeFun("print(T)").setProcess { it.popString()?.let(host.print) }
+		createNativeFun("text(F)T").setProcess { it.pushString(toText(it.popFloat())) }
+		createNativeFun("text(D)T").setProcess { it.pushString(toText(it.popDouble())) }
+		// 後に積んだ右側の値から取り出す。
+		createNativeFun("pow(I;I)I").setProcess {
+			val exponent = it.popInt()
+			val base = it.popInt()
+			if (exponent < 0) it.throwException(BuiltinExceptionKind.ARITHMETIC, NEGATIVE_EXPONENT)
+			it.pushInt(pow(base.toLong(), exponent.toLong()).toInt())
+		}
+		createNativeFun("pow(L;L)L").setProcess {
+			val exponent = it.popLong()
+			val base = it.popLong()
+			if (exponent < 0) it.throwException(BuiltinExceptionKind.ARITHMETIC, NEGATIVE_EXPONENT)
+			it.pushLong(pow(base, exponent))
+		}
+		createNativeFun("ushr(I;I)I").setProcess {
+			val distance = it.popInt()
+			it.pushInt(it.popInt() ushr distance)
+		}
+		createNativeFun("ushr(L;I)L").setProcess {
+			val distance = it.popInt()
+			it.pushLong(it.popLong() ushr distance)
+		}
+		createNativeFun("rem(F;F)F").setProcess {
+			val divisor = it.popFloat()
+			it.pushFloat(it.popFloat() % divisor)
+		}
+		createNativeFun("rem(D;D)D").setProcess {
+			val divisor = it.popDouble()
+			it.pushDouble(it.popDouble() % divisor)
+		}
+		createNativeFun("floorDiv(I;I)I").setProcess {
+			val divisor = it.popInt()
+			val dividend = it.popInt()
+			if (divisor == 0) it.throwException(BuiltinExceptionKind.ARITHMETIC, DIVISION_BY_ZERO)
+			it.pushInt(dividend.floorDiv(divisor))
+		}
+		createNativeFun("floorDiv(L;L)L").setProcess {
+			val divisor = it.popLong()
+			val dividend = it.popLong()
+			if (divisor == 0L) it.throwException(BuiltinExceptionKind.ARITHMETIC, DIVISION_BY_ZERO)
+			it.pushLong(dividend.floorDiv(divisor))
+		}
+		createNativeFun("floorMod(I;I)I").setProcess {
+			val divisor = it.popInt()
+			val dividend = it.popInt()
+			if (divisor == 0) it.throwException(BuiltinExceptionKind.ARITHMETIC, DIVISION_BY_ZERO)
+			it.pushInt(dividend.mod(divisor))
+		}
+		createNativeFun("floorMod(L;L)L").setProcess {
+			val divisor = it.popLong()
+			val dividend = it.popLong()
+			if (divisor == 0L) it.throwException(BuiltinExceptionKind.ARITHMETIC, DIVISION_BY_ZERO)
+			it.pushLong(dividend.mod(divisor))
+		}
+		createNativeFun("format(F;I)T").setProcess {
+			val digits = it.popFormatDigits()
+			it.pushString(format(it.popFloat(), digits))
+		}
+		createNativeFun("format(D;I)T").setProcess {
+			val digits = it.popFormatDigits()
+			it.pushString(format(it.popDouble(), digits))
+		}
+	}
+}
+
+/** `format` の桁数を取り出す。範囲外なら例外を起こす。 */
+private fun McvmModel.popFormatDigits(): Int {
+	val digits = popInt()
+	if (digits !in 0..MAX_FORMAT_DIGITS) {
+		throwException(BuiltinExceptionKind.BASE, "format digits must be between 0 and $MAX_FORMAT_DIGITS: $digits")
+	}
+	return digits
+}
+
+private const val NEGATIVE_EXPONENT = "negative exponent"
+
+/** VM の割り算の命令と同じメッセージ。 */
+private const val DIVISION_BY_ZERO = "division by zero"
+
+private const val MAX_FORMAT_DIGITS = 100

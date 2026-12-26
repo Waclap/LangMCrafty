@@ -1,0 +1,239 @@
+// Copyright 2026 Waclap
+// SPDX-License-Identifier: Apache-2.0
+
+package net.waclap.langmc.compiler
+
+/** 1 つのファイル。[statements] は、トップレベルのコード。 */
+internal class Script(val statements: List<Statement>, val functions: List<FunctionDeclaration>)
+
+/** `fun` で定義した関数。[hasSyntaxError] なら、[body] に書かれていた `return` が、構文木に残っているとは限らない。 */
+internal class FunctionDeclaration(
+	val line: Int,
+	val header: FunctionHeader,
+	val body: List<Statement>,
+	val hasSyntaxError: Boolean,
+)
+
+/**
+ * 関数の名前、引数、戻り値の型。
+ *
+ * 間違いがあれば、[returnTypes] は [Type.UNKNOWN] だけになる。[name] は、読み取れなければ null。
+ * [otherNames] は、間違いがあって、[name] のほかに関数の名前かもしれない語。
+ */
+internal class FunctionHeader(
+	val name: String?,
+	val parameters: List<Parameter>,
+	val returnTypes: List<Type>,
+	val otherNames: List<String> = emptyList(),
+)
+
+/** 関数の引数。[default] は、デフォルト値が無ければ null。間違いがあって型を読み取れなければ、[type] は [Type.UNKNOWN]。 */
+internal class Parameter(val line: Int, val name: String, val type: Type, val default: Expression?)
+
+/** 呼び出しに書かれた引数。[name] は、名前の指定が無ければ null。[line] は、引数の最初の行。 */
+internal class Argument(val line: Int, val name: String?, val value: Expression)
+
+/** 構文木の文。 */
+internal sealed interface Statement {
+	val line: Int
+
+	/** Minecraft のコマンドとして実行する行。 */
+	class Command(override val line: Int, val command: Expression) : Statement
+
+	/** 式を実行し、値を捨てる行。 */
+	class Evaluate(override val line: Int, val expression: Expression) : Statement
+
+	/** 変数か定数の宣言。[type] と [value] は、省略されていれば null。両方が null になることと、定数の [value] が null になることは無い。 */
+	class Declare(
+		override val line: Int,
+		val name: String,
+		val kind: DeclarationKind,
+		val type: Type?,
+		val value: Expression?,
+	) : Statement
+
+	/** 複数の値を返す [value] の結果を、[names] の変数で順に受け取る宣言。`_` で捨てる値の名前は null。[kind] は定数にならない。 */
+	class Receive(
+		override val line: Int,
+		val names: List<String?>,
+		val kind: DeclarationKind,
+		val value: Expression,
+	) : Statement
+
+	/** `if` と、それに続く `elif` と `else`。[branches] を上から順に調べ、最初に条件に合ったものだけを実行する。 */
+	class If(override val line: Int, val branches: List<Branch>) : Statement
+
+	/** `when` の文。[subject] を [cases] の値と上から順に比べ、最初に合ったものだけを実行する。間違いがあれば、[subject] は null。 */
+	class When(override val line: Int, val subject: Expression?, val cases: List<Case<List<Statement>>>) : Statement
+
+	/** [condition] が true の間、[body] を繰り返す。[labels] は、間違いが無ければ 1 つ以下。間違いがあって読み取れなければ、[condition] は null。 */
+	class While(
+		override val line: Int,
+		val labels: List<String>,
+		val condition: Expression?,
+		val body: List<Statement>,
+	) : Statement
+
+	/** `break` か `continue`。[label] が null なら、一番内側のループに対して働く。 */
+	class Jump(override val line: Int, val kind: JumpKind, val label: String?) : Statement
+
+	/** `return`。[values] は、書かれていなければ空。 */
+	class Return(override val line: Int, val values: List<Expression>) : Statement
+
+	/** 何もしない行。 */
+	class Pass(override val line: Int) : Statement
+
+	/** 間違いがあって読み取れなかった宣言。[names] を使う後の行で、エラーを追加しないために残す。 */
+	class InvalidDeclare(override val line: Int, val names: List<String>) : Statement
+
+	/** 構文かインデントに間違いのある文の、直前に置く目印。その文に書かれていた代入や `break` は、構文木に残っているとは限らない。 */
+	class Invalid(override val line: Int) : Statement
+}
+
+/** [condition] が true のときに実行するブロック。`else` と、条件に間違いがあって読み取れなかったときは、[condition] が null。 */
+internal class Branch(val condition: Expression?, val body: List<Statement>)
+
+/**
+ * `when` の `case` か `else`。
+ *
+ * [values] のどれかに合ったときに、[content] を使う。`else` では [values] が null、間違いがあって読み取れなかった `case` では空。
+ */
+internal class Case<T>(val values: List<Expression>?, val content: T)
+
+/** 宣言の種類。[keyword] は、ソースでの行頭の語。 */
+internal enum class DeclarationKind(val keyword: String) {
+	VAL("val"),
+	VAR("var"),
+	CONST("const");
+
+	companion object {
+		/** 行頭の語が [head] の宣言の種類。宣言でなければ null。 */
+		fun of(head: String): DeclarationKind? = entries.find { it.keyword == head }
+	}
+}
+
+/** ループから抜ける処理と、次の繰り返しへ進む処理。[keyword] は、ソースでの行頭の語。 */
+internal enum class JumpKind(val keyword: String) {
+	BREAK("break"),
+	CONTINUE("continue");
+
+	companion object {
+		/** 行頭の語が [head] の処理の種類。`break` でも `continue` でもなければ null。 */
+		fun of(head: String): JumpKind? = entries.find { it.keyword == head }
+	}
+}
+
+/** 構文木の式。 */
+internal sealed interface Expression {
+	val line: Int
+
+	/** [text] は、直接付いた `-` と接尾辞を含む表記。[suffix] は小文字で、無ければ空。 */
+	class NumberLiteral(
+		override val line: Int,
+		val text: String,
+		val suffix: String,
+		val isDecimal: Boolean,
+	) : Expression
+
+	class BoolLiteral(override val line: Int, val value: Boolean) : Expression
+
+	class StringLiteral(override val line: Int, val value: String) : Expression
+
+	/** 値を埋め込んだ文字列かコマンド行。[parts] の値を文字にして、順につなげる。 */
+	class Template(override val line: Int, val parts: List<Expression>) : Expression
+
+	class CharLiteral(override val line: Int, val value: Char) : Expression
+
+	class Variable(override val line: Int, val name: String) : Expression
+
+	/** [receiver] は、`x.format(2)` の `x` のように `.` の前に書かれた値。無ければ null。[line] は、[name] のある行。 */
+	class Call(
+		override val line: Int,
+		val name: String,
+		val arguments: List<Argument>,
+		val receiver: Expression? = null,
+	) : Expression
+
+	/** [line] は、演算子のある行。 */
+	class Unary(override val line: Int, val operator: UnaryOperator, val value: Expression) : Expression
+
+	/** [line] は、演算子のある行。 */
+	class Binary(
+		override val line: Int,
+		val operator: BinaryOperator,
+		val left: Expression,
+		val right: Expression,
+	) : Expression
+
+	/** `if (a) b else c` と `a ? b : c`。[line] は、`if` か `?` のある行。 */
+	class Conditional(
+		override val line: Int,
+		val condition: Expression,
+		val whenTrue: Expression,
+		val whenFalse: Expression,
+	) : Expression
+
+	/** 値として使う `when`。[subject] と [cases] の値は、間違いがあって読み取れなければ null。[line] は、`when` のある行。 */
+	class When(override val line: Int, val subject: Expression?, val cases: List<Case<Expression?>>) : Expression
+
+	class Cast(override val line: Int, val type: Type, val value: Expression) : Expression
+
+	/** [operator] は、複合代入で計算に使う演算子。`=` では null。[line] は、`=` や `+=` のある行。 */
+	class Assign(
+		override val line: Int,
+		val target: Variable,
+		val operator: BinaryOperator?,
+		val value: Expression,
+	) : Expression
+
+	/** `++` と `--`。[operator] は、`++` なら [BinaryOperator.ADD]、`--` なら [BinaryOperator.SUBTRACT]。 */
+	class Increment(
+		override val line: Int,
+		val target: Variable,
+		val operator: BinaryOperator,
+		val isPostfix: Boolean,
+	) : Expression
+}
+
+/** 前置の演算子。[rank] は優先順位で、小さいほど強く結び付く。 */
+internal enum class UnaryOperator(val symbol: String, val rank: Int) {
+	COMPLEMENT("~", 2),
+	NOT("!", 2),
+	NEGATE("-", 4),
+	PLUS("+", 4),
+}
+
+/** 二項演算子。[rank] は優先順位で、小さいほど強く結び付く。 */
+internal enum class BinaryOperator(val symbol: String, val rank: Int) {
+	POWER("**", 3),
+	MULTIPLY("*", 5),
+	DIVIDE("/", 5),
+	REMAINDER("%", 5),
+	SHIFT_LEFT("<<", 5),
+	SHIFT_RIGHT(">>", 5),
+	UNSIGNED_SHIFT_RIGHT(">>>", 5),
+	ADD("+", 6),
+	SUBTRACT("-", 6),
+	AND("&", 7),
+	XOR("^", 8),
+	OR("|", 9),
+	LESS("<", 10),
+	LESS_OR_EQUAL("<=", 10),
+	GREATER(">", 10),
+	GREATER_OR_EQUAL(">=", 10),
+	EQUAL("==", 11),
+	NOT_EQUAL("!=", 11),
+	LOGICAL_AND("&&", 12),
+	LOGICAL_OR("||", 13);
+
+	val isRightAssociative: Boolean
+		get() = this == POWER
+
+	/** 結果が `bool` になる比較か。同じ順位の比較は、続けて書けない。 */
+	val isComparison: Boolean
+		get() = rank == 10 || rank == 11
+}
+
+/** 標準関数の名前。同じ名前の関数は定義できない。 */
+internal val STANDARD_FUNCTIONS =
+	setOf("run", "runOrThrow", "test", "print", "max", "min", "floorDiv", "floorMod", "format")
