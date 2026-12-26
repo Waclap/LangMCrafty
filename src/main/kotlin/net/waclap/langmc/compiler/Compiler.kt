@@ -12,8 +12,24 @@ import net.waclap.mcvm.model.McvmFunction
  *
  * @property className VM に登録するクラス名。
  * @property path エラーの表示に使うパス。
+ * @property externalCommands コンパイル時に調べないコマンドの名前。
  */
-class SourceFile(val className: String, val path: String, val text: String)
+class SourceFile(
+	val className: String,
+	val path: String,
+	val text: String,
+	val externalCommands: Set<String> = emptySet(),
+)
+
+/** 構文解析を終えたファイル。[errors] は、構文エラー。 */
+class ParsedScript internal constructor(
+	val source: SourceFile,
+	internal val script: Script,
+	internal val errors: List<CompileError>,
+) {
+	val hasErrors: Boolean
+		get() = errors.isNotEmpty()
+}
 
 /**
  * コンパイルと実行に必要で、Minecraft が無いとできない処理。
@@ -135,18 +151,23 @@ class Compiler(private val vm: Mcvm, private val host: CompilerHost) {
 		registerRuntime(vm, host)
 	}
 
-	/**
-	 * [source] を、トップレベルのコードを `main()` に持つクラスとして登録する。
-	 *
-	 * ソースに間違いがあるときは、何も登録しない。
-	 */
-	fun compile(source: SourceFile): CompileResult {
+	/** [source] を構文木にする。VM は変更しない。 */
+	fun parse(source: SourceFile): ParsedScript {
 		val parser = Parser(source)
-		val script = parser.parse()
+		return ParsedScript(source, parser.parse(), parser.errors)
+	}
+
+	/**
+	 * [script] を、トップレベルのコードを `main()` に持つクラスとして登録する。
+	 *
+	 * ソースに間違いがあるときは、何も登録せず、構文エラーも含めて返す。
+	 */
+	fun compile(script: ParsedScript): CompileResult {
+		val source = script.source
 		val checker = Checker(source, host)
-		val functions = checker.check(script)
+		val functions = checker.check(script.script)
 		// 1 つの行の複数の場所で同じ間違いが見つかったときは、1 件にまとめる。
-		val errors = (parser.errors + checker.errors).distinct().sortedBy { it.line }
+		val errors = (script.errors + checker.errors).distinct().sortedBy { it.line }
 		if (errors.isNotEmpty()) return CompileResult.Failure(errors)
 
 		// デフォルト値を計算する関数の名前は、`関数名:引数名`。これだけが大きすぎるときも、元の関数の行のエラーにする。

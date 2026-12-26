@@ -99,8 +99,8 @@ class ScriptTestKit(
 	)
 
 	/** [source] をコンパイルし、[run] で実行できる状態にする。 */
-	fun load(source: String) {
-		assertEquals(CompileResult.Success, compile(source))
+	fun load(source: String, externalCommands: Set<String> = emptySet()) {
+		assertEquals(CompileResult.Success, compile(source, externalCommands), source.take(1000))
 		vm.confirm()
 	}
 
@@ -118,8 +118,10 @@ class ScriptTestKit(
 			}
 		}
 
-	private fun compile(source: String): CompileResult =
-		compiler.compile(SourceFile(CLASS_NAME, "Test.lmc", source))
+	fun compile(source: String, externalCommands: Set<String> = emptySet()): CompileResult =
+		compile(SourceFile(CLASS_NAME, "Test.lmc", source, externalCommands))
+
+	fun compile(source: SourceFile): CompileResult = compiler.compile(compiler.parse(source))
 
 	companion object {
 		const val CLASS_NAME = "Test"

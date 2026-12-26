@@ -230,13 +230,16 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		val line = statement.line
 		val command = foldConstants(checkExpression(statement.command))
 		if (command is CheckedExpression.Constant) {
-			host.findCommandError(toText(command.value))?.let { report(line, ErrorKind.INVALID_COMMAND, it) }
+			val text = toText(command.value)
+			if (text.substringBefore(' ') !in source.externalCommands) {
+				host.findCommandError(text)?.let { report(line, ErrorKind.INVALID_COMMAND, it) }
+			}
 		} else if (command is CheckedExpression.Template) {
 			val leading = command.parts.takeWhile { it is CheckedExpression.Constant }
 			val start = leading.filterIsInstance<CheckedExpression.Constant>().joinToString("") { toText(it.value) }
 			val head = start.substringBefore(' ')
 			// 直後に値が埋め込まれていれば、語の一部しか分からない。コマンドの名前に使わない文字があるときだけ調べる。
-			val isChecked = head.length < start.length || !COMMAND_NAME.matches(head)
+			val isChecked = head !in source.externalCommands && (head.length < start.length || !COMMAND_NAME.matches(head))
 			if (isChecked && !host.commandExists(head)) report(line, ErrorKind.UNKNOWN_COMMAND, head)
 		}
 		return CheckedStatement.Command(line, command, locals.commandText)
