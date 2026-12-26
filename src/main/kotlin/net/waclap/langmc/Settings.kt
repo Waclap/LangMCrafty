@@ -8,6 +8,9 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParseException
 import com.google.gson.JsonPrimitive
+import com.google.gson.stream.JsonReader
+import com.google.gson.stream.JsonToken
+import java.io.StringReader
 import net.minecraft.util.StrictJsonParser
 
 /**
@@ -80,6 +83,7 @@ fun readSettings(text: String, scriptNames: Set<String>, report: (key: String, a
 		}
 	}
 
+	for (item in JsonReader(StringReader(text)).readDuplicateKeys()) report("langmc.settings.duplicate_item", listOf(item))
 	for (item in root.keySet() - ITEMS) report("langmc.settings.unknown_item", listOf(item))
 	return Settings(readScripts("load"), readScripts("tick"), readPermissions(), readStrings("externalCommands").toSet())
 }
@@ -87,3 +91,25 @@ fun readSettings(text: String, scriptNames: Set<String>, report: (key: String, a
 /** 権限レベル。0 から 4 までの整数でなければ null。 */
 private fun readLevel(value: JsonElement): Int? =
 	(value as? JsonPrimitive)?.takeIf { it.isNumber }?.asString?.toIntOrNull()?.takeIf { it in PERMISSION_LEVELS }
+
+/**
+ * オブジェクトを読み、2 回以上書かれたキーを、[prefix] を付けて返す。`permissions` の中も調べる。
+ *
+ * [JsonObject] には最後の値しか残らないので、書かれたとおりに読み直す。
+ */
+private fun JsonReader.readDuplicateKeys(prefix: String = ""): Set<String> {
+	val keys = mutableSetOf<String>()
+	val duplicates = mutableSetOf<String>()
+	beginObject()
+	while (hasNext()) {
+		val key = prefix + nextName()
+		if (!keys.add(key)) duplicates += key
+		if (key == "permissions" && peek() == JsonToken.BEGIN_OBJECT) {
+			duplicates += readDuplicateKeys("permissions.")
+		} else {
+			skipValue()
+		}
+	}
+	endObject()
+	return duplicates
+}

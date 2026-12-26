@@ -86,6 +86,7 @@
   "langmc.settings.invalid_json": "The JSON is not valid at line %s, column %s",
   "langmc.settings.root_not_object": "Write the settings as one JSON object, from `{` to `}`",
   "langmc.settings.unknown_item": "There is no setting named `%s`. The settings are `load`, `tick`, `permissions`, and `externalCommands`",
+  "langmc.settings.duplicate_item": "`%s` is written more than once. Keep only one of them",
   "langmc.settings.not_string_array": "`%s` must be an array of strings, such as `[\"name\"]`",
   "langmc.settings.not_object": "`%s` must be a JSON object, from `{` to `}`",
   "langmc.settings.unknown_script": "`%s` has the script name `%s`, but this project has no such script",

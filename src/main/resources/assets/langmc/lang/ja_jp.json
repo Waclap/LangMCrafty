@@ -86,6 +86,7 @@
   "langmc.settings.invalid_json": "%s 行目の %s 文字目で、JSON の構文が正しくありません",
   "langmc.settings.root_not_object": "設定全体を、`{` から `}` までの 1 つの JSON オブジェクトとして書いてください",
   "langmc.settings.unknown_item": "`%s` という項目はありません。使える項目は `load`、`tick`、`permissions`、`externalCommands` です",
+  "langmc.settings.duplicate_item": "`%s` が 2 回以上書かれています。1 つだけ残してください",
   "langmc.settings.not_string_array": "`%s` には、`[\"名前\"]` のような文字列の配列を書いてください",
   "langmc.settings.not_object": "`%s` には、`{` から `}` までの JSON オブジェクトを書いてください",
   "langmc.settings.unknown_script": "`%s` に書かれたスクリプト `%s` は、このプロジェクトにありません",

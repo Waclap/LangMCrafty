@@ -94,6 +94,16 @@ class SettingsTest {
 	}
 
 	@Test
+	fun `同じキーが 2 回以上あれば、キーごとに 1 件のエラーにする`() {
+		assertErrors("""{"load": [], "tick": [], "load": ["Main"], "load": []}""", error("duplicate_item", "load"))
+		assertErrors("""{"permissions": {"Main": 3, "Main": 0}}""", error("duplicate_item", "permissions.Main"))
+		// エスケープで書き方が違っても、同じキーになる。
+		assertErrors("""{"permissions": {"Main": 3, "\u004dain": 0}}""", error("duplicate_item", "permissions.Main"))
+		assertErrors("""{"permissions": {"Main": 3}, "permissions": {"Main": 0}}""", error("duplicate_item", "permissions"))
+		assertErrors("""{"load": ["Main", "Main"], "tick": ["Main"], "permissions": {"Main": 0}}""")
+	}
+
+	@Test
 	fun `すべての間違いをまとめて報告し、正しい項目は読む`() {
 		val settings = read("""{"load": 1, "tick": ["Main"], "permissions": {"A": 9}, "other": 1}""")
 
