@@ -79,5 +79,8 @@
   "langmc.error.missing_package": "`package` がありません。ファイルの最初に `package %s` と書いてください",
   "langmc.error.misplaced_header": "`%s` は、最初の処理や宣言より前に書いてください。`package`、`args` の順に書きます",
   "langmc.error.duplicate_header": "`%s` は、1 つのファイルに 1 回だけ書けます",
-  "langmc.error.unsupported_args_type": "`args` の引数には、`%s` を使えません。使える型は `string`、`int`、`long`、`float`、`double`、`bool` です"
+  "langmc.error.unsupported_args_type": "`args` の引数には、`%s` を使えません。使える型は `string`、`int`、`long`、`float`、`double`、`bool` です",
+  "langmc.file.unreadable": "このファイルまたはフォルダを読み取れません: %s",
+  "langmc.file.not_utf8": "このファイルは UTF-8 ではありません。文字コードを UTF-8 にして保存してください",
+  "langmc.file.duplicate_script": "スクリプト名 `%s` は、ほかのファイルでも使われています: %s。どちらかの場所か名前を変えてください"
 }

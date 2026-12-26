@@ -79,5 +79,8 @@
   "langmc.error.missing_package": "The `package` is missing. Write `package %s` at the start of the file",
   "langmc.error.misplaced_header": "Write `%s` before the first statement or declaration. `package` comes first, and then `args`",
   "langmc.error.duplicate_header": "`%s` can be written only once in a file",
-  "langmc.error.unsupported_args_type": "`%s` cannot be used as the type of a parameter in `args`. Use `string`, `int`, `long`, `float`, `double`, or `bool`"
+  "langmc.error.unsupported_args_type": "`%s` cannot be used as the type of a parameter in `args`. Use `string`, `int`, `long`, `float`, `double`, or `bool`",
+  "langmc.file.unreadable": "This file or folder could not be read: %s",
+  "langmc.file.not_utf8": "This file is not UTF-8. Save it with UTF-8 encoding",
+  "langmc.file.duplicate_script": "The script name `%s` is also used by another file: %s. Move or rename one of them"
 }

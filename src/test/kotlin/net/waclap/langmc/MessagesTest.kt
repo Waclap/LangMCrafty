@@ -15,6 +15,13 @@ import net.waclap.langmc.compiler.languages
 import net.waclap.langmc.compiler.placeholderNumbers
 import org.junit.jupiter.api.io.TempDir
 
+/** すべての言語ファイルに [key] の文言があり、[args] を過不足なく使うことを確かめる。 */
+fun assertTextsUse(key: String, args: List<String>) {
+	for ((file, texts) in languages) {
+		assertEquals((1..args.size).toSet(), texts[key]?.let(::placeholderNumbers), "$file の $key")
+	}
+}
+
 class MessagesTest {
 	private val texts = Languages(
 		mapOf(
@@ -50,7 +57,7 @@ class MessagesTest {
 	}
 
 	@Test
-	fun `値の中の % は、そのまま表示する`() {
+	fun `値の中のパーセント記号は、そのまま表示する`() {
 		assertEquals("English 100%s", texts.translate(Message("only_english", listOf("100%s"))))
 	}
 
