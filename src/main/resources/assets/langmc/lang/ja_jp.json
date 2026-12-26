@@ -82,5 +82,12 @@
   "langmc.error.unsupported_args_type": "`args` の引数には、`%s` を使えません。使える型は `string`、`int`、`long`、`float`、`double`、`bool` です",
   "langmc.file.unreadable": "このファイルまたはフォルダを読み取れません: %s",
   "langmc.file.not_utf8": "このファイルは UTF-8 ではありません。文字コードを UTF-8 にして保存してください",
-  "langmc.file.duplicate_script": "スクリプト名 `%s` は、ほかのファイルでも使われています: %s。どちらかの場所か名前を変えてください"
+  "langmc.file.duplicate_script": "スクリプト名 `%s` は、ほかのファイルでも使われています: %s。どちらかの場所か名前を変えてください",
+  "langmc.settings.invalid_json": "%s 行目の %s 文字目で、JSON の構文が正しくありません",
+  "langmc.settings.root_not_object": "設定全体を、`{` から `}` までの 1 つの JSON オブジェクトとして書いてください",
+  "langmc.settings.unknown_item": "`%s` という項目はありません。使える項目は `load`、`tick`、`permissions`、`externalCommands` です",
+  "langmc.settings.not_string_array": "`%s` には、`[\"名前\"]` のような文字列の配列を書いてください",
+  "langmc.settings.not_object": "`%s` には、`{` から `}` までの JSON オブジェクトを書いてください",
+  "langmc.settings.unknown_script": "`%s` に書かれたスクリプト `%s` は、このプロジェクトにありません",
+  "langmc.settings.invalid_permission_level": "`%s` には、0 から 4 までの整数を書いてください"
 }
