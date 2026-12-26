@@ -140,7 +140,13 @@ internal sealed interface Expression {
 
 	class Variable(override val line: Int, val name: String) : Expression
 
-	class Call(override val line: Int, val name: String, val arguments: List<Argument>) : Expression
+	/** [receiver] は、`x.format(2)` の `x` のように `.` の前に書かれた値。無ければ null。[line] は、[name] のある行。 */
+	class Call(
+		override val line: Int,
+		val name: String,
+		val arguments: List<Argument>,
+		val receiver: Expression? = null,
+	) : Expression
 
 	/** [line] は、演算子のある行。 */
 	class Unary(override val line: Int, val operator: UnaryOperator, val value: Expression) : Expression

@@ -11,6 +11,7 @@ import net.waclap.mcvm.memory.popFloat
 import net.waclap.mcvm.memory.pushDouble
 import net.waclap.mcvm.memory.pushFloat
 import net.waclap.mcvm.model.McvmInstance
+import net.waclap.mcvm.model.McvmModel
 
 /** [registerRuntime] で登録するクラス。`:` は言語の名前に使えないので、スクリプトのクラスと重ならない。 */
 internal const val RUNTIME_CLASS = "lmc:runtime"
@@ -67,7 +68,53 @@ internal fun registerRuntime(vm: Mcvm, host: CompilerHost) {
 			val divisor = it.popDouble()
 			it.pushDouble(it.popDouble() % divisor)
 		}
+		createNativeFun("floorDiv(I;I)I").setProcess {
+			val divisor = it.popInt()
+			val dividend = it.popInt()
+			if (divisor == 0) it.throwException(BuiltinExceptionKind.ARITHMETIC, DIVISION_BY_ZERO)
+			it.pushInt(dividend.floorDiv(divisor))
+		}
+		createNativeFun("floorDiv(L;L)L").setProcess {
+			val divisor = it.popLong()
+			val dividend = it.popLong()
+			if (divisor == 0L) it.throwException(BuiltinExceptionKind.ARITHMETIC, DIVISION_BY_ZERO)
+			it.pushLong(dividend.floorDiv(divisor))
+		}
+		createNativeFun("floorMod(I;I)I").setProcess {
+			val divisor = it.popInt()
+			val dividend = it.popInt()
+			if (divisor == 0) it.throwException(BuiltinExceptionKind.ARITHMETIC, DIVISION_BY_ZERO)
+			it.pushInt(dividend.mod(divisor))
+		}
+		createNativeFun("floorMod(L;L)L").setProcess {
+			val divisor = it.popLong()
+			val dividend = it.popLong()
+			if (divisor == 0L) it.throwException(BuiltinExceptionKind.ARITHMETIC, DIVISION_BY_ZERO)
+			it.pushLong(dividend.mod(divisor))
+		}
+		createNativeFun("format(F;I)T").setProcess {
+			val digits = it.popFormatDigits()
+			it.pushString(format(it.popFloat(), digits))
+		}
+		createNativeFun("format(D;I)T").setProcess {
+			val digits = it.popFormatDigits()
+			it.pushString(format(it.popDouble(), digits))
+		}
 	}
 }
 
+/** `format` の桁数を取り出す。範囲外なら例外を起こす。 */
+private fun McvmModel.popFormatDigits(): Int {
+	val digits = popInt()
+	if (digits !in 0..MAX_FORMAT_DIGITS) {
+		throwException(BuiltinExceptionKind.BASE, "format digits must be between 0 and $MAX_FORMAT_DIGITS: $digits")
+	}
+	return digits
+}
+
 private const val NEGATIVE_EXPONENT = "negative exponent"
+
+/** VM の割り算の命令と同じメッセージ。 */
+private const val DIVISION_BY_ZERO = "division by zero"
+
+private const val MAX_FORMAT_DIGITS = 100

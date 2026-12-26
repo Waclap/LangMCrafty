@@ -132,6 +132,18 @@ internal class Selection<T>(val subject: CheckedExpression, val variable: LocalV
  */
 internal class CheckedCase<T>(val values: List<CheckedExpression>?, val content: T)
 
+/** 同じ型の 2 つの数値から、同じ型の値を計算する標準関数。 */
+internal enum class NumberFunction {
+	MAX,
+	MIN,
+	FLOOR_DIV,
+	FLOOR_MOD;
+
+	/** 整数だけを計算できるか。 */
+	val isIntegerOnly: Boolean
+		get() = this == FLOOR_DIV || this == FLOOR_MOD
+}
+
 /** 検査済みの木の式。 */
 internal sealed interface CheckedExpression {
 	val line: Int
@@ -255,6 +267,25 @@ internal sealed interface CheckedExpression {
 
 	class Print(override val line: Int, val text: CheckedExpression) : CheckedExpression {
 		override val type = Type.NONE
+	}
+
+	/** [function] の計算。[left] と [right] の型は同じで、[function] で計算できる型。 */
+	class Calculate(
+		override val line: Int,
+		val function: NumberFunction,
+		val left: CheckedExpression,
+		val right: CheckedExpression,
+	) : CheckedExpression {
+		override val type = left.type
+	}
+
+	/** `float` か `double` の [value] の小数部を、`int` の [digits] 桁にした文字列。 */
+	class Format(
+		override val line: Int,
+		val value: CheckedExpression,
+		val digits: CheckedExpression,
+	) : CheckedExpression {
+		override val type = Type.STRING
 	}
 
 	/**

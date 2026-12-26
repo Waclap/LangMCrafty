@@ -698,11 +698,23 @@ private class StatementParser(
 		var operand = parsePrefixed()
 		while (true) {
 			val postfix = current
-			val operator = INCREMENTS[postfix.text] ?: return operand
-			operand = Expression.Increment(postfix.line, checkTarget(operand, postfix), operator, isPostfix = true)
-			index++
+			val operator = INCREMENTS[postfix.text]
+			if (operator != null) {
+				operand = Expression.Increment(postfix.line, checkTarget(operand, postfix), operator, isPostfix = true)
+				index++
+			} else if (isAtFormat()) {
+				val name = tokens[index + 1]
+				index += 3
+				operand = Expression.Call(name.line, name.text, parseArguments(), receiver = operand)
+			} else {
+				return operand
+			}
 		}
 	}
+
+	/** [current] から `.format(` が続くか。`.` の後のほかの関数やフィールドには、まだ対応していない。 */
+	private fun isAtFormat(): Boolean =
+		current.text == "." && tokens[index + 1].text == "format" && tokens[index + 2].text == "("
 
 	/** [INCREMENTS] を除く前置の演算子とキャストも含めて、1 つの値を読む。 */
 	private fun parsePrefixed(): Expression {

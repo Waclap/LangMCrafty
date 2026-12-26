@@ -286,6 +286,16 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 			appendExpression(expression.text, output)
 			appendCall(RUNTIME_CLASS, "print(T)")
 		}
+		is CheckedExpression.Calculate -> {
+			appendExpression(expression.left, output)
+			appendExpression(expression.right, output)
+			appendNumberFunction(expression.function, expression.type)
+		}
+		is CheckedExpression.Format -> {
+			appendExpression(expression.value, output)
+			appendExpression(expression.digits, output)
+			appendCall(RUNTIME_CLASS, "format(${expression.value.type.signature};I)T")
+		}
 		is CheckedExpression.Invalid -> error("Line ${expression.line} has a compile error")
 	}
 	if (outerLine != null) lines.mark(codeSize, outerLine)
@@ -443,6 +453,18 @@ private fun FrameImage.appendArithmetic(operator: BinaryOperator, type: Type) {
 				else -> "ushr($signature;I)$signature"
 			},
 		)
+	}
+	appendNarrow(type)
+}
+
+/** スタックの上にある、[type] の 2 つの値を、[function] の結果に置き換える。 */
+private fun FrameImage.appendNumberFunction(function: NumberFunction, type: Type) {
+	val signature = if (type == Type.LONG) "L" else "I"
+	when (function) {
+		NumberFunction.MAX -> append(type.select(I.IMAX, I.LMAX, I.FMAX, I.DMAX))
+		NumberFunction.MIN -> append(type.select(I.IMIN, I.LMIN, I.FMIN, I.DMIN))
+		NumberFunction.FLOOR_DIV -> appendCall(RUNTIME_CLASS, "floorDiv($signature;$signature)$signature")
+		NumberFunction.FLOOR_MOD -> appendCall(RUNTIME_CLASS, "floorMod($signature;$signature)$signature")
 	}
 	appendNarrow(type)
 }

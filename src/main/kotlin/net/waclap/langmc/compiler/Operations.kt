@@ -4,6 +4,7 @@
 package net.waclap.langmc.compiler
 
 import java.math.BigDecimal
+import java.math.RoundingMode
 
 /** [base] の [exponent] 乗。桁あふれは循環する。[exponent] は 0 以上。 */
 internal fun pow(base: Long, exponent: Long): Long {
@@ -29,6 +30,16 @@ internal fun toText(value: Any): String = when (value) {
 internal fun toText(value: Float): String = withoutExponent(value.toString())
 
 internal fun toText(value: Double): String = withoutExponent(value.toString())
+
+/** 小数部を [digits] 桁に四捨五入した文字にする。無限大と NaN には、桁数を適用しない。 */
+internal fun format(value: Float, digits: Int): String =
+	if (value.isFinite()) round(value.toString(), digits) else toText(value)
+
+internal fun format(value: Double, digits: Int): String =
+	if (value.isFinite()) round(value.toString(), digits) else toText(value)
+
+private fun round(decimal: String, digits: Int): String =
+	BigDecimal(decimal).setScale(digits, RoundingMode.HALF_UP).toPlainString()
 
 private fun withoutExponent(text: String): String {
 	if ('E' !in text) return text

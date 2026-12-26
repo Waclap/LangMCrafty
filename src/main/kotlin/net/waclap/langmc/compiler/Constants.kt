@@ -24,7 +24,7 @@ private fun findNonConstant(expression: CheckedExpression): CheckedExpression? =
 	is CheckedExpression.Constant, is CheckedExpression.Invalid -> null
 	is CheckedExpression.Variable, is CheckedExpression.Assign, is CheckedExpression.Call,
 	is CheckedExpression.WithTemporaries, is CheckedExpression.Run, is CheckedExpression.RunOrThrow,
-	is CheckedExpression.Print,
+	is CheckedExpression.Print, is CheckedExpression.Calculate, is CheckedExpression.Format,
 	-> expression.takeIf { it.type != Type.UNKNOWN }
 	is CheckedExpression.Unary -> findNonConstant(expression.value)
 	is CheckedExpression.Binary -> findNonConstant(expression.left) ?: findNonConstant(expression.right)
@@ -57,7 +57,8 @@ private fun evaluate(expression: CheckedExpression): Any? = when (expression) {
 	// `findNonConstant` で調べたので、間違いのある式だけが残っている。
 	is CheckedExpression.Variable, is CheckedExpression.Assign, is CheckedExpression.Call,
 	is CheckedExpression.WithTemporaries, is CheckedExpression.Run, is CheckedExpression.RunOrThrow,
-	is CheckedExpression.Print, is CheckedExpression.Invalid,
+	is CheckedExpression.Print, is CheckedExpression.Calculate, is CheckedExpression.Format,
+	is CheckedExpression.Invalid,
 	-> null
 }
 

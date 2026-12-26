@@ -1020,7 +1020,6 @@ class FunctionTest {
 			"fun f() -> int, Player:\n    return 1\nval x, y = f()\nval z = f()\n§ print(x + y + z)",
 			error(1, ErrorKind.UNSUPPORTED_SYNTAX, "Player"),
 		)
-		assertErrors("§ max(1, 2)", error(1, ErrorKind.UNSUPPORTED_SYNTAX, "max"))
 	}
 
 	@Test

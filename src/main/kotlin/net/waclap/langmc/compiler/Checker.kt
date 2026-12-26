@@ -421,19 +421,8 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	private fun checkBinary(binary: Expression.Binary): CheckedExpression {
 		val operator = binary.operator
 		// 整数だけの演算では、リテラルを相手の型に合わせない。
-		val canWiden = operator.accepts(Type.FLOAT)
-		val left: CheckedExpression
-		val right: CheckedExpression
-		val rightLiteral = binary.right.literalType
-		if (!canWiden || binary.left.literalType == null || rightLiteral != null) {
-			left = checkOperand(binary.left, rightLiteral.takeIf { canWiden })
-			right = checkOperand(binary.right, left.type.takeIf { canWiden })
-		} else {
-			// 左のリテラルの型は、右の型で決まる。
-			right = checkOperand(binary.right)
-			left = checkOperand(binary.left, right.type)
-		}
-		val operands = listOf(left, right)
+		val operands = checkOperands(binary.left, binary.right, canWiden = operator.accepts(Type.FLOAT))
+		val (left, right) = operands
 		if (operands.any { it.type == Type.UNKNOWN }) return CheckedExpression.Invalid(binary.line, operands)
 
 		// シフトでは、右側は `int` のままで、結果は左側の型になる。
@@ -451,6 +440,18 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		}
 		val convertedRight = if (operator.isShift) right else right.convertTo(type)
 		return CheckedExpression.Binary(binary.line, operator, left.convertTo(type), convertedRight)
+	}
+
+	/** 1 つの計算で使う 2 つの値を調べ、[left]、[right] の順に返す。[canWiden] なら、リテラルを相手の型に合わせて読む。 */
+	private fun checkOperands(left: Expression, right: Expression, canWiden: Boolean): List<CheckedExpression> {
+		val rightLiteral = right.literalType
+		if (!canWiden || left.literalType == null || rightLiteral != null) {
+			val checkedLeft = checkOperand(left, rightLiteral.takeIf { canWiden })
+			return listOf(checkedLeft, checkOperand(right, checkedLeft.type.takeIf { canWiden }))
+		}
+		// 左のリテラルの型は、右の型で決まる。
+		val checkedRight = checkOperand(right)
+		return listOf(checkOperand(left, checkedRight.type), checkedRight)
 	}
 
 	private fun checkConditional(conditional: Expression.Conditional, required: Type?): CheckedExpression {
@@ -591,6 +592,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 
 	private fun checkCall(call: Expression.Call): CheckedExpression {
 		val line = call.line
+		if (call.receiver != null) return checkFormat(call, call.receiver)
 		return when (call.name) {
 			in functions -> {
 				val function = functions[call.name] ?: return CheckedExpression.Invalid(line, checkUnknownArguments(call))
@@ -608,11 +610,54 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			"test" -> checkArguments(call, listOf(FunctionParameter("condition", Type.STRING))) { (condition) ->
 				checkTest(line, condition)
 			}
-			else -> {
-				val kind = if (call.name in STANDARD_FUNCTIONS) ErrorKind.UNSUPPORTED_SYNTAX else ErrorKind.UNKNOWN_FUNCTION
-				invalid(line, kind, call.name, parts = checkUnknownArguments(call))
+			"max" -> checkNumberFunction(call, NumberFunction.MAX)
+			"min" -> checkNumberFunction(call, NumberFunction.MIN)
+			"floorDiv" -> checkNumberFunction(call, NumberFunction.FLOOR_DIV)
+			"floorMod" -> checkNumberFunction(call, NumberFunction.FLOOR_MOD)
+			else -> invalid(line, ErrorKind.UNKNOWN_FUNCTION, call.name, parts = checkUnknownArguments(call))
+		}
+	}
+
+	/** 2 つの引数の型を、二項演算と同じ規則で揃える。 */
+	private fun checkNumberFunction(call: Expression.Call, function: NumberFunction): CheckedExpression {
+		val line = call.line
+		val canWiden = !function.isIntegerOnly
+		return checkArguments(
+			call,
+			listOf(FunctionParameter("a", type = null), FunctionParameter("b", type = null)),
+			checkValues = { (first, second), _ -> checkOperands(first, second, canWiden) },
+		) { operands ->
+			val (left, right) = operands
+			val type = left.type commonWith right.type
+			when {
+				operands.any { it.type == Type.UNKNOWN } -> CheckedExpression.Invalid(line, operands)
+				type == null || !type.isNumber || !canWiden && !type.isInteger -> invalid(
+					line, ErrorKind.INVALID_OPERANDS,
+					call.name, left.type.sourceName, right.type.sourceName,
+					parts = operands,
+				)
+				else -> CheckedExpression.Calculate(line, function, left.convertTo(type), right.convertTo(type))
 			}
 		}
+	}
+
+	/** [receiver] の後に書かれた `format` の呼び出しを調べる。 */
+	private fun checkFormat(call: Expression.Call, receiver: Expression): CheckedExpression {
+		val line = call.line
+		val value = checkOperand(receiver)
+		val type = value.type
+		if (type != Type.UNKNOWN && type != Type.FLOAT && type != Type.DOUBLE) {
+			report(line, ErrorKind.INVALID_OPERAND, call.name, type.sourceName)
+			return CheckedExpression.Invalid(line, listOf(value) + checkUnknownArguments(call))
+		}
+		val result = checkArguments(call, listOf(FunctionParameter("digits", Type.INT))) { (digits) ->
+			if (type == Type.UNKNOWN || digits.type == Type.UNKNOWN) {
+				CheckedExpression.Invalid(line, listOf(digits))
+			} else {
+				CheckedExpression.Format(line, value, digits)
+			}
+		}
+		return result as? CheckedExpression.Format ?: CheckedExpression.Invalid(line, listOf(value, result))
 	}
 
 	private fun checkTest(line: Int, condition: CheckedExpression): CheckedExpression {
@@ -623,10 +668,17 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		return CheckedExpression.Binary(line, BinaryOperator.NOT_EQUAL, result, zero)
 	}
 
-	/** 引数を [parameters] の型の値にして、[parameters] の順に [create] に渡す。当てはめられなければ、エラーを報告する。 */
+	/**
+	 * 引数を [parameters] の型の値にして、[parameters] の順に [create] に渡す。当てはめられなければ、エラーを報告する。
+	 *
+	 * [checkValues] は、書かれた順の引数の式と、それぞれに対応する [parameters] の要素を受け取り、式を順に調べる。
+	 */
 	private fun checkArguments(
 		call: Expression.Call,
 		parameters: List<FunctionParameter>,
+		checkValues: (List<Expression>, List<FunctionParameter>) -> List<CheckedExpression> = { expressions, targets ->
+			expressions.zip(targets) { expression, target -> checkValue(expression, target.type) }
+		},
 		create: (List<CheckedExpression>) -> CheckedExpression,
 	): CheckedExpression {
 		val line = call.line
@@ -635,10 +687,8 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 
 		// 計算する順に並べる。デフォルト値は、書かれた引数の後に計算する。
 		val values = linkedMapOf<FunctionParameter, CheckedExpression>()
-		for (argument in call.arguments) {
-			val parameter = matched.getValue(argument)
-			values[parameter] = checkValue(argument.value, parameter.type)
-		}
+		val targets = call.arguments.map(matched::getValue)
+		values += targets.zip(checkValues(call.arguments.map { it.value }, targets))
 		for (parameter in parameters) {
 			if (parameter in values || parameter.default == null) continue
 			values[parameter] = CheckedExpression.Call(line, parameter.default, emptyList())
@@ -855,6 +905,14 @@ private class AssignmentChecker(private val report: (line: Int, kind: ErrorKind,
 			is CheckedExpression.Run -> checkExpression(expression.command)
 			is CheckedExpression.RunOrThrow -> checkExpression(expression.command)
 			is CheckedExpression.Print -> checkExpression(expression.text)
+			is CheckedExpression.Calculate -> {
+				checkExpression(expression.left)
+				checkExpression(expression.right)
+			}
+			is CheckedExpression.Format -> {
+				checkExpression(expression.value)
+				checkExpression(expression.digits)
+			}
 			is CheckedExpression.Invalid -> {
 				val parts = expression.parts
 				if (parts != null) {
