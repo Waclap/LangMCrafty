@@ -78,11 +78,12 @@ internal class Parser(private val source: SourceFile) {
 		}
 	}
 
-	/** [owner] より深くインデントされた行を読み飛ばす。中の間違いは報告しない。 */
+	/** [owner] より深くインデントされた行と、閉じ括弧で始まる行を読み飛ばす。中の間違いは報告しない。 */
 	private fun skipBlock(owner: SourceLine) {
 		while (true) {
 			val line = reader.peek() ?: return
-			if (line.indent.length <= owner.indent.length) return
+			// 閉じ括弧で始まるコマンドは無いので、閉じられていない括弧がある文の続きとみなす。
+			if (line.indent.length <= owner.indent.length && line.head !in CLOSING_BRACKETS) return
 			reader.next()
 			// 続きの行は、インデントが浅くてもブロックの一部になる。
 			skipContinued(line)
@@ -99,6 +100,7 @@ internal class Parser(private val source: SourceFile) {
 	}
 
 	private companion object {
+		val CLOSING_BRACKETS = setOf(")", "]", "}")
 		val SUPPORTED_HEADS = setOf("$") + DeclarationKind.entries.map { it.keyword }
 	}
 }

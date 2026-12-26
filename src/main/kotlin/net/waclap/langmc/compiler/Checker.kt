@@ -6,7 +6,7 @@ package net.waclap.langmc.compiler
 import java.math.BigInteger
 
 /** 構文木の型と名前を調べ、検査済みの木にする。間違いは [errors] に集める。 */
-internal class Checker(private val source: SourceFile) {
+internal class Checker(private val source: SourceFile, private val host: CompilerHost) {
 	val errors = mutableListOf<CompileError>()
 
 	private val locals = Locals()
@@ -20,14 +20,29 @@ internal class Checker(private val source: SourceFile) {
 	fun check(script: List<Statement>) = CheckedBody(script.mapNotNull { checkStatement(it) }, locals)
 
 	private fun checkStatement(statement: Statement): CheckedStatement? = when (statement) {
-		is Statement.Command ->
-			CheckedStatement.Command(statement.line, checkExpression(statement.command), locals.commandText)
+		is Statement.Command -> checkCommand(statement)
 		is Statement.Evaluate -> CheckedStatement.Evaluate(statement.line, checkExpression(statement.expression))
 		is Statement.Declare -> checkDeclare(statement)
 		is Statement.InvalidDeclare -> {
 			for (name in statement.names) addUnknownVariable(name)
 			null
 		}
+	}
+
+	private fun checkCommand(statement: Statement.Command): CheckedStatement {
+		val line = statement.line
+		val command = checkExpression(statement.command)
+		if (command is CheckedExpression.Constant) {
+			host.findCommandError(toText(command.value))?.let { report(line, ErrorKind.INVALID_COMMAND, it) }
+		} else if (command is CheckedExpression.Template) {
+			val leading = command.parts.takeWhile { it is CheckedExpression.Constant }
+			val start = leading.filterIsInstance<CheckedExpression.Constant>().joinToString("") { toText(it.value) }
+			val head = start.substringBefore(' ')
+			// 直後に値が埋め込まれていれば、語の一部しか分からない。コマンドの名前に使わない文字があるときだけ調べる。
+			val isChecked = head.length < start.length || !COMMAND_NAME.matches(head)
+			if (isChecked && !host.commandExists(head)) report(line, ErrorKind.UNKNOWN_COMMAND, head)
+		}
+		return CheckedStatement.Command(line, command, locals.commandText)
 	}
 
 	private fun checkDeclare(statement: Statement.Declare): CheckedStatement? {
@@ -119,7 +134,15 @@ internal class Checker(private val source: SourceFile) {
 		if (constants.size == parts.size) {
 			return CheckedExpression.Constant(template.line, Type.STRING, constants.joinToString("") { toText(it.value) })
 		}
-		return CheckedExpression.Template(template.line, parts.map { CheckedExpression.ToText(it.line, it) })
+		if (parts.any { it.type == Type.UNKNOWN }) return CheckedExpression.Invalid(template.line)
+		val texts = parts.map { part ->
+			if (part is CheckedExpression.Constant) {
+				CheckedExpression.Constant(part.line, Type.STRING, toText(part.value))
+			} else {
+				CheckedExpression.ToText(part.line, part)
+			}
+		}
+		return CheckedExpression.Template(template.line, texts)
 	}
 
 	private fun checkNumber(literal: Expression.NumberLiteral, required: Type?): CheckedExpression {
@@ -357,5 +380,8 @@ private fun toDecimalNotation(text: String): String {
 	}
 	return "${sign}0x${hexDigits}p${unsigned.substringAfter('p', "0")}"
 }
+
+/** 行頭の語が、これに一致する文字だけなら、直後に埋め込んだ値と合わせて 1 つのコマンドの名前になりうる。 */
+private val COMMAND_NAME = Regex("[A-Za-z0-9_.:-]*")
 
 private val ZERO = Regex("""-?(?:0[xb]0+(?:p.*)?|[0.]+(?:e.*)?)""")

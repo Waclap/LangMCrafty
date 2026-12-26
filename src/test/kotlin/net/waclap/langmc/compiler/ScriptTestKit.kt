@@ -52,8 +52,13 @@ val COMMAND_FAILURES = mapOf(
  * - `invalid`: 構文の間違いか権限の不足で、実行できない。
  * - `crash`: コマンドの失敗ではない例外が起きる。
  * - ほかの語: 結果は 1。
+ *
+ * コンパイル時のコマンドの検査は、[commandExists] と [findCommandError] で決める。省略すると、すべて正しいとみなす。
  */
-class ScriptTestKit {
+class ScriptTestKit(
+	commandExists: (name: String) -> Boolean = { true },
+	findCommandError: (command: String) -> String? = { null },
+) {
 	val commands = mutableListOf<String>()
 	val printed = mutableListOf<String>()
 	val warnings = mutableListOf<Warning>()
@@ -75,8 +80,8 @@ class ScriptTestKit {
 	val compiler = Compiler(
 		vm,
 		CompilerHost(
-			commandExists = { true },
-			findCommandError = { null },
+			commandExists,
+			findCommandError,
 			print = { printed += it },
 			warn = { path, line, message -> warnings += Warning(path, line, message) },
 		),

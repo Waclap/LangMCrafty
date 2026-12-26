@@ -33,5 +33,7 @@
   "langmc.error.constant_assignment": "`%s` は `const` で宣言されているため、代入できません。値を変える場合は `var` で宣言してください",
   "langmc.error.not_constant": "`const` の値を、コンパイル時に決められません。変数、関数の呼び出し、代入は使えません",
   "langmc.error.division_by_zero": "`const` の値の計算で、整数を 0 で割っています",
-  "langmc.error.negative_exponent": "`const` の値の計算で、整数の指数が負になっています。`float` か `double` で計算してください"
+  "langmc.error.negative_exponent": "`const` の値の計算で、整数の指数が負になっています。`float` か `double` で計算してください",
+  "langmc.error.invalid_command": "このコマンドは実行できません: %s",
+  "langmc.error.unknown_command": "`%s` というコマンドはありません。関数の呼び出しなどの式を実行する場合は、行頭に `$` と空白を付けてください"
 }

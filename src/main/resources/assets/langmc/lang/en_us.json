@@ -33,5 +33,7 @@
   "langmc.error.constant_assignment": "`%s` is declared with `const`, so it cannot be reassigned. Declare it with `var` to change its value",
   "langmc.error.not_constant": "The value of this `const` cannot be decided at compile time. Variables, function calls, and assignments cannot be used in it",
   "langmc.error.division_by_zero": "The value of this `const` divides an integer by 0",
-  "langmc.error.negative_exponent": "The value of this `const` raises an integer to a negative power. Use `float` or `double` to calculate it"
+  "langmc.error.negative_exponent": "The value of this `const` raises an integer to a negative power. Use `float` or `double` to calculate it",
+  "langmc.error.invalid_command": "This command cannot be executed: %s",
+  "langmc.error.unknown_command": "There is no command `%s`. To run the line as an expression, such as a function call, start it with `$` and a space"
 }

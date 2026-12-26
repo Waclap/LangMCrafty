@@ -311,6 +311,146 @@ class CommandTest {
 		compileErrors("say §{ \\\n §x \\"),
 	)
 
+	@Test
+	fun `固定の行と定数だけを埋め込んだ行は、展開した全体を検査する`() {
+		assertChecks(
+			"""
+			const HEAD = "say"
+			const COUNT = 3
+			say a
+			*return 1
+			* say \§x
+			§HEAD §COUNT §{"<§{COUNT}>"} §{1.0}
+			say a \
+			  §COUNT \
+			  b
+			*
+			""",
+			"command: say a", "command: return 1", "command: say §x", "command: say 3 <3> 1.0", "command: say a 3 b",
+			"command: ",
+		)
+	}
+
+	@Test
+	fun `定数以外を埋め込んだ行は、行頭の語だけを検査する`() {
+		assertChecks(
+			"""
+			const HEAD = "say"
+			const ARGUMENT = "ab c"
+			const ONE = 1
+			val x = 1
+			say §x
+			*return §x
+			say \
+			  §{x + 1}
+			minecraft:say a §x
+			say §{ONE + 1}
+			explode(§x)
+			explode(§x, 1)
+			a\§§x b
+			say,§x
+			あ§x
+			§HEAD §x
+			mc:§HEAD §x
+			x§ARGUMENT§x
+			""",
+			"head: say", "head: return", "head: say", "head: minecraft:say", "head: say", "head: explode(",
+			"head: explode(", "head: a§", "head: say,", "head: あ", "head: say", "head: mc:say", "head: xab",
+		)
+	}
+
+	@Test
+	fun `行頭の語に値を埋め込んだ行は検査しない`() = assertChecks(
+		"""
+		const PREFIX = "mc"
+		val x = 1
+		§x foo
+		§{x} foo
+		§{PREFIX + "a"} foo
+		*§x
+		say§x foo
+		a_B-1.c:§x[ foo
+		§PREFIX:§x foo
+		""",
+	)
+
+	@Test
+	fun `実行できない固定のコマンドを、受け取ったメッセージのまま最初の行のエラーにする`() {
+		val errors = compileErrorsWithHost(
+			"const NAME = \"foo\"\nsay a\nfoo 1\n§NAME \\\n  2 \\\n  3\nsay b\n*\n  * \nexplode(1)",
+		)
+
+		assertEquals(
+			listOf(
+				error(ErrorKind.INVALID_COMMAND, "bad %s §1: foo 1").copy(line = 3),
+				error(ErrorKind.INVALID_COMMAND, "bad %s §1: foo 2 3").copy(line = 4),
+				error(ErrorKind.INVALID_COMMAND, "bad %s §1: ").copy(line = 8),
+				error(ErrorKind.INCONSISTENT_INDENT, "0", "2").copy(line = 9),
+				error(ErrorKind.INVALID_COMMAND, "bad %s §1: ").copy(line = 9),
+				error(ErrorKind.INVALID_COMMAND, "bad %s §1: explode(1)").copy(line = 10),
+			).map { it.copy(args = it.args.map { arg -> arg.withDollars() }) },
+			errors,
+		)
+	}
+
+	@Test
+	fun `存在しない行頭の語を、最初の行のエラーにする`() = assertEquals(
+		listOf(
+			error(ErrorKind.UNKNOWN_COMMAND, "explode(").copy(line = 2),
+			error(ErrorKind.UNKNOWN_COMMAND, "foo").copy(line = 3),
+			error(ErrorKind.UNKNOWN_COMMAND, "say\t").copy(line = 6),
+		),
+		compileErrorsWithHost("val x = 1\nexplode(§x)\nfoo \\\n  §x\nsay §x\nsay\t§x\n§x foo"),
+	)
+
+	@Test
+	fun `埋め込みに間違いがある行には、コマンドのエラーを追加しない`() {
+		assertEquals(
+			listOf(
+				error(ErrorKind.UNKNOWN_VARIABLE, "a").copy(line = 1),
+				error(ErrorKind.UNKNOWN_VARIABLE, "a").copy(line = 2),
+				error(ErrorKind.UNKNOWN_VARIABLE, "a").copy(line = 3),
+				error(ErrorKind.UNEXPECTED_TOKEN, "2").copy(line = 4),
+				error(ErrorKind.DIVISION_BY_ZERO).copy(line = 5),
+				error(ErrorKind.MISSING_CONTINUATION).copy(line = 7),
+			),
+			compileErrorsWithHost(
+				"foo §a\nexplode(§a)\nfoo §{\"<§a>\"}\nfoo §{1 2}\nconst B = 1 / 0\nfoo §B §{\"§B\"}\nfoo \\",
+			),
+		)
+	}
+
+	@Test
+	fun `閉じられていない括弧の後の、閉じ括弧で始まる行を、コマンドとして検査しない`() {
+		val unclosed = error(ErrorKind.UNCLOSED_BRACKET, "(")
+		for (source in listOf("§ (1\n]", "§ print(\n    1,\n    2\n]", "§ print(\n    :[1\n)", "val a = (1\n} \\\n b")) {
+			val bracket = if (":[" in source) error(ErrorKind.UNCLOSED_BRACKET, "[").copy(line = 2) else unclosed
+			val nextLine = source.lines().size + 1
+			assertEquals(
+				listOf(bracket, error(ErrorKind.INVALID_COMMAND, "bad %s §1: foo".withDollars()).copy(line = nextLine)),
+				compileErrorsWithHost("$source\nfoo"),
+				source,
+			)
+		}
+	}
+
+	/** [source] をコンパイルし、`CompilerHost` の 2 つの関数が、[expected] の順と値で呼ばれることを確かめる。 */
+	private fun assertChecks(source: String, vararg expected: String) {
+		val checks = mutableListOf<String>()
+		val kit = ScriptTestKit(
+			commandExists = { checks += "head: $it"; true },
+			findCommandError = { checks += "command: $it"; null },
+		)
+		kit.load(source.trimIndent().withDollars())
+		assertEquals(expected.map { it.withDollars() }, checks)
+	}
+
+	/** `say` のほかのコマンドが無いときの、[source] のエラー。 */
+	private fun compileErrorsWithHost(source: String): List<CompileError> = ScriptTestKit(
+		commandExists = { it == "say" },
+		findCommandError = { command -> "bad %s \$1: $command".takeIf { command.substringBefore(' ') != "say" } },
+	).compileErrors(source.withDollars())
+
 	/** 同じ埋め込みを、コマンド行、1 行の文字列、複数行の文字列に書き、同じエラーが 1 件ずつになることを確かめる。 */
 	private fun assertEmbeddingErrors(vararg expected: Pair<String, CompileError>) {
 		val formats = listOf("say %s", "§ print(\"%s\")", "§ print(\"\"\"%s\"\"\")")

@@ -19,7 +19,7 @@ class SourceFile(val className: String, val path: String, val text: String)
  * コンパイルと実行に必要で、Minecraft が無いとできない処理。
  *
  * @property commandExists 行頭の語が、コマンドとして存在するか。
- * @property findCommandError 固定のコマンドの構文と権限を調べ、間違いの内容を返す。正しければ null。
+ * @property findCommandError 固定のコマンドの構文と権限を調べ、間違いの内容を返す。正しければ null。空のコマンドも渡す。
  * @property print `print` の出力先。
  * @property warn 実行時の警告の出力先。
  */
@@ -66,7 +66,9 @@ enum class ErrorKind {
 	CONSTANT_ASSIGNMENT,
 	NOT_CONSTANT,
 	DIVISION_BY_ZERO,
-	NEGATIVE_EXPONENT;
+	NEGATIVE_EXPONENT,
+	INVALID_COMMAND,
+	UNKNOWN_COMMAND;
 
 	val translationKey: String = "langmc.error.${name.lowercase()}"
 }
@@ -89,7 +91,7 @@ sealed interface CompileResult {
 data class ScriptError(val kind: String, val message: String?, val path: String?, val line: Int?)
 
 /** `.lmc` のファイルをコンパイルし、確定前の [vm] に登録する。1 つの [vm] に対して 1 つだけ作る。 */
-class Compiler(private val vm: Mcvm, host: CompilerHost) {
+class Compiler(private val vm: Mcvm, private val host: CompilerHost) {
 	/** 登録した関数ごとの、行番号の対応表。 */
 	private val lineTables = mutableMapOf<McvmFunction, LineTable>()
 
@@ -105,7 +107,7 @@ class Compiler(private val vm: Mcvm, host: CompilerHost) {
 	fun compile(source: SourceFile): CompileResult {
 		val parser = Parser(source)
 		val script = parser.parse()
-		val checker = Checker(source)
+		val checker = Checker(source, host)
 		val checkedScript = checker.check(script)
 		val errors = (parser.errors + checker.errors).sortedBy { it.line }
 		if (errors.isNotEmpty()) return CompileResult.Failure(errors)
