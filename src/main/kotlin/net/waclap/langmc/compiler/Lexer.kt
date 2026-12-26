@@ -22,8 +22,7 @@ internal sealed interface Token {
 		val isDecimal: Boolean,
 	) : Token
 
-	/** [value] は、エスケープを変換した後の内容。 */
-	class StringLiteral(override val line: Int, override val text: String, val value: String) : Token
+	class StringLiteral(override val line: Int, override val text: String, val parts: List<TextPart>) : Token
 
 	class CharLiteral(override val line: Int, override val text: String, val value: Char) : Token
 
@@ -32,6 +31,51 @@ internal sealed interface Token {
 	/** 文の終わり。 */
 	class End(override val line: Int) : Token {
 		override val text = ""
+	}
+}
+
+/** 文字列かコマンド行の一部。 */
+internal sealed interface TextPart {
+	/** [value] は、エスケープを変換した後の文字。 */
+	class Literal(val value: String) : TextPart
+
+	/** `$名前`。名前に使えない語のこともある。 */
+	class Name(val name: Token.Name) : TextPart
+
+	/** `${式}`。[tokens] は `${` より後の部分で、最後の要素は `}`。 */
+	class Embedded(val tokens: List<Token>) : TextPart
+}
+
+/** 続いている文字を 1 つの [TextPart.Literal] にまとめながら、[TextPart] の並びを作る。 */
+private class TextBuilder {
+	private val parts = mutableListOf<TextPart>()
+	private val literal = StringBuilder()
+
+	operator fun plusAssign(text: String) {
+		literal.append(text)
+	}
+
+	operator fun plusAssign(char: Char) {
+		literal.append(char)
+	}
+
+	operator fun plusAssign(part: TextPart) {
+		if (part is TextPart.Literal) {
+			this += part.value
+		} else {
+			flush()
+			parts += part
+		}
+	}
+
+	fun build(): List<TextPart> {
+		flush()
+		return parts
+	}
+
+	private fun flush() {
+		if (literal.isNotEmpty()) parts += TextPart.Literal(literal.toString())
+		literal.clear()
 	}
 }
 
@@ -44,12 +88,20 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 	private val text: String
 		get() = line.source
 
-	/** [tokenize] で見つかった最初の間違い。 */
+	/** [tokenize] か [readCommand] で見つかった最初の間違い。 */
 	var error: SyntaxException? = null
 		private set
 
 	/** まだ閉じられていない括弧。 */
 	private val openBrackets = mutableListOf<OpenBracket>()
+
+	private var isInEmbedding = false
+
+	/** 埋め込みを閉じる `}` を、この位置より前で探す。`\` でつないだコマンド行では、元の行の終わり。 */
+	private var embeddingLimit = Int.MAX_VALUE
+
+	/** 閉じられていない `${` があった行。この行の後の `${` は、文字として読む。 */
+	private var unclosedLine: SourceLine? = null
 
 	private class OpenBracket(val token: Token) {
 		/** 次の行に進む前の、最後の行。まだ進んでいなければ null。 */
@@ -71,9 +123,7 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 			when {
 				// 行末の空白は、トークンとして読まない。
 				index >= line.indent.length + line.text.length -> isReading = continueToNextLine()
-				text[index].isSpaceOrTab -> index++
-				text.startsWith("//", index) -> index = text.length
-				text.startsWith("/*", index) -> skipBlockComment()
+				skipSpaceOrComment() -> {}
 				else -> {
 					val token = readToken()
 					tokens += token
@@ -82,6 +132,47 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 			}
 		}
 		return tokens + Token.End(line.number)
+	}
+
+	/**
+	 * [index] から始まるコマンド行を、`\` でつながる続きの行も含めて読む。
+	 *
+	 * 間違いがあっても、続きの行をすべて読み進める。
+	 */
+	fun readCommand(): List<TextPart> {
+		val firstLine = line.number
+		val lines = reader.readContinued(text.substring(index).trim())
+		if (lines.last().endsWith('\\')) {
+			report(firstLine + lines.lastIndex, ErrorKind.MISSING_CONTINUATION)
+			return emptyList()
+		}
+
+		val contents = lines.map { it.removeSuffix("\\") }
+		val command = contents.joinToString("").trimEnd()
+		// つないだ後の、元の行ごとの終わりの位置。
+		val ends = contents.runningFold(0) { end, content -> end + content.length }.drop(1)
+		var offset = 0
+		line = SourceLine(firstLine, command)
+		index = 0
+
+		val builder = TextBuilder()
+		while (index < command.length) {
+			when {
+				command.startsWith("\\$", index) -> {
+					builder += '$'
+					index += 2
+				}
+				command[index] == '$' -> {
+					// `$` の直後で行が分かれているときは、次の行に書かれた埋め込みとして扱う。
+					while (offset < ends.lastIndex && ends[offset] <= index + 1) offset++
+					if (line.number != firstLine + offset) line = SourceLine(firstLine + offset, command)
+					embeddingLimit = ends[offset]
+					builder += readDollar()
+				}
+				else -> builder += command[index++]
+			}
+		}
+		return builder.build()
 	}
 
 	/** 文が次の行に続いていれば、その行に進んで true を返す。 */
@@ -131,6 +222,17 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 		report(bracket.token.line, ErrorKind.UNCLOSED_BRACKET, bracket.token.text)
 	}
 
+	/** [index] に空白かコメントがあれば、読み飛ばして true を返す。 */
+	private fun skipSpaceOrComment(): Boolean {
+		when {
+			text[index].isSpaceOrTab -> index++
+			text.startsWith("//", index) -> index = text.length
+			text.startsWith("/*", index) -> skipBlockComment()
+			else -> return false
+		}
+		return true
+	}
+
 	private fun skipBlockComment() {
 		val firstLine = line.number
 		index += 2
@@ -141,15 +243,19 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 				return
 			}
 
-			val next = reader.nextRaw()
-			if (next == null) {
+			if (!moveToNextRawLine()) {
 				report(firstLine, ErrorKind.UNCLOSED_COMMENT)
-				index = text.length
 				return
 			}
-			line = next
-			index = 0
 		}
+	}
+
+	/** コメントか文字列の途中で、次の行に進む。続きの行が無いときと、`${}` の中では、行の終わりに進んで false を返す。 */
+	private fun moveToNextRawLine(): Boolean {
+		val next = if (isInEmbedding) null else reader.nextRaw()
+		line = next ?: line
+		index = if (next == null) text.length else 0
+		return next != null
 	}
 
 	private fun readToken(): Token {
@@ -180,102 +286,166 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 
 	private fun readString(): Token.StringLiteral {
 		val start = index++
-		val content = readUntil("\"")
-		if (content == null) report(line.number, ErrorKind.UNCLOSED_QUOTE, "\"")
-		val value = unescape(content.orEmpty(), line.number, canEmbed = true)
-		return Token.StringLiteral(line.number, text.substring(start, index), value)
+		val previousError = error
+		val builder = TextBuilder()
+		if (!readText("\"", builder)) reportUnclosedQuote(line.number, "\"", previousError)
+		return Token.StringLiteral(line.number, text.substring(start, index), builder.build())
 	}
+
+	/** `"""` の文字列の 1 行。[indent] は、行頭のスペースとタブ。 */
+	private class StringLine(val number: Int, val indent: String, val parts: List<TextPart>)
 
 	private fun readMultilineString(): Token.StringLiteral {
 		val firstLine = line.number
+		val previousError = error
 		index += MULTILINE_QUOTE.length
-		val contents = mutableListOf<String>()
+		val lines = mutableListOf<StringLine>()
 		while (true) {
 			val start = index
-			val content = readUntil(MULTILINE_QUOTE)
-			contents += content ?: text.substring(start)
-			if (content != null) break
+			while (index < text.length && text[index].isSpaceOrTab) index++
+			val indent = text.substring(start, index)
+			val builder = TextBuilder()
+			val isClosed = readText(MULTILINE_QUOTE, builder)
+			lines += StringLine(line.number, indent, builder.build())
+			if (isClosed) break
 
-			val next = reader.nextRaw()
-			if (next == null) {
-				report(firstLine, ErrorKind.UNCLOSED_QUOTE, MULTILINE_QUOTE)
+			if (!moveToNextRawLine()) {
+				reportUnclosedQuote(firstLine, MULTILINE_QUOTE, previousError)
 				break
 			}
-			line = next
-			index = 0
 		}
-		return Token.StringLiteral(firstLine, MULTILINE_QUOTE, joinLines(firstLine, contents))
+		return Token.StringLiteral(firstLine, MULTILINE_QUOTE, joinLines(lines))
 	}
 
-	/** `"""` の中の各行 [contents] から字下げを取り除き、エスケープを変換して、1 つの文字列にする。 */
-	private fun joinLines(firstLine: Int, contents: List<String>): String {
-		val last = contents.lastIndex
+	/** `"""` の中の各行 [lines] から字下げを取り除き、つなげる。 */
+	private fun joinLines(lines: List<StringLine>): List<TextPart> {
+		val first = lines.first()
+		val last = lines.last()
 		// 閉じる `"""` の前が空白だけなら、その空白を基準の字下げにする。
-		val indent = contents.last().takeIf { last > 0 && it.isBlankLine }
-		return contents.mapIndexedNotNull { offset, content ->
-			val number = firstLine + offset
+		val margin = last.indent.takeIf { last !== first && last.parts.isEmpty() }
+		val contents = lines.toMutableList()
+		if (margin != null) contents.removeLast()
+		if (last !== first && first.indent.isEmpty() && first.parts.isEmpty()) contents.removeFirst()
+
+		val builder = TextBuilder()
+		for ((index, content) in contents.withIndex()) {
+			if (index > 0) builder += '\n'
 			when {
-				last > 0 && offset == 0 && content.isEmpty() -> null
-				indent == null -> content
-				offset == last -> null
-				content.isBlankLine -> ""
+				margin == null -> builder += content.indent
+				content.parts.isEmpty() -> {}
 				// 開始の `"""` と同じ行には、字下げが無い。
-				offset == 0 -> content
+				content === first -> builder += content.indent
 				else -> {
-					if (!content.startsWith(indent)) report(number, ErrorKind.STRING_INDENT_MISMATCH)
-					content.removePrefix(indent)
+					if (!content.indent.startsWith(margin)) report(content.number, ErrorKind.STRING_INDENT_MISMATCH)
+					builder += content.indent.removePrefix(margin)
 				}
-			}?.let { unescape(it, number, canEmbed = true) }
-		}.joinToString("\n")
+			}
+			for (part in content.parts) builder += part
+		}
+		return builder.build()
 	}
 
 	private fun readChar(): Token.CharLiteral {
 		val start = index++
-		val content = readUntil("'")
-		if (content == null) report(line.number, ErrorKind.UNCLOSED_QUOTE, "'")
+		val previousError = error
+		val builder = TextBuilder()
+		if (!readText("'", builder)) reportUnclosedQuote(line.number, "'", previousError)
 		val literal = text.substring(start, index)
-		val value = unescape(content.orEmpty(), line.number, canEmbed = false).singleOrNull()
+		val value = (builder.build().singleOrNull() as? TextPart.Literal)?.value?.singleOrNull()
 		if (value == null) report(line.number, ErrorKind.INVALID_CHAR, literal)
 		return Token.CharLiteral(line.number, literal, value ?: ' ')
 	}
 
-	/** [quote] の前までを返し、[quote] の次に進む。この行に [quote] が無ければ、行の終わりに進んで null を返す。 */
-	private fun readUntil(quote: String): String? {
-		val start = index
+	/** この行を [quote] の次まで読み、内容を [builder] に加える。[quote] が無ければ、行の終わりまで読んで false を返す。 */
+	private fun readText(quote: String, builder: TextBuilder): Boolean {
 		while (index < text.length) {
+			val char = text[index]
 			when {
-				text[index] == '\\' -> index += 2
+				char == '\\' -> readEscape()?.let { builder += it }
 				text.startsWith(quote, index) -> {
 					// `"""` の直前の `"` は文字として扱うので、`"` が 4 つ以上続くときは最後の 3 つで閉じる。
-					while (quote == MULTILINE_QUOTE && text.startsWith(quote, index + 1)) index++
+					while (quote == MULTILINE_QUOTE && text.startsWith(quote, index + 1)) builder += text[index++]
 					index += quote.length
-					return text.substring(start, index - quote.length)
+					return true
 				}
-				else -> index++
+				char == '$' && quote != "'" -> builder += readDollar()
+				else -> {
+					builder += char
+					index++
+				}
 			}
 		}
-		index = text.length
+		return false
+	}
+
+	/** [index] の `\` から始まるエスケープを読み、対応する文字を返す。正しくなければ null。 */
+	private fun readEscape(): Char? {
+		index++
+		val escape = UNICODE_ESCAPE.matchAt(text, index)?.value ?: text.characterAt(index)
+		index += escape.length
+		val char = if (escape.length == 5) escape.drop(1).toInt(16).toChar() else ESCAPES[escape]
+		if (char == null) report(line.number, ErrorKind.INVALID_ESCAPE, "\\$escape")
+		return char
+	}
+
+	/** [index] の `$` から始まる埋め込みを読む。埋め込みでなければ、`$` を文字として読む。 */
+	private fun readDollar(): TextPart {
+		index++
+		val name = text.nameAt(index)
+		if (name.isNotEmpty() && name.first() !in '0'..'9') {
+			index += name.length
+			return TextPart.Name(Token.Name(line.number, name))
+		}
+		if (text.getOrNull(index) != '{' || line === unclosedLine) return TextPart.Literal("$")
+
+		val start = ++index
+		val previousError = error
+		val wasInEmbedding = isInEmbedding
+		isInEmbedding = true
+		val tokens = readEmbeddedTokens()
+		isInEmbedding = wasInEmbedding
+		if (tokens != null) {
+			if (tokens.size == 1) report(line.number, ErrorKind.EMPTY_EMBEDDING)
+			return TextPart.Embedded(tokens)
+		}
+
+		// 閉じる `}` を探す間に、文字列の終わりまで読んでいるかもしれないので、`${` の次から文字として読み直す。
+		error = previousError
+		report(line.number, ErrorKind.UNCLOSED_EMBEDDING)
+		unclosedLine = line
+		index = start
+		return TextPart.Literal("\${")
+	}
+
+	/** `${` の次から、対応する `}` までを読む。同じ行に `}` が無ければ null。 */
+	private fun readEmbeddedTokens(): List<Token>? {
+		val tokens = mutableListOf<Token>()
+		val brackets = mutableListOf<Token>()
+		while (index < minOf(text.length, embeddingLimit)) {
+			if (skipSpaceOrComment()) continue
+
+			val token = readToken()
+			tokens += token
+			if (token !is Token.Symbol) continue
+			if (token.text in BRACKETS) brackets += token
+			if (token.text !in BRACKETS.values) continue
+
+			val bracket = brackets.removeLastOrNull()
+			if (bracket == null) {
+				// ほかの余分な閉じ括弧は、Parser がエラーにする。
+				if (token.text == "}") return tokens
+			} else if (BRACKETS[bracket.text] != token.text) {
+				report(bracket.line, ErrorKind.UNCLOSED_BRACKET, bracket.text)
+				return tokens
+			}
+		}
 		return null
 	}
 
-	/** [content] のエスケープを変換する。[canEmbed] が true なら、値の埋め込みをエラーにする。 */
-	private fun unescape(content: String, number: Int, canEmbed: Boolean): String = buildString {
-		var position = 0
-		while (position < content.length) {
-			val embedding = if (canEmbed) EMBEDDING.matchAt(content, position) else null
-			if (embedding != null) report(number, ErrorKind.UNSUPPORTED_SYNTAX, embedding.value)
-
-			val char = content[position++]
-			if (char != '\\') {
-				append(char)
-				continue
-			}
-
-			val escape = UNICODE_ESCAPE.matchAt(content, position)?.value ?: content.characterAt(position)
-			position += escape.length
-			val unescaped = if (escape.length == 5) escape.drop(1).toInt(16).toChar() else ESCAPES[escape]
-			if (unescaped == null) report(number, ErrorKind.INVALID_ESCAPE, "\\$escape") else append(unescaped)
-		}
+	/** [quote] が閉じられていないことを報告する。中の間違いは取り消し、[previousError] より後の最初の間違いとする。 */
+	private fun reportUnclosedQuote(line: Int, quote: String, previousError: SyntaxException?) {
+		error = previousError
+		report(line, ErrorKind.UNCLOSED_QUOTE, quote)
 	}
 
 	private fun report(line: Int, kind: ErrorKind, vararg args: String) {
@@ -283,9 +453,6 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 	}
 
 	private companion object {
-		/** `$名前` か、`${式}` の始まり。 */
-		val EMBEDDING = Regex("""\$(?:\{|[A-Za-z_][A-Za-z0-9_]*)""")
-
 		/** 2 文字以上の演算子。長いものを先に調べる。 */
 		val OPERATOR = Regex("""(?:>>>|>>|<<|\*\*|[-+*/%&|^])=|>>>|>>|<<|\*\*|[=!]==?|[<>]=|&&|\|\||\+\+|--""")
 
@@ -303,9 +470,6 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 		val UNICODE_ESCAPE = Regex("u[0-9a-fA-F]{0,4}")
 	}
 }
-
-private val String.isBlankLine: Boolean
-	get() = all { it.isSpaceOrTab }
 
 private fun String.nameAt(start: Int): String {
 	var end = start

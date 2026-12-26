@@ -44,20 +44,20 @@ internal class Parser(private val source: SourceFile) {
 	}
 
 	private fun parseLine(line: SourceLine): Statement? = when {
-		line.head == "*" -> parseCommand(line.number, line.text.drop(1).trimStart())
+		line.head == "*" -> parseCommand(line, line.indent.length + line.head.length)
 		line.isCode -> parseCode(line)
-		else -> parseCommand(line.number, line.text)
+		else -> parseCommand(line, line.indent.length)
 	}
 
 	private fun parseCode(line: SourceLine): Statement? {
 		val lexer = Lexer(reader, line, line.indent.length + line.head.length)
-		val parser = StatementParser(line, lexer.tokenize())
+		val parser = StatementParser(lexer.tokenize())
 		return try {
 			if (line.head !in SUPPORTED_HEADS) {
 				throw SyntaxException(line.number, ErrorKind.UNSUPPORTED_LINE, line.head)
 			}
 			lexer.error?.let { throw it }
-			parser.parse()
+			parser.parseStatement(line)
 		} catch (e: SyntaxException) {
 			report(e.line, e.kind, *e.args)
 			skipBlock(line)
@@ -65,22 +65,17 @@ internal class Parser(private val source: SourceFile) {
 		}
 	}
 
-	private fun parseCommand(number: Int, text: String): Statement? {
-		val parts = reader.readContinued(text)
-		if (parts.last().endsWith('\\')) {
-			report(number + parts.lastIndex, ErrorKind.MISSING_CONTINUATION)
-			return null
+	/** [line] の [start] 文字目から始まるコマンドを読む。 */
+	private fun parseCommand(line: SourceLine, start: Int): Statement? {
+		val lexer = Lexer(reader, line, start)
+		val parts = lexer.readCommand()
+		return try {
+			lexer.error?.let { throw it }
+			Statement.Command(line.number, parseText(line.number, parts))
+		} catch (e: SyntaxException) {
+			report(e.line, e.kind, *e.args)
+			null
 		}
-
-		val command = parts.joinToString("") { it.removeSuffix("\\") }.trimEnd()
-		val embedding = EMBEDDING.find(command) ?: return Statement.Command(number, command)
-		var end = 0
-		val part = parts.indexOfFirst {
-			end += it.removeSuffix("\\").length
-			embedding.range.first < end
-		}
-		report(number + part, ErrorKind.UNSUPPORTED_EMBEDDING)
-		return null
 	}
 
 	/** [owner] より深くインデントされた行を読み飛ばす。中の間違いは報告しない。 */
@@ -104,26 +99,57 @@ internal class Parser(private val source: SourceFile) {
 	}
 
 	private companion object {
-		/** `$名前`、`${式}`、`\$` のどれか。 */
-		val EMBEDDING = Regex("""\$[A-Za-z_{]|\\\$""")
-
 		val DECLARATION_HEADS = setOf("val", "var", "const")
 
 		val SUPPORTED_HEADS = setOf("$", "val", "var")
 	}
 }
 
-/** コードの行 [line] の文を構文木にする。[tokens] は、行頭の語より後の部分。間違いは [SyntaxException] で伝える。 */
-private class StatementParser(private val line: SourceLine, private val tokens: List<Token>) {
+/** 文字列かコマンド行の内容 [parts] を、1 つの式にする。 */
+private fun parseText(line: Int, parts: List<TextPart>): Expression {
+	val expressions = parts.map { part ->
+		when (part) {
+			is TextPart.Literal -> Expression.StringLiteral(line, part.value)
+			is TextPart.Name -> {
+				checkName(part.name)
+				Expression.Variable(part.name.line, part.name.text)
+			}
+			is TextPart.Embedded -> StatementParser(part.tokens).parseEmbedded()
+		}
+	}
+	return when {
+		parts.isEmpty() -> Expression.StringLiteral(line, "")
+		parts.all { it is TextPart.Literal } -> expressions.single()
+		else -> Expression.Template(line, expressions)
+	}
+}
+
+private fun checkName(name: Token.Name) {
+	if (name.text in INVALID_NAMES) throw SyntaxException(name.line, ErrorKind.INVALID_NAME, name.text)
+}
+
+/** 変数と関数の名前に使えない語。 */
+private val INVALID_NAMES = setOf(
+	"_", "if", "else", "elif", "when", "case", "while", "for", "continue", "break", "return", "try", "catch",
+	"finally", "throw", "pass", "package", "import", "const", "val", "var", "fun", "class", "struct", "enum",
+	"interface", "constructor", "new", "this", "super", "instance", "is", "in", "true", "false", "null", "bool",
+	"char", "byte", "short", "int", "long", "float", "double", "string",
+)
+
+/** 1 つの文か式を構文木にする。[tokens] は、文では行頭の語より後の部分。間違いは [SyntaxException] で伝える。 */
+private class StatementParser(private val tokens: List<Token>) {
 	private var index = 0
 	private val current: Token
 		get() = tokens[index]
 
-	fun parse(): Statement {
-		val statement = if (line.head == "$") Statement.Evaluate(line.number, parseExpression()) else parseDeclare()
+	fun parseStatement(line: SourceLine): Statement {
+		val statement = if (line.head == "$") Statement.Evaluate(line.number, parseExpression()) else parseDeclare(line)
 		if (current !is Token.End) fail()
 		return statement
 	}
+
+	/** `${` の次から `}` までを読む。 */
+	fun parseEmbedded(): Expression = parseExpression().also { expect("}") }
 
 	/** 宣言の途中に間違いがあっても読み取れる、変数の名前。 */
 	fun declaredNames(): List<String> = tokens
@@ -131,7 +157,7 @@ private class StatementParser(private val line: SourceLine, private val tokens: 
 		.filter { it is Token.Name && it.text !in INVALID_NAMES }
 		.map { it.text }
 
-	private fun parseDeclare(): Statement {
+	private fun parseDeclare(line: SourceLine): Statement {
 		val name = current
 		if (name !is Token.Name) {
 			// クラスの分解。
@@ -163,10 +189,6 @@ private class StatementParser(private val line: SourceLine, private val tokens: 
 		}
 		index++
 		return type
-	}
-
-	private fun checkName(name: Token.Name) {
-		if (name.text in INVALID_NAMES) throw SyntaxException(name.line, ErrorKind.INVALID_NAME, name.text)
 	}
 
 	/** 優先順位が [weakestRank] かそれより強い演算子だけを、1 つの式として読む。 */
@@ -231,7 +253,7 @@ private class StatementParser(private val line: SourceLine, private val tokens: 
 			}
 			token is Token.StringLiteral -> {
 				index++
-				Expression.StringLiteral(token.line, token.value)
+				parseText(token.line, token.parts)
 			}
 			token is Token.CharLiteral -> {
 				index++
@@ -361,13 +383,5 @@ private class StatementParser(private val line: SourceLine, private val tokens: 
 
 		/** まだ対応していない式を始める語。 */
 		val UNSUPPORTED_KEYWORDS = setOf("if", "when", "new", "this", "super", "instance", "null")
-
-		/** 変数と関数の名前に使えない語。 */
-		val INVALID_NAMES = setOf(
-			"_", "if", "else", "elif", "when", "case", "while", "for", "continue", "break", "return", "try", "catch",
-			"finally", "throw", "pass", "package", "import", "const", "val", "var", "fun", "class", "struct", "enum",
-			"interface", "constructor", "new", "this", "super", "instance", "is", "in", "true", "false", "null", "bool",
-			"char", "byte", "short", "int", "long", "float", "double", "string",
-		)
 	}
 }

@@ -61,9 +61,6 @@ class ErrorReportTest {
 			"\$ count === 1" to ErrorKind.UNSUPPORTED_SYNTAX,
 			"as(\"@a\"):" to ErrorKind.UNSUPPORTED_LINE,
 			"data(message: string)" to ErrorKind.UNSUPPORTED_LINE,
-			"say \$name" to ErrorKind.UNSUPPORTED_EMBEDDING,
-			"say \${name}" to ErrorKind.UNSUPPORTED_EMBEDDING,
-			"say \\\$name" to ErrorKind.UNSUPPORTED_EMBEDDING,
 		)
 
 		for ((source, kind) in expectedKinds) {

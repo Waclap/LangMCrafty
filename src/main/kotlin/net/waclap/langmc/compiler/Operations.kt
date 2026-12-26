@@ -18,6 +18,13 @@ internal fun pow(base: Long, exponent: Long): Long {
 	return result
 }
 
+/** 定数の値 [value] を、実行時の埋め込みと同じ文字にする。 */
+internal fun toText(value: Any): String = when (value) {
+	is Float -> toText(value)
+	is Double -> toText(value)
+	else -> value.toString()
+}
+
 /** 指数表記を使わず、小数部を省かずに文字にする。 */
 internal fun toText(value: Float): String = withoutExponent(value.toString())
 

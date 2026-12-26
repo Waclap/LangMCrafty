@@ -24,8 +24,14 @@ internal fun generate(vm: Mcvm, className: String, script: CheckedBody) {
 private fun FrameImage.appendStatement(statement: CheckedStatement) {
 	when (statement) {
 		is CheckedStatement.Command -> {
-			append(I.SRUND)
-			appendIndex(addStringPool(statement.command))
+			val command = statement.command
+			if (command is CheckedExpression.Constant) {
+				append(I.SRUND)
+				appendIndex(addStringPool(toText(command.value)))
+			} else {
+				appendExpression(command)
+				append(I.SRUN)
+			}
 		}
 		is CheckedStatement.Evaluate -> {
 			val expression = statement.expression
@@ -64,6 +70,10 @@ private fun FrameImage.appendExpression(expression: CheckedExpression) {
 		is CheckedExpression.ToText -> {
 			appendExpression(expression.value)
 			appendToText(expression.value.type)
+		}
+		is CheckedExpression.Template -> expression.parts.forEachIndexed { index, part ->
+			appendExpression(part)
+			if (index > 0) append(I.TADD)
 		}
 		is CheckedExpression.Print -> {
 			appendExpression(expression.text)

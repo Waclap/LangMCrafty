@@ -132,7 +132,7 @@ class LineTest {
 	fun `つなげた行の中の間違いを、元の行番号で報告する`() {
 		assertEquals(
 			listOf(
-				CompileError("Test.lmc", 3, ErrorKind.UNSUPPORTED_EMBEDDING),
+				CompileError("Test.lmc", 3, ErrorKind.UNKNOWN_VARIABLE, listOf("name")),
 				unsupported(4, "for"),
 			),
 			compileErrors("say a \\\n  b \\\n  \$name\nfor 0..<10: (i)"),

@@ -378,7 +378,7 @@ class LiteralTest {
 		assertError(error(4, ErrorKind.STRING_INDENT_MISMATCH), "    a", "", "\t\t\t\tb", "    ")
 		assertError(error(3, ErrorKind.INVALID_ESCAPE, "\\q"), "for", "\\q", "for", "for")
 		assertError(error(4, ErrorKind.INVALID_ESCAPE, "\\"), "for", "", "for \\", "for")
-		assertError(error(4, ErrorKind.UNSUPPORTED_SYNTAX, "\$name"), "for", "", "for \$name", "for")
+		assertError(error(4, ErrorKind.UNKNOWN_VARIABLE, "name"), "for", "", "for \$name", "for")
 	}
 
 	@Test
@@ -414,15 +414,6 @@ class LiteralTest {
 			),
 		)
 	}
-
-	@Test
-	fun `文字列への値の埋め込みは、まだ対応していないことを示すエラーにする`() = assertErrors(
-		"\"a \$name b\"" to error(ErrorKind.UNSUPPORTED_SYNTAX, "\$name"),
-		"\"\$_a1あ\"" to error(ErrorKind.UNSUPPORTED_SYNTAX, "\$_a1"),
-		"\"$\$name\"" to error(ErrorKind.UNSUPPORTED_SYNTAX, "\$name"),
-		"\"\${text.replace(\"a\", \"b\")}\"" to error(ErrorKind.UNSUPPORTED_SYNTAX, "\${"),
-		"$QUOTES{\"text\":\${name}}$QUOTES" to error(ErrorKind.UNSUPPORTED_SYNTAX, "\${"),
-	)
 
 	@Test
 	fun `文字列と char の値を捨てる`() {

@@ -37,7 +37,8 @@ internal class Locals {
 internal sealed interface CheckedStatement {
 	val line: Int
 
-	class Command(override val line: Int, val command: String) : CheckedStatement
+	/** [command] の型は `string`。 */
+	class Command(override val line: Int, val command: CheckedExpression) : CheckedStatement
 
 	/** 式を実行し、値を捨てる。 */
 	class Evaluate(override val line: Int, val expression: CheckedExpression) : CheckedStatement
@@ -97,6 +98,11 @@ internal sealed interface CheckedExpression {
 
 	/** [value] を、埋め込みと同じ規則で文字列にする。 */
 	class ToText(override val line: Int, val value: CheckedExpression) : CheckedExpression {
+		override val type = Type.STRING
+	}
+
+	/** [parts] の値を順につなげた文字列。[parts] は 1 つ以上で、型はすべて `string`。 */
+	class Template(override val line: Int, val parts: List<CheckedExpression>) : CheckedExpression {
 		override val type = Type.STRING
 	}
 

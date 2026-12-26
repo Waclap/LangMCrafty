@@ -17,7 +17,7 @@ internal class Checker(private val source: SourceFile) {
 	fun check(script: List<Statement>) = CheckedBody(script.mapNotNull { checkStatement(it) }, locals)
 
 	private fun checkStatement(statement: Statement): CheckedStatement? = when (statement) {
-		is Statement.Command -> CheckedStatement.Command(statement.line, statement.command)
+		is Statement.Command -> CheckedStatement.Command(statement.line, checkExpression(statement.command))
 		is Statement.Evaluate -> CheckedStatement.Evaluate(statement.line, checkExpression(statement.expression))
 		is Statement.Declare -> checkDeclare(statement)
 		is Statement.InvalidDeclare -> {
@@ -58,6 +58,7 @@ internal class Checker(private val source: SourceFile) {
 	private fun checkExpression(expression: Expression, required: Type? = null): CheckedExpression = when (expression) {
 		is Expression.BoolLiteral -> CheckedExpression.Constant(expression.line, Type.BOOL, expression.value)
 		is Expression.StringLiteral -> CheckedExpression.Constant(expression.line, Type.STRING, expression.value)
+		is Expression.Template -> checkTemplate(expression)
 		is Expression.CharLiteral -> CheckedExpression.Constant(expression.line, Type.CHAR, expression.value)
 		is Expression.NumberLiteral -> checkNumber(expression, required)
 		is Expression.Variable -> findVariable(expression.line, expression.name)
@@ -80,6 +81,16 @@ internal class Checker(private val source: SourceFile) {
 			value.type widensTo required -> value.convertTo(required)
 			else -> invalid(expression.line, ErrorKind.TYPE_MISMATCH, required.sourceName, value.type.sourceName)
 		}
+	}
+
+	private fun checkTemplate(template: Expression.Template): CheckedExpression {
+		val parts = template.parts.map { checkValue(it) }
+		// 定数だけを埋め込んだ結果は、埋め込みの無い文字列と同じように扱う。
+		val constants = parts.filterIsInstance<CheckedExpression.Constant>()
+		if (constants.size == parts.size) {
+			return CheckedExpression.Constant(template.line, Type.STRING, constants.joinToString("") { toText(it.value) })
+		}
+		return CheckedExpression.Template(template.line, parts.map { CheckedExpression.ToText(it.line, it) })
 	}
 
 	private fun checkNumber(literal: Expression.NumberLiteral, required: Type?): CheckedExpression {

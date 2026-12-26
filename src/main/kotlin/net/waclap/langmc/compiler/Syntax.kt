@@ -8,7 +8,7 @@ internal sealed interface Statement {
 	val line: Int
 
 	/** Minecraft のコマンドとして実行する行。 */
-	class Command(override val line: Int, val command: String) : Statement
+	class Command(override val line: Int, val command: Expression) : Statement
 
 	/** 式を実行し、値を捨てる行。 */
 	class Evaluate(override val line: Int, val expression: Expression) : Statement
@@ -41,6 +41,9 @@ internal sealed interface Expression {
 	class BoolLiteral(override val line: Int, val value: Boolean) : Expression
 
 	class StringLiteral(override val line: Int, val value: String) : Expression
+
+	/** 値を埋め込んだ文字列かコマンド行。[parts] の値を文字にして、順につなげる。 */
+	class Template(override val line: Int, val parts: List<Expression>) : Expression
 
 	class CharLiteral(override val line: Int, val value: Char) : Expression
 
