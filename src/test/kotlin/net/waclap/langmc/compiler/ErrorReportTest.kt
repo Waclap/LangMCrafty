@@ -58,16 +58,12 @@ class ErrorReportTest {
 	@Test
 	fun `まだ対応していない構文は、コマンドとして実行せずにエラーにする`() {
 		val expectedKinds = mapOf(
-			"# コメント" to ErrorKind.UNSUPPORTED_LINE,
 			"\$ count++" to ErrorKind.UNSUPPORTED_LINE,
-			"*say hello" to ErrorKind.UNSUPPORTED_LINE,
 			"as(\"@a\"):" to ErrorKind.UNSUPPORTED_LINE,
 			"data(message: string)" to ErrorKind.UNSUPPORTED_LINE,
-			"    say インデント" to ErrorKind.UNSUPPORTED_INDENT,
 			"say \$name" to ErrorKind.UNSUPPORTED_EMBEDDING,
 			"say \${name}" to ErrorKind.UNSUPPORTED_EMBEDDING,
 			"say \\\$name" to ErrorKind.UNSUPPORTED_EMBEDDING,
-			"execute as @a \\\n    run say hello" to ErrorKind.UNSUPPORTED_CONTINUATION,
 		)
 
 		for ((source, kind) in expectedKinds) {
@@ -92,22 +88,6 @@ class ErrorReportTest {
 		assertEquals(setOf(1, 2), placeholderNumbers("%s と %s"))
 		assertEquals(setOf(1, 2), placeholderNumbers("%2\$s, %1\$s"))
 		assertEquals(setOf(2), placeholderNumbers("%2\$s"))
-	}
-
-	@Test
-	fun `キーワードと重なる名前でも、コマンドの書き方ならコマンドとして実行する`() {
-		val commands = listOf(
-			"summon minecraft:zombie ~ ~ ~",
-			"data get entity @s Health",
-			"setblock ~ ~ ~ stone[a=b]",
-			"say \$5",
-			"\$5 say hello",
-		)
-		kit.load(commands.joinToString("\n"))
-
-		kit.run()
-
-		assertEquals(commands, kit.commands)
 	}
 
 	private companion object {

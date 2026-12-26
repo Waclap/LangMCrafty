@@ -30,9 +30,10 @@ class CompilerHost(
 
 /** コンパイルエラーの種類。文言は、言語ファイルの [translationKey] にある。 */
 enum class ErrorKind {
-	UNSUPPORTED_INDENT,
+	MIXED_INDENT,
+	INCONSISTENT_INDENT,
+	MISSING_CONTINUATION,
 	UNSUPPORTED_LINE,
-	UNSUPPORTED_CONTINUATION,
 	UNSUPPORTED_EMBEDDING;
 
 	val translationKey: String = "langmc.error.${name.lowercase()}"

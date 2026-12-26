@@ -1,6 +1,7 @@
 {
-  "langmc.error.unsupported_indent": "インデントには、まだ対応していません",
+  "langmc.error.mixed_indent": "インデントにスペースとタブが混ざっています。1 つのファイルでは、どちらかに揃えてください",
+  "langmc.error.inconsistent_indent": "インデントの幅が揃っていません。このブロックは %s 文字ですが、この行は %s 文字です",
+  "langmc.error.missing_continuation": "行末の `\\` の後に、続きの行がありません",
   "langmc.error.unsupported_line": "`%s` で始まる行には、まだ対応していません",
-  "langmc.error.unsupported_continuation": "行末の `\\` には、まだ対応していません",
   "langmc.error.unsupported_embedding": "コマンド行の `\\$` と、値の埋め込みには、まだ対応していません"
 }

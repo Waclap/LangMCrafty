@@ -3,9 +3,13 @@
 
 package net.waclap.langmc.compiler
 
-/** ソースの 1 行。[number] は 1 から数える。[text] は行末の空白を含まない。 */
-internal class SourceLine(val number: Int, val text: String) {
-	val isIndented: Boolean get() = text.first().isWhitespace()
+/** ソースの 1 行。[number] は 1 から数える。 */
+internal class SourceLine(val number: Int, source: String) {
+	/** 行頭のスペースとタブ。 */
+	val indent: String = source.takeWhile { it.isIndentChar }
+
+	/** インデントと行末の空白を除いた内容。 */
+	val text: String = source.substring(indent.length).trimEnd()
 
 	/** 行頭の語。記号で始まる行では、その記号 1 文字。 */
 	val head: String = text.takeWhile { it.isNameChar }.ifEmpty { text.take(1) }
@@ -27,7 +31,7 @@ internal class SourceLine(val number: Int, val text: String) {
 		val TOP_KEYWORDS = setOf(
 			"package", "import", "args", "const", "val", "var", "if", "else", "elif", "when", "while", "for",
 			"continue", "break", "fun", "return", "try", "catch", "finally", "throw", "pass", "command", "class",
-			"struct", "enum", "interface", "constructor", "L", "^", "#", "*",
+			"struct", "enum", "interface", "constructor", "L", "^",
 		)
 
 		/** 実行者や位置を変える構文。同じ名前のコマンドと区別するため、直後が `(` のときだけキーワードになる。 */
@@ -41,8 +45,38 @@ internal class SourceLine(val number: Int, val text: String) {
 internal val Char.isNameChar: Boolean
 	get() = this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9' || this == '_'
 
-/** 空行を除いた行を、元の行番号つきで返す。 */
-internal fun readLines(source: String): List<SourceLine> =
-	source.lines()
-		.mapIndexed { index, text -> SourceLine(index + 1, text.trimEnd()) }
-		.filter { it.text.isNotEmpty() }
+private val Char.isIndentChar: Boolean
+	get() = this == ' ' || this == '\t'
+
+/** ソースを、文の単位で先頭から読む。 */
+internal class LineReader(source: String) {
+	// 末尾の改行の後ろは、行として数えない。
+	private val lines = source.lines().let { if (it.last().isEmpty()) it.dropLast(1) else it }
+	private var index = 0
+
+	/** 次の文の最初の行を、読み進めずに返す。空行とコメントの行は飛ばす。残っていなければ null。 */
+	fun peek(): SourceLine? {
+		while (index < lines.size) {
+			val line = SourceLine(index + 1, lines[index])
+			if (line.text.isNotEmpty() && line.head != "#") return line
+			index++
+		}
+		return null
+	}
+
+	fun next(): SourceLine? = peek()?.also { index++ }
+
+	/**
+	 * 直前に読んだ行の内容 [first] と、行末の `\` でつながる続きの行を返す。
+	 *
+	 * `\` は残す。最後の要素が `\` で終わるのは、続きの行が無いときだけ。
+	 */
+	fun readContinued(first: String): List<String> {
+		val parts = mutableListOf(first)
+		while (parts.last().endsWith('\\') && index < lines.size) {
+			parts += SourceLine(index + 1, lines[index]).text
+			index++
+		}
+		return parts
+	}
+}
