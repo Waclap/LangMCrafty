@@ -1,0 +1,6 @@
+{
+  "langmc.error.unsupported_indent": "Indentation is not supported yet",
+  "langmc.error.unsupported_line": "Lines starting with `%s` are not supported yet",
+  "langmc.error.unsupported_continuation": "A trailing `\\` is not supported yet",
+  "langmc.error.unsupported_embedding": "`\\$` and embedded values in command lines are not supported yet"
+}

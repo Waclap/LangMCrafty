@@ -1,0 +1,6 @@
+{
+  "langmc.error.unsupported_indent": "インデントには、まだ対応していません",
+  "langmc.error.unsupported_line": "`%s` で始まる行には、まだ対応していません",
+  "langmc.error.unsupported_continuation": "行末の `\\` には、まだ対応していません",
+  "langmc.error.unsupported_embedding": "コマンド行の `\\$` と、値の埋め込みには、まだ対応していません"
+}
