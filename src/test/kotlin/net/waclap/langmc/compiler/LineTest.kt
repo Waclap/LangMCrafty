@@ -22,6 +22,9 @@ class LineTest {
 			"summon minecraft:zombie ~ ~ ~",
 			"data get entity @s Health",
 			"data",
+			"as (x)",
+			"data (x)",
+			"data <x>",
 			"format x",
 			"return_value 1",
 			"setblock ~ ~ ~ stone[a=b]",
@@ -69,6 +72,53 @@ class LineTest {
 			heads.values.mapIndexed { index, head -> unsupported(index + 1, head) },
 			compileErrors(heads.keys.joinToString("\n")),
 		)
+	}
+
+	@Test
+	fun `まだ対応していない式と呼び出しを、そのことを示すエラーにする`() {
+		val errors = mapOf(
+			"1..2" to ".",
+			"{1, 2}" to "{",
+			"{ a, b -> a + b }" to "{",
+			"new Int(1)" to "new",
+			"\"1\".toInt()" to ".",
+			// 前置詞付き引数。
+			"f(at \"0 70 0\")" to "at",
+			"f(1, at x, b = 2)" to "at",
+			"f(at :{0, 64, 0})" to "at",
+			"f(\nat ~1)" to "at",
+			"f(at !b)" to "at",
+			"f(at {1, 2})" to "at",
+			"f(x !in y)" to "!",
+			"f(x !is Player)" to "!",
+			// infix 関数の呼び出し。
+			"a dot b" to "dot",
+			"1 + a dot -b * 2" to "dot",
+			"(a dot (b)) / 2" to "dot",
+			"a dot {1, 2}" to "dot",
+			// 関数の結果の呼び出し。
+			"f(1)(2)" to "(",
+			// ブロックで渡すラムダ式。
+			"schedule(20): ()\n    \$ 3 4" to ":",
+			"f(1): (x, y)\n    say a" to ":",
+		)
+
+		for ((expression, text) in errors) {
+			val nextLine = expression.lines().size + 1
+			val line = if (expression.startsWith("f(\n")) 2 else 1
+			for (head in listOf("\$ ", "val z = ")) {
+				assertErrors(
+					"$head$expression\n\$ 1 2",
+					CompileError("Test.lmc", line, ErrorKind.UNSUPPORTED_SYNTAX, listOf(text)),
+					unexpected(nextLine, "2"),
+				)
+			}
+		}
+		// 前置詞や infix 関数としては読めない間違い。標準関数には、前置詞付き引数が無い。
+		assertErrors("\$ print(x y)", unexpected(1, "y"))
+		assertErrors("\$ max(x 1)\n\$ 1.5.format(x \"a\")", unexpected(1, "1"), unexpected(2, "\"a\""))
+		assertErrors("\$ (a b)", unexpected(1, "b"))
+		assertErrors("\$ 1 : (2)", unexpected(1, ":"))
 	}
 
 	@Test
@@ -417,6 +467,17 @@ class LineTest {
 			""".trimIndent(),
 			"-17", "abc",
 		)
+	}
+
+	@Test
+	fun `角括弧と波括弧の中の改行も、式の区切りとして扱わない`() {
+		for ((open, close) in listOf("[" to "]", "{" to "}")) {
+			assertErrors(
+				"\$ ${open}1,\nfor\n$close\n\$ 1 2",
+				CompileError("Test.lmc", 1, ErrorKind.UNSUPPORTED_SYNTAX, listOf(open)),
+				unexpected(4, "2"),
+			)
+		}
 	}
 
 	@Test

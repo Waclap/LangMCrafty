@@ -38,6 +38,120 @@ class ErrorReportTest {
 	}
 
 	@Test
+	fun `いろいろな機能を組み合わせたスクリプトを、書かれた順に実行する`() {
+		kit.load(
+			"""
+			# 見回り
+			const LIMIT = 3 // 上限
+			const TARGET = "@a[limit=§LIMIT]"
+			var total = 0
+			var health = 20.0d
+			say start §TARGET
+
+			fun reward(name: string, count: int = 1) -> int, string:
+			    # 配る
+			    give §name diamond §count
+			    if count > 2:
+			        return count * 10, "many"
+			    return count, "few"
+
+			fun color(n: int) -> string:
+			    return when floorMod(n, 3):
+			        case 0 -> "red"
+			        case 1, 2 -> n > 1 ? "blue" : "green"
+			        else -> "none"
+
+			var wave = 0
+			while@waves true:
+			    § wave++
+			    say wave §wave §{color(wave)} /* そのまま */
+			    when wave:
+			        case 1:
+			            fail §wave
+			            val points, _ = reward("Steve")
+			            § total += points
+			        case 2:
+			            § print("失敗: §{run("invalid §wave")}")
+			            continue@waves
+			        case LIMIT:
+			            val points, size = reward(count = wave, name = "Alex")
+			            § total += points // 30
+			            § print("§size: §total")
+			        else:
+			            while true:
+			                if test("fail") || !test("entity §TARGET"):
+			                    say never
+			                break@waves
+			    § health -= max(wave, 1.5) / 4
+			    § print(health.format(1))
+			invalid §{min(total, 100)} \
+			  §{"<§{health}>"}
+			tellraw @a {"text":"§{wave}回 \§total"}
+			""".trimIndent().withDollars(),
+		)
+
+		kit.run()
+		kit.run()
+
+		val expected = """
+			say start @a[limit=3]
+			say wave 1 green /* そのまま */
+			fail 1
+			give Steve diamond 1
+			print: 19.6
+			say wave 2 blue /* そのまま */
+			invalid 2
+			warn Test.lmc:31: unknown command: invalid 2
+			print: 失敗: 0
+			say wave 3 red /* そのまま */
+			give Alex diamond 3
+			print: many: 31
+			print: 18.9
+			say wave 4 blue /* そのまま */
+			execute if fail
+			execute if entity @a[limit=3]
+			invalid 31 <18.875>
+			warn Test.lmc:44: unknown command: invalid 31 <18.875>
+			tellraw @a {"text":"4回 §total"}
+		""".trimIndent().withDollars().lines()
+		assertEquals(expected + expected, kit.events)
+	}
+
+	@Test
+	fun `ループから呼び出した関数の例外で止まるまでの実行を、すべて残す`() {
+		kit.load(
+			"""
+			const BASE = 10
+
+			fun share(players: int, total: int = BASE) -> int:
+			    say share §total §players
+			    fail share
+			    val each = (total
+			        / players)
+			    say each §each
+			    return each
+
+			var players = 2
+			while players >= 0:
+			    § print(share(players))
+			    invalid §players
+			    § players--
+			say never
+			""".trimIndent().withDollars(),
+		)
+
+		assertEquals(ScriptError("ArithmeticException", "division by zero", "Test.lmc", 7), kit.runError())
+		assertEquals(
+			listOf(
+				"say share 10 2", "fail share", "say each 5", "print: 5", "invalid 2", "warn Test.lmc:14: unknown command: invalid 2",
+				"say share 10 1", "fail share", "say each 10", "print: 10", "invalid 1", "warn Test.lmc:14: unknown command: invalid 1",
+				"say share 10 0", "fail share",
+			),
+			kit.events,
+		)
+	}
+
+	@Test
 	fun `空のファイルは、何も実行せずに終わる`() {
 		kit.load("")
 

@@ -109,6 +109,29 @@ class FunctionTest {
 	}
 
 	@Test
+	fun `引数と戻り値で、int から float と double、float から double だけを自動で変換する`() {
+		val values = mapOf(
+			"bool" to "true", "char" to "'a'", "byte" to "1b", "short" to "1s", "int" to "16777217",
+			"long" to "1l", "float" to "0.1", "double" to "0.1d", "string" to "\"1\"",
+		)
+		val converted = mapOf(
+			("int" to "float") to "16777216.0", ("int" to "double") to "16777217.0", ("float" to "double") to "0.10000000149011612",
+		)
+		for ((from, value) in values) {
+			for (to in values.keys) {
+				val source = "fun f(x: $to) -> $to:\n    return x\nfun g(x: $from) -> $to:\n    return x\nval v = $value\n§ print(f(v))\n§ print(g(v))"
+				val text = converted[from to to]
+				if (text != null) {
+					assertPrinted(source, text, text)
+				} else if (from != to) {
+					val expected = error(4, ErrorKind.TYPE_MISMATCH, to, from)
+					assertErrors(source, expected, expected.copy(line = 6))
+				}
+			}
+		}
+	}
+
+	@Test
 	fun `計算の途中で呼び出しても、先に計算した値を失わない`() {
 		assertPrinted(
 			"""
@@ -971,6 +994,15 @@ class FunctionTest {
 	}
 
 	@Test
+	fun `決まった場所でだけ特別な意味を持つ語を関数名に使い、大文字と小文字を区別する`() {
+		val names = listOf("data", "as", "at", "args", "get", "set", "f1", "F1", "_f")
+		val functions = names.withIndex().joinToString("") { (index, name) -> "fun $name() -> int:\n    return $index\n" }
+
+		assertPrinted(functions + names.joinToString("\n") { "§ print($it())" }, *names.indices.map { "$it" }.toTypedArray())
+		assertErrors("$functions§ _F()", error(names.size * 2 + 1, ErrorKind.UNKNOWN_FUNCTION, "_F"))
+	}
+
+	@Test
 	fun `トップレベル以外での関数の定義をエラーにする`() = assertErrors(
 		"if true:\n    fun f(a: int) -> int:\n        return b\n    say a\nfun g():\n    fun h():\n        pass\n    § h()\n§ f(1)",
 		error(2, ErrorKind.NESTED_FUNCTION, "f"),
@@ -1021,6 +1053,59 @@ class FunctionTest {
 			error(1, ErrorKind.UNSUPPORTED_SYNTAX, "Player"),
 		)
 	}
+
+	@Test
+	fun `条件の付いた型引数の宣言を、同じ行の中身とは読まずに、対応していないエラーだけにする`() {
+		for (header in listOf("fun <T : Vector> f(array: T[], index: int, value: T):", "fun <T : Vector> f(value: T) -> T:", "fun Box<T : Vector>.f():")) {
+			assertErrors(
+				"$header\n    § array[index] = value\n    return this.x\n§ f(1, 2, 3)\n§ 1 2",
+				error(1, ErrorKind.UNSUPPORTED_SYNTAX, "<"), error(5, ErrorKind.UNEXPECTED_TOKEN, "2"),
+			)
+		}
+	}
+
+	@Test
+	fun `型引数の付いた呼び出しを、比較とは区別してエラーにする`() {
+		val calls = listOf(
+			"f<Int>()", "f<Int, String>(1)", "f<List<Int>>(1)", "f<Map<String, List<Int>>>(1)", "print(f<List<Int>>(1))",
+			"print(f<List<Int>, Int>(1))", "print((f<Int, String>(1)))", "print(\"§{f<Int, String>(1)}\")",
+		)
+		for (call in calls) assertErrors("§ $call", error(1, ErrorKind.UNSUPPORTED_SYNTAX, "<"))
+	}
+
+	@Test
+	fun `比較と「,」の並びを、型引数として読まない`() = assertPrinted(
+		"""
+		fun f(x: bool, y: bool) -> bool:
+		    return x && y
+		fun g(x: int) -> bool, bool:
+		    return x < A, B > (x)
+		fun k(x: bool, y: bool, z: bool) -> bool:
+		    return x && y && z
+		fun h(x: bool) -> int:
+		    return x ? 1 : 0
+		const A = 5
+		const B = 3
+		val a = 1
+		val b = 2
+		val c = 4
+		val d = 1
+		§ print(f(a < b, c > (d)))
+		§ print(f(a < b, c < d >> (a)))
+		§ print(f((a < b), c > (d)) && a < b >> (d) == false)
+		§ print(a < h(b > (d)) == false)
+		§ print(k((true), a < b, c > (d)))
+		val x, y = g(2)
+		§ print("§x §y")
+		when true:
+		    case a > b, c > (d):
+		        § print("case")
+		when false:
+		    case a < b, c > (d + c):
+		        § print("case")
+		""",
+		"true", "false", "true", "true", "true", "true true", "case", "case",
+	)
 
 	@Test
 	fun `定義の行の間違いをエラーにし、中身を続けて調べる`() {

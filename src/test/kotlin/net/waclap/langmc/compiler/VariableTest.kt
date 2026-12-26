@@ -277,11 +277,15 @@ class VariableTest {
 			"val l2 = null" to "null",
 			"val m = this" to "this",
 			"val n = (Player) 1" to "(Player)",
+			"val static o: int = 1" to "static",
+			"var private static q = 1" to "private",
+			"const private S = 1" to "private",
 			"\$ r === 1" to "===",
 			"\$ r.x = 1" to ".",
 			"\$ ++r.x" to ".",
 			"\$ r[0]++" to "[",
 			"\$ this.x += 1" to "this",
+			"\$ (o + q + S) is y" to "is",
 		)
 
 		assertErrors(

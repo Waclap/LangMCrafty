@@ -114,7 +114,7 @@ internal class Parser(private val source: SourceFile) {
 		val errorCount = errors.size
 		val lexer = createLexer(line)
 		val parser = StatementParser(lexer.tokenize(), depth)
-		val header = parseBlockStart(line, lexer, parser) { parseFunctionStart() }
+		val header = parseBlockStart(line, lexer, parser, { checkFunctionStart() }) { parseFunctionStart() }
 		// 対応していない書き方の関数の中身は、書かれたとおりには調べられない。
 		if (header == null && errors.last().kind == ErrorKind.UNSUPPORTED_SYNTAX) skipBlock(line)
 		val body = parseContent(line, errorCount)
@@ -167,17 +167,17 @@ internal class Parser(private val source: SourceFile) {
 		return Statement.While(line.number, parser.labels, condition, parseContent(line, errorCount))
 	}
 
-	/** ブロックを始める [line] を、[parse] で読む。[isCase] は、`when` の中の行なら true。間違いがあれば、報告して null を返す。 */
+	/** ブロックを始める [line] を、[parse] で読む。[check] は、同じ行の中身より先に調べる処理。間違いがあれば、報告して null を返す。 */
 	private fun <T> parseBlockStart(
 		line: SourceLine,
 		lexer: Lexer = createLexer(line),
 		parser: StatementParser = StatementParser(lexer.tokenize(), depth),
-		isCase: Boolean = false,
+		check: StatementParser.() -> Unit = {},
 		parse: StatementParser.() -> T,
 	): T? {
 		return try {
 			// 同じ行の中身は式とは限らないので、字句の間違いより先に調べる。
-			if (isCase) parser.checkCaseSeparator(":")
+			parser.check()
 			parser.checkBlockContent()
 			checkErrors(lexer)
 			parser.parse().also { parser.expectEnd() }
@@ -290,7 +290,7 @@ internal class Parser(private val source: SourceFile) {
 	/** 文としての `when` の `case` か `else` と、そのブロックを読む。 */
 	private fun parseBlockCase(line: SourceLine): Case<List<Statement>> {
 		val errorCount = errors.size
-		val values = parseBlockStart(line, isCase = true) { parseCaseStart(line, ":") }
+		val values = parseBlockStart(line, check = { checkCaseSeparator(":") }) { parseCaseStart(line, ":") }
 		// 対応していない `case` の中身は、書かれたとおりには調べられない。
 		if (values == null && errors.last().kind == ErrorKind.UNSUPPORTED_SYNTAX) skipBlock(line)
 		return Case(line.caseValues(values), parseContent(line, errorCount))
@@ -443,6 +443,9 @@ private class StatementParser(
 
 	/** `case` の値を読んでいるか。 */
 	private var isInCaseValue = false
+
+	/** 今の括弧の中か文で、式の後に「,」と別の式を書けるか。 */
+	private var isInList = false
 	private val current: Token
 		get() = tokens[index]
 
@@ -458,6 +461,7 @@ private class StatementParser(
 			line.head == "pass" -> Statement.Pass(line.number)
 			line.head == "return" -> {
 				val values = mutableListOf<Expression>()
+				isInList = true
 				if (current !is Token.End) {
 					do values += parseExpression() while (accept(","))
 				}
@@ -494,6 +498,8 @@ private class StatementParser(
 	}
 
 	fun expectEnd() {
+		// 呼び出しの後の `: (引数)` は、次の行からのブロックで渡すラムダ式の始まり。
+		if (current.text == ":" && tokens.getOrNull(index - 1)?.text == ")" && tokens[index + 1].text == "(") unsupported(current)
 		if (current !is Token.End) fail()
 	}
 
@@ -550,12 +556,15 @@ private class StatementParser(
 		if (line.head == "case") {
 			do {
 				val token = current
-				if (token.text == "in" || token.text == "is") {
-					throw SyntaxException(token.line, ErrorKind.UNSUPPORTED_SYNTAX, "case ${token.text}")
+				val operator = if (token.text == "!") "!${tokens[index + 1].text}" else token.text
+				if (operator.removePrefix("!") in setOf("in", "is")) {
+					throw SyntaxException(token.line, ErrorKind.UNSUPPORTED_SYNTAX, "case $operator")
 				}
 				isInCaseValue = true
+				isInList = true
 				values += parseExpression()
 				isInCaseValue = false
+				isInList = false
 			} while (accept(","))
 		}
 		if (separator == ":" && current is Token.End) throw missingBlockColon()
@@ -576,15 +585,23 @@ private class StatementParser(
 		return condition
 	}
 
+	/** `fun` の後が、まだ対応していない書き方の始まりではないことを確かめる。 */
+	fun checkFunctionStart() {
+		val name = current
+		if (name.text in UNSUPPORTED_FUNCTION_STARTS) unsupported(name)
+		if (name !is Token.Name) return
+		val next = tokens[index + 1]
+		// 修飾子は、関数の名前にも使える。
+		if (name.text in MODIFIERS && next.text != "(") unsupported(name)
+		// 拡張関数。
+		if (next.text in UNSUPPORTED_RECEIVER_SUFFIXES) unsupported(next)
+	}
+
 	/** `fun` の行を、関数の名前から行末の `:` まで読む。 */
 	fun parseFunctionStart(): FunctionHeader {
 		val name = current
-		if (name !is Token.Name) fail(UNSUPPORTED_FUNCTION_STARTS)
+		if (name !is Token.Name) fail(emptySet())
 		index++
-		// 修飾子は、関数の名前にも使える。
-		if (name.text in FUNCTION_MODIFIERS && current.text != "(") unsupported(name)
-		// 拡張関数。
-		if (current.text in UNSUPPORTED_RECEIVER_SUFFIXES) unsupported(current)
 		checkName(name)
 		expect("(")
 		val parameters = mutableListOf<Parameter>()
@@ -691,6 +708,8 @@ private class StatementParser(
 			if (name.text == "(" && !isConst) unsupported(name)
 			fail(emptySet())
 		}
+		// 修飾子は、変数の名前にも使える。
+		if (name.text in MODIFIERS && tokens[index + 1] is Token.Name) unsupported(name)
 		index++
 		if (current.text == ",") {
 			// 関数の結果は、定数にはできない。
@@ -768,6 +787,10 @@ private class StatementParser(
 				left = parseChoices(token, left, ":")
 				continue
 			}
+			// infix 関数の呼び出し。
+			if (token is Token.Name && token.text !in INVALID_NAMES && (tokens[index + 1].text in SIGNS || startsValue(index + 1))) {
+				unsupported(token)
+			}
 			val operator = BinaryOperator.entries.find { it.symbol == token.text }
 			if (operator == null || operator.rank > weakestRank) return left
 			if (operator.isComparison && operator.rank == previous?.rank) {
@@ -829,7 +852,10 @@ private class StatementParser(
 				val name = tokens[index + 1]
 				deepen(name)
 				index += 3
-				operand = Expression.Call(name.line, name.text, parseArguments(), receiver = operand)
+				operand = Expression.Call(name.line, name.text, parseArguments(name.text), receiver = operand)
+			} else if (postfix.text == "(" && operand is Expression.Call) {
+				// 関数の結果の呼び出し。
+				unsupported(postfix)
 			} else {
 				return operand
 			}
@@ -884,6 +910,8 @@ private class StatementParser(
 	private fun parseParenthesized(line: Int): Expression {
 		val name = current
 		val next = tokens[index + 1]
+		// 関数型へのキャスト。
+		if (name.text == "(") findClosing(index)?.let { tokens[it + 1] }?.takeIf { it.text == "->" }?.let { unsupported(it) }
 		if (name is Token.Name && next.text == ")") {
 			val type = Type.named(name.text)
 			if (type != null) {
@@ -891,13 +919,64 @@ private class StatementParser(
 				return Expression.Cast(line, type, parseNested(CAST_RANK))
 			}
 			// クラスへのキャスト。`(x) - 1` は計算として読む。
-			if (name.text !in INVALID_NAMES && tokens[index + 2].startsCastValue) {
+			if (name.text !in INVALID_NAMES && startsValue(index + 2)) {
 				throw SyntaxException(line, ErrorKind.UNSUPPORTED_SYNTAX, "(${name.text})")
 			}
 		}
-		// 配列型か nullable 型へのキャスト。
+		// 配列型、nullable 型、型引数の付いた型へのキャスト。`(a ? b : c)` は計算として読む。
 		if (Type.named(name.text) != null && next.text in UNSUPPORTED_TYPE_SUFFIXES) unsupported(next)
-		return parseNested().also { expect(")") }
+		if (name is Token.Name) {
+			if (next.text == "?" && tokens[index + 2].text in setOf(")", "[")) unsupported(next)
+			val end = typeArgumentsEnd(index + 1)
+			if (end != null && tokens[end].text in setOf(")", "?", "[")) unsupported(next)
+		}
+		return parseInParentheses(isInList = false) { parseNested() }.also { expect(")") }
+	}
+
+	/** 括弧の中を [parse] で読む。 */
+	private inline fun <T> parseInParentheses(isInList: Boolean, parse: () -> T): T {
+		val outer = this.isInList
+		this.isInList = isInList
+		return parse().also { this.isInList = outer }
+	}
+
+	/** [open] 番目の `(` を閉じる `)` の番号。 */
+	private fun findClosing(open: Int): Int? {
+		var depth = 0
+		return (open..tokens.lastIndex).find {
+			if (tokens[it].text == "(") depth++
+			tokens[it].text == ")" && --depth == 0
+		}
+	}
+
+	/** [start] 番目の `<` から `>` までを型引数の並びとして読めるなら、その次の番号。 */
+	private fun typeArgumentsEnd(start: Int): Int? {
+		var depth = 0
+		for (index in start..tokens.lastIndex) {
+			val token = tokens[index]
+			when {
+				token.text == "<" -> depth++
+				token.text in setOf(">", ">>", ">>>") -> depth -= token.text.length
+				token !is Token.Name && token.text != "," -> return null
+			}
+			if (depth == 0) return (index + 1).takeIf { index > start }
+			// 上限は、壊れたソースを調べる時間を抑えるため。
+			if (depth !in 1..MAX_NESTING) return null
+		}
+		return null
+	}
+
+	/** [index] 番目の `<` から、呼び出しの型引数が始まるか。`a < b, c > (d)` は、式を並べて書ける場所では比較として読む。 */
+	private fun startsTypeArguments(index: Int): Boolean {
+		val end = typeArgumentsEnd(index) ?: return false
+		if (tokens[end].text != "(") return false
+		if (!isInList) return true
+		// 比較を続けて書くことはできないので、「,」で区切った部分のどれかに 2 つ以上あれば、比較ではない。
+		var count = 0
+		return (index..<end).any {
+			if (tokens[it].text == ",") count = 0
+			tokens[it].text in setOf("<", ">") && ++count == 2
+		}
 	}
 
 	/** `(名前)` の直後にあるとき、`(名前)` をクラスへのキャストとして読むトークンか。 */
@@ -909,6 +988,10 @@ private class StatementParser(
 			else -> true
 		}
 
+	/** [index] 番目のトークンから、値が始まるか。`-` と `+` は、二項演算子としても読めるので含めない。 */
+	private fun startsValue(index: Int): Boolean =
+		tokens[index].startsCastValue || tokens[index].text == "{" || tokens[index].text == ":" && tokens[index + 1].text == "{"
+
 	private fun parseName(name: Token.Name): Expression {
 		index++
 		if (current.text == "=") checkName(name)
@@ -917,19 +1000,16 @@ private class StatementParser(
 		}
 		if (name.text == "if") {
 			expect("(")
-			val condition = parseNested()
+			val condition = parseInParentheses(isInList = false) { parseNested() }
 			expect(")")
 			return parseChoices(name, condition, "else")
 		}
 		if (name.text == "when") return parseWhen(name)
 		if (name.text in UNSUPPORTED_KEYWORDS) unsupported(name)
 		checkName(name)
-		// 型引数の付いた呼び出し。比較を続けて書くことはできないので、比較とは区別できる。
-		if (current.text == "<" && tokens[index + 1] is Token.Name && tokens[index + 2].text == ">" && tokens[index + 3].text == "(") {
-			unsupported(current)
-		}
+		if (current.text == "<" && startsTypeArguments(index)) unsupported(current)
 		return if (accept("(")) {
-			Expression.Call(name.line, name.text, parseArguments())
+			Expression.Call(name.line, name.text, parseArguments(name.text))
 		} else {
 			Expression.Variable(name.line, name.text)
 		}
@@ -962,14 +1042,27 @@ private class StatementParser(
 		return subject
 	}
 
-	/** `(` の次から `)` までを読む。 */
-	private fun parseArguments(): List<Argument> {
+	/** 関数 [name] の引数を、`(` の次から `)` まで読む。 */
+	private fun parseArguments(name: String): List<Argument> {
 		if (accept(")")) return emptyList()
 
-		val arguments = mutableListOf(parseArgument())
-		while (accept(",")) arguments += parseArgument()
+		val arguments = mutableListOf<Argument>()
+		parseInParentheses(isInList = true) {
+			do {
+				// 標準関数には、前置詞付き引数が無い。
+				if (name !in STANDARD_FUNCTIONS && isAtPreposition()) unsupported(current)
+				arguments += parseArgument()
+			} while (accept(","))
+		}
 		expect(")")
 		return arguments
+	}
+
+	/** [current] が、引数の前置詞か。`at (x)` は関数の呼び出し、`x !in y` は計算として読む。 */
+	private fun isAtPreposition(): Boolean {
+		if (current !is Token.Name || current.text in INVALID_NAMES || tokens[index + 1].text == "(") return false
+		val isOperator = tokens[index + 1].text == "!" && tokens[index + 2].text in setOf("in", "is")
+		return !isOperator && startsValue(index + 1)
 	}
 
 	private fun parseArgument(): Argument {
@@ -1037,14 +1130,17 @@ private class StatementParser(
 		/** 戻り値の型の後に続くもののうち、まだ対応していないものの最初の記号。`?:` は、nullable 型とブロックの始まり。 */
 		val UNSUPPORTED_RETURN_SUFFIXES = UNSUPPORTED_TYPE_SUFFIXES + "?:"
 
-		/** 関数の名前の前に書く修飾子。まだ対応していない。 */
-		val FUNCTION_MODIFIERS = setOf(
+		/** 関数や変数の名前の前に書く修飾子。まだ対応していない。 */
+		val MODIFIERS = setOf(
 			"public", "protected", "private", "static", "abstract", "override", "open", "operator", "infix",
 			"source", "native", "literal",
 		)
 
 		/** クラスへキャストする値を始める記号。ほかの記号は、括弧で囲んだ変数の後にも続くことがある。 */
 		val CAST_VALUE_START = setOf("(", "~", "!", "#")
+
+		/** 値を始める符号。 */
+		val SIGNS = setOf("-", "+")
 
 		/** まだ対応していない式を始める語。 */
 		val UNSUPPORTED_KEYWORDS = setOf("new", "this", "super", "instance", "null")

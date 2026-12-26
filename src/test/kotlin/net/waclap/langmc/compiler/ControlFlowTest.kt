@@ -797,6 +797,8 @@ class ControlFlowTest {
 			    case in 0..10 -> 1
 			    case is Player -> x.name
 			    case 1 -> 1 2
+			    case !in y -> 3
+			    case !is Player -> 4
 			    else -> "a"
 			val b: bool = a
 			""".trimIndent(),
@@ -807,6 +809,8 @@ class ControlFlowTest {
 			error(15, ErrorKind.UNSUPPORTED_SYNTAX, "case in"),
 			error(16, ErrorKind.UNSUPPORTED_SYNTAX, "case is"),
 			error(17, ErrorKind.UNEXPECTED_TOKEN, "2"),
+			error(18, ErrorKind.UNSUPPORTED_SYNTAX, "case !in"),
+			error(19, ErrorKind.UNSUPPORTED_SYNTAX, "case !is"),
 		)
 	}
 

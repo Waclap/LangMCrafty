@@ -64,9 +64,13 @@ class ScriptTestKit(
 	val printed = mutableListOf<String>()
 	val warnings = mutableListOf<Warning>()
 
+	/** コマンド、表示、警告を、起きた順に並べたもの。 */
+	val events = mutableListOf<String>()
+
 	val vm: Mcvm = vm.apply {
 		commandExecutor = McvmCommandExecutor { command ->
 			commands += command
+			events += command
 			val words = command.removePrefix("execute if ").split(' ')
 			when (words.first()) {
 				"return" -> words[1].toInt()
@@ -83,8 +87,14 @@ class ScriptTestKit(
 		CompilerHost(
 			commandExists,
 			findCommandError,
-			print = { printed += it },
-			warn = { path, line, message -> warnings += Warning(path, line, message) },
+			print = {
+				printed += it
+				events += "print: $it"
+			},
+			warn = { path, line, message ->
+				warnings += Warning(path, line, message)
+				events += "warn $path:$line: $message"
+			},
 		),
 	)
 
