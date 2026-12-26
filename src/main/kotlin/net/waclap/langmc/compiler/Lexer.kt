@@ -9,7 +9,7 @@ internal class SyntaxException(val line: Int, val kind: ErrorKind, vararg val ar
 internal sealed interface Token {
 	val line: Int
 
-	/** ソースでの表記。 */
+	/** ソースでの表記。`"""` の文字列では、開始の `"""` だけになる。 */
 	val text: String
 
 	class Name(override val line: Int, override val text: String) : Token
@@ -22,6 +22,11 @@ internal sealed interface Token {
 		val isDecimal: Boolean,
 	) : Token
 
+	/** [value] は、エスケープを変換した後の内容。 */
+	class StringLiteral(override val line: Int, override val text: String, val value: String) : Token
+
+	class CharLiteral(override val line: Int, override val text: String, val value: Char) : Token
+
 	class Symbol(override val line: Int, override val text: String) : Token
 
 	/** 文の終わり。 */
@@ -30,45 +35,191 @@ internal sealed interface Token {
 	}
 }
 
-/** コードの行 [text] をトークンに分ける。最後の要素は [Token.End]。 */
-internal fun tokenize(line: Int, text: String): List<Token> {
-	val tokens = mutableListOf<Token>()
-	var index = 0
-	while (index < text.length) {
-		val char = text[index]
-		if (char.isSpaceOrTab) {
-			index++
-			continue
-		}
-		// 中身をトークンとして読まないように、ここで止める。
-		if (char == '"' || char == '\'') throw SyntaxException(line, ErrorKind.UNSUPPORTED_SYNTAX, "$char")
+/**
+ * [line] の [index] 文字目から始まる文を、トークンに分ける。
+ *
+ * 文が次の行に続くときは、その行を [reader] から読み進める。
+ */
+internal class Lexer(private val reader: LineReader, private var line: SourceLine, private var index: Int) {
+	private val text: String
+		get() = line.source
 
-		val token = when {
-			char in '0'..'9' -> readNumber(line, text, index)
-			char.isNameChar -> Token.Name(line, text.nameAt(index))
-			else -> Token.Symbol(line, String(Character.toChars(text.codePointAt(index))))
+	/** この文の最初の間違い。 */
+	private var error: SyntaxException? = null
+
+	/**
+	 * 最後の要素は [Token.End]。
+	 *
+	 * 間違いがあっても、続きの行が別の文として読まれないように、文の終わりまで読んでから伝える。
+	 */
+	fun tokenize(): List<Token> {
+		val tokens = mutableListOf<Token>()
+		// 行末の空白は、トークンとして読まない。
+		while (index < line.indent.length + line.text.length) {
+			if (text[index].isSpaceOrTab) index++ else tokens += readToken()
 		}
-		tokens += token
-		index += token.text.length
+		error?.let { throw it }
+		return tokens + Token.End(line.number)
 	}
-	return tokens + Token.End(line)
+
+	private fun readToken(): Token {
+		val char = text[index]
+		return when {
+			text.startsWith(MULTILINE_QUOTE, index) -> readMultilineString()
+			char == '"' -> readString()
+			char == '\'' -> readChar()
+			char in '0'..'9' -> readNumber()
+			char.isNameChar -> Token.Name(line.number, text.nameAt(index)).also { index += it.text.length }
+			else -> Token.Symbol(line.number, text.characterAt(index)).also { index += it.text.length }
+		}
+	}
+
+	private fun readNumber(): Token.Number {
+		val decimal = DECIMAL_NUMBER.matchAt(text, index)
+		val match = decimal ?: INTEGER_NUMBER.matchAt(text, index)
+		val number = match?.value.orEmpty()
+		val rest = text.nameAt(index + number.length)
+		if (match == null || rest.isNotEmpty()) report(line.number, ErrorKind.INVALID_NUMBER, number + rest)
+		index += number.length + rest.length
+		val suffix = match?.groupValues.orEmpty().drop(1).joinToString("").lowercase()
+		return Token.Number(line.number, number, suffix, decimal != null)
+	}
+
+	private fun readString(): Token.StringLiteral {
+		val start = index++
+		val content = readUntil("\"")
+		if (content == null) report(line.number, ErrorKind.UNCLOSED_QUOTE, "\"")
+		val value = unescape(content.orEmpty(), line.number, canEmbed = true)
+		return Token.StringLiteral(line.number, text.substring(start, index), value)
+	}
+
+	private fun readMultilineString(): Token.StringLiteral {
+		val firstLine = line.number
+		index += MULTILINE_QUOTE.length
+		val contents = mutableListOf<String>()
+		while (true) {
+			val start = index
+			val content = readUntil(MULTILINE_QUOTE)
+			contents += content ?: text.substring(start)
+			if (content != null) break
+
+			val next = reader.nextRaw()
+			if (next == null) {
+				report(firstLine, ErrorKind.UNCLOSED_QUOTE, MULTILINE_QUOTE)
+				break
+			}
+			line = next
+			index = 0
+		}
+		return Token.StringLiteral(firstLine, MULTILINE_QUOTE, joinLines(firstLine, contents))
+	}
+
+	/** `"""` の中の各行 [contents] から字下げを取り除き、エスケープを変換して、1 つの文字列にする。 */
+	private fun joinLines(firstLine: Int, contents: List<String>): String {
+		val last = contents.lastIndex
+		// 閉じる `"""` の前が空白だけなら、その空白を基準の字下げにする。
+		val indent = contents.last().takeIf { last > 0 && it.isBlankLine }
+		return contents.mapIndexedNotNull { offset, content ->
+			val number = firstLine + offset
+			when {
+				last > 0 && offset == 0 && content.isEmpty() -> null
+				indent == null -> content
+				offset == last -> null
+				content.isBlankLine -> ""
+				// 開始の `"""` と同じ行には、字下げが無い。
+				offset == 0 -> content
+				else -> {
+					if (!content.startsWith(indent)) report(number, ErrorKind.STRING_INDENT_MISMATCH)
+					content.removePrefix(indent)
+				}
+			}?.let { unescape(it, number, canEmbed = true) }
+		}.joinToString("\n")
+	}
+
+	private fun readChar(): Token.CharLiteral {
+		val start = index++
+		val content = readUntil("'")
+		if (content == null) report(line.number, ErrorKind.UNCLOSED_QUOTE, "'")
+		val literal = text.substring(start, index)
+		val value = unescape(content.orEmpty(), line.number, canEmbed = false).singleOrNull()
+		if (value == null) report(line.number, ErrorKind.INVALID_CHAR, literal)
+		return Token.CharLiteral(line.number, literal, value ?: ' ')
+	}
+
+	/** [quote] の前までを返し、[quote] の次に進む。この行に [quote] が無ければ、行の終わりに進んで null を返す。 */
+	private fun readUntil(quote: String): String? {
+		val start = index
+		while (index < text.length) {
+			when {
+				text[index] == '\\' -> index += 2
+				text.startsWith(quote, index) -> {
+					// `"""` の直前の `"` は文字として扱うので、`"` が 4 つ以上続くときは最後の 3 つで閉じる。
+					while (quote == MULTILINE_QUOTE && text.startsWith(quote, index + 1)) index++
+					index += quote.length
+					return text.substring(start, index - quote.length)
+				}
+				else -> index++
+			}
+		}
+		index = text.length
+		return null
+	}
+
+	/** [content] のエスケープを変換する。[canEmbed] が true なら、値の埋め込みをエラーにする。 */
+	private fun unescape(content: String, number: Int, canEmbed: Boolean): String = buildString {
+		var position = 0
+		while (position < content.length) {
+			val embedding = if (canEmbed) EMBEDDING.matchAt(content, position) else null
+			if (embedding != null) report(number, ErrorKind.UNSUPPORTED_SYNTAX, embedding.value)
+
+			val char = content[position++]
+			if (char != '\\') {
+				append(char)
+				continue
+			}
+
+			val escape = UNICODE_ESCAPE.matchAt(content, position)?.value ?: content.characterAt(position)
+			position += escape.length
+			val unescaped = if (escape.length == 5) escape.drop(1).toInt(16).toChar() else ESCAPES[escape]
+			if (unescaped == null) report(number, ErrorKind.INVALID_ESCAPE, "\\$escape") else append(unescaped)
+		}
+	}
+
+	private fun report(line: Int, kind: ErrorKind, vararg args: String) {
+		error = error ?: SyntaxException(line, kind, *args)
+	}
+
+	private companion object {
+		/** `$名前` か、`${式}` の始まり。 */
+		val EMBEDDING = Regex("""\$(?:\{|[A-Za-z_][A-Za-z0-9_]*)""")
+
+		const val MULTILINE_QUOTE = "\"\"\""
+
+		/** `\` の後の文字と、変換した後の文字。 */
+		val ESCAPES = mapOf(
+			"n" to '\n', "t" to '\t', "r" to '\r', "\"" to '"', "'" to '\'', "\\" to '\\', "$" to '$',
+		)
+
+		/** `\uXXXX` の `\` より後。桁が足りないものも、エラーに表記を入れるために読む。 */
+		val UNICODE_ESCAPE = Regex("u[0-9a-fA-F]{0,4}")
+	}
 }
 
-private fun String.nameAt(start: Int): String = substring(start).takeWhile { it.isNameChar }
+private val String.isBlankLine: Boolean
+	get() = all { it.isSpaceOrTab }
+
+private fun String.nameAt(start: Int): String {
+	var end = start
+	while (end < length && this[end].isNameChar) end++
+	return substring(start, end)
+}
+
+/** [start] にある 1 文字。サロゲートペアは分けない。行の終わりなら空。 */
+private fun String.characterAt(start: Int): String =
+	if (start < length) String(Character.toChars(codePointAt(start))) else ""
 
 private val DECIMAL_NUMBER =
 	Regex("""(?:0x[0-9a-fA-F]+p[+-]?\d+|0b[01]+p[+-]?\d+|\d+\.\d+(?:e[+-]?\d+)?|\d+e[+-]?\d+)([fFdD]?)""")
 
 /** 16 進数の `b` `d` `f` は、接尾辞ではなく数字として読む。 */
 private val INTEGER_NUMBER = Regex("""0x[0-9a-fA-F]+([lLsS]?)|(?:0b[01]+|\d+)([lLbBsSfFdD]?)""")
-
-private fun readNumber(line: Int, text: String, start: Int): Token.Number {
-	val decimal = DECIMAL_NUMBER.matchAt(text, start)
-	val match = decimal ?: INTEGER_NUMBER.matchAt(text, start)
-	val rest = text.nameAt(start + (match?.value?.length ?: 0))
-	if (match == null || rest.isNotEmpty()) {
-		throw SyntaxException(line, ErrorKind.INVALID_NUMBER, match?.value.orEmpty() + rest)
-	}
-	val suffix = match.groupValues.drop(1).joinToString("").lowercase()
-	return Token.Number(line, match.value, suffix, decimal != null)
-}

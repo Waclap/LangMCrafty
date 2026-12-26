@@ -48,6 +48,7 @@ internal class Parser(private val source: SourceFile) {
 		line.head == "$" && line.isCode -> parseEvaluate(line)
 		line.isCode -> {
 			report(line.number, ErrorKind.UNSUPPORTED_LINE, line.head)
+			skipContinued(line)
 			skipBlock(line)
 			null
 		}
@@ -55,7 +56,7 @@ internal class Parser(private val source: SourceFile) {
 	}
 
 	private fun parseEvaluate(line: SourceLine): Statement? = try {
-		val tokens = tokenize(line.number, line.text.drop(1))
+		val tokens = Lexer(reader, line, line.indent.length + 1).tokenize()
 		Statement.Evaluate(line.number, ExpressionParser(tokens).parse())
 	} catch (e: SyntaxException) {
 		report(e.line, e.kind, *e.args)
@@ -87,8 +88,21 @@ internal class Parser(private val source: SourceFile) {
 			val line = reader.peek() ?: return
 			if (line.indent.length <= owner.indent.length) return
 			reader.next()
-			// コマンド行の続きは、インデントが浅くてもブロックの一部になる。
-			if (!line.isCode) reader.readContinued(line.text)
+			// 続きの行は、インデントが浅くてもブロックの一部になる。
+			skipContinued(line)
+		}
+	}
+
+	/** [line] から始まる文の、続きの行を読み飛ばす。中の間違いは報告しない。 */
+	private fun skipContinued(line: SourceLine) {
+		if (!line.isCode) {
+			reader.readContinued(line.text)
+			return
+		}
+		try {
+			Lexer(reader, line, line.indent.length).tokenize()
+		} catch (_: SyntaxException) {
+			// 対応していない行の間違いは調べない。
 		}
 	}
 
@@ -120,6 +134,14 @@ private class ExpressionParser(private val tokens: List<Token>) {
 			token is Token.Number -> {
 				index++
 				numberLiteral(token, token.text)
+			}
+			token is Token.StringLiteral -> {
+				index++
+				Expression.StringLiteral(token.line, token.value)
+			}
+			token is Token.CharLiteral -> {
+				index++
+				Expression.CharLiteral(token.line, token.value)
 			}
 			token is Token.Name -> parseName(token)
 			accept("(") -> parseExpression().also { expect(")") }

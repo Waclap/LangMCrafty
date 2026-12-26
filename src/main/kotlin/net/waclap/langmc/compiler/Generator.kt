@@ -47,12 +47,14 @@ private fun FrameImage.appendExpression(expression: CheckedExpression) {
 private fun FrameImage.appendConstant(value: Any) {
 	when (value) {
 		is Boolean -> appendInt(if (value) 1 else 0)
+		is Char -> appendInt(value.code)
 		is Byte -> appendInt(value.toInt())
 		is Short -> appendInt(value.toInt())
 		is Int -> appendInt(value)
 		is Long -> appendLong(value)
 		is Float -> appendInt(value.toBits())
 		is Double -> appendLong(value.toBits())
+		is String -> appendString(value)
 		else -> error("Unknown constant: $value")
 	}
 }

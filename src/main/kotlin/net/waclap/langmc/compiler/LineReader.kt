@@ -3,8 +3,8 @@
 
 package net.waclap.langmc.compiler
 
-/** ソースの 1 行。[number] は 1 から数える。 */
-internal class SourceLine(val number: Int, source: String) {
+/** ソースの 1 行。[number] は 1 から数え、[source] は空白も含む行全体。 */
+internal class SourceLine(val number: Int, val source: String) {
 	/** 行頭のスペースとタブ。 */
 	val indent: String = source.takeWhile { it.isSpaceOrTab }
 
@@ -67,6 +67,9 @@ internal class LineReader(source: String) {
 
 	fun next(): SourceLine? = peek()?.also { index++ }
 
+	/** 直前に読んだ行のすぐ次の行を返す。空行とコメントの行も飛ばさない。残っていなければ null。 */
+	fun nextRaw(): SourceLine? = lines.getOrNull(index)?.let { SourceLine(++index, it) }
+
 	/**
 	 * 直前に読んだ行の内容 [first] と、行末の `\` でつながる続きの行を返す。
 	 *
@@ -74,9 +77,8 @@ internal class LineReader(source: String) {
 	 */
 	fun readContinued(first: String): List<String> {
 		val parts = mutableListOf(first)
-		while (parts.last().endsWith('\\') && index < lines.size) {
-			parts += SourceLine(index + 1, lines[index]).text
-			index++
+		while (parts.last().endsWith('\\')) {
+			parts += nextRaw()?.text ?: break
 		}
 		return parts
 	}

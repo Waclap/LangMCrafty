@@ -19,6 +19,8 @@ internal class Checker(private val source: SourceFile) {
 	/** 値の無い式も受け付ける。値が必要な場所では [checkValue] を使う。 */
 	private fun checkExpression(expression: Expression): CheckedExpression = when (expression) {
 		is Expression.BoolLiteral -> CheckedExpression.Constant(expression.line, Type.BOOL, expression.value)
+		is Expression.StringLiteral -> CheckedExpression.Constant(expression.line, Type.STRING, expression.value)
+		is Expression.CharLiteral -> CheckedExpression.Constant(expression.line, Type.CHAR, expression.value)
 		is Expression.NumberLiteral -> checkNumber(expression)
 		is Expression.Call -> checkCall(expression)
 	}

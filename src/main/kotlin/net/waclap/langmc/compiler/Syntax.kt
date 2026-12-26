@@ -28,5 +28,9 @@ internal sealed interface Expression {
 
 	class BoolLiteral(override val line: Int, val value: Boolean) : Expression
 
+	class StringLiteral(override val line: Int, val value: String) : Expression
+
+	class CharLiteral(override val line: Int, val value: Char) : Expression
+
 	class Call(override val line: Int, val name: String, val arguments: List<Expression>) : Expression
 }

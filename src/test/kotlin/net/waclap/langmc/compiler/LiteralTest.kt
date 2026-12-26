@@ -163,6 +163,246 @@ class LiteralTest {
 		)
 	}
 
+	@Test
+	fun `1 行の文字列を読む`() = assertPrinted(
+		"\"\"" to "",
+		"\"hello, world\"" to "hello, world",
+		"\"  a\tb  \"" to "  a\tb  ",
+		"\"// # /* ' ) 😀\"" to "// # /* ' ) 😀",
+		"(\"a\")" to "a",
+	)
+
+	@Test
+	fun `文字列と char のエスケープを、対応する文字に変換する`() {
+		val escapes = mapOf(
+			"\\n" to "\n",
+			"\\t" to "\t",
+			"\\r" to "\r",
+			"\\\"" to "\"",
+			"\\'" to "'",
+			"\\\\" to "\\",
+			"\\$" to "$",
+			"\\u3042" to "あ",
+			"\\u00e9" to "é",
+			"\\u00E9" to "é",
+			"\\u000a" to "\n",
+			"\\u0022" to "\"",
+		)
+		for ((escape, text) in escapes) {
+			assertPrinted(
+				"'$escape'" to text,
+				"\"$escape\"" to text,
+				"\"a${escape}b\"" to "a${text}b",
+				"$QUOTES$escape$QUOTES" to text,
+			)
+		}
+		assertPrinted(
+			"\"\\\\n\"" to "\\n",
+			"\"\\\\\\\"\"" to "\\\"",
+			"\"\\ud83d\\ude00\"" to "😀",
+			"\"\\u00411\"" to "A1",
+		)
+	}
+
+	@Test
+	fun `埋め込みにならないドル記号を、文字として扱う`() = assertPrinted(
+		"\"$5\"" to "$5",
+		"\"100$\"" to "100$",
+		"\"$ $$ \$あ $-\"" to "$ $$ \$あ $-",
+		"\"\\\$name\"" to "\$name",
+		"\"\\\${name}\"" to "\${name}",
+		"$QUOTES$5 \\\$name$QUOTES" to "$5 \$name",
+		"'$'" to "$",
+	)
+
+	@Test
+	fun `char を読む`() = assertPrinted(
+		"'a'" to "a",
+		"'あ'" to "あ",
+		"' '" to " ",
+		"'\"'" to "\"",
+		"'{'" to "{",
+		"'\\uffff'" to "\uffff",
+	)
+
+	@Test
+	fun `複数行の文字列の記号で囲んだ 1 行の文字列を読む`() = assertPrinted(
+		QUOTES + QUOTES to "",
+		"$QUOTES a $QUOTES" to " a ",
+		"$QUOTES  $QUOTES" to "  ",
+		"$QUOTES{\"text\":\"hello\",\"color\":\"red\"}$QUOTES" to "{\"text\":\"hello\",\"color\":\"red\"}",
+		"$QUOTES\"\"a\\$QUOTES$QUOTES" to "\"\"a\"\"\"",
+		"$QUOTES\"a\"$QUOTES" to "\"a\"",
+	)
+
+	@Test
+	fun `複数行の文字列から、前後の改行と、閉じる記号と同じ字下げを取り除く`() {
+		assertPrintedText("使い方:\n  /lmc sample.Main", "$QUOTES\n    使い方:\n      /lmc sample.Main\n    $QUOTES")
+		assertPrintedText("a\n\tb", "$QUOTES\n\t\ta\n\t\t\tb\n\t\t$QUOTES")
+		assertPrintedText("  a\nb", "$QUOTES\n  a\nb\n$QUOTES")
+		assertPrintedText("a\nb", "$QUOTES\r\n  a\r\n  b\r\n  $QUOTES")
+		assertPrintedText("", "$QUOTES\n$QUOTES")
+		assertPrintedText("", "$QUOTES\n\n$QUOTES")
+		assertPrintedText("\n", "$QUOTES\n\n\n$QUOTES")
+	}
+
+	@Test
+	fun `閉じる記号の前に文字があれば、字下げを取り除かない`() {
+		assertPrintedText("    a\n  b", "$QUOTES\n    a\n  b$QUOTES")
+		assertPrintedText("a\n   \n  b", "${QUOTES}a\n   \n  b$QUOTES")
+	}
+
+	@Test
+	fun `複数行の文字列の空白だけの行は空行にし、行末の空白は残す`() {
+		assertPrintedText("a  \n\n\n\nb\t", "$QUOTES\n    a  \n\n  \n      \n    b\t\n    $QUOTES")
+	}
+
+	@Test
+	fun `開始の記号と同じ行の文字は、字下げを調べない`() {
+		assertPrintedText("a\nb", "${QUOTES}a\n    b\n    $QUOTES")
+		assertPrintedText(" a \nb", "$QUOTES a \n    b\n    $QUOTES")
+	}
+
+	@Test
+	fun `字下げは、エスケープを変換する前に取り除く`() {
+		assertPrintedText("a\n  b\n\tc\n ", "$QUOTES\n    a\\n  b\n    \\tc\n    \\u0020\n    $QUOTES")
+	}
+
+	@Test
+	fun `複数行の文字列の中では、コメント、コマンド、インデントの規則を適用しない`() {
+		val kit = ScriptTestKit()
+		kit.load("say a\n\$ print($QUOTES\n# x\n\t// y\n\n  for z \\\\\n\"$QUOTES)\nsay b")
+
+		kit.run()
+
+		assertEquals(listOf("# x\n\t// y\n\n  for z \\\n\""), kit.printed)
+		assertEquals(listOf("say a", "say b"), kit.commands)
+	}
+
+	@Test
+	fun `知らないエスケープをエラーにする`() = assertErrors(
+		"\"\\q\"" to error(ErrorKind.INVALID_ESCAPE, "\\q"),
+		"'\\0'" to error(ErrorKind.INVALID_ESCAPE, "\\0"),
+		"\"\\N\"" to error(ErrorKind.INVALID_ESCAPE, "\\N"),
+		"\"\\😀\"" to error(ErrorKind.INVALID_ESCAPE, "\\😀"),
+		"\"\\u12\"" to error(ErrorKind.INVALID_ESCAPE, "\\u12"),
+		"\"\\u12G4\"" to error(ErrorKind.INVALID_ESCAPE, "\\u12"),
+		"\"\\u+123\"" to error(ErrorKind.INVALID_ESCAPE, "\\u"),
+		"'\\u'" to error(ErrorKind.INVALID_ESCAPE, "\\u"),
+		"\"\\u０１２３\"" to error(ErrorKind.INVALID_ESCAPE, "\\u"),
+	)
+
+	@Test
+	fun `正しくない char をエラーにする`() = assertErrors(
+		"''" to error(ErrorKind.INVALID_CHAR, "''"),
+		"'ab'" to error(ErrorKind.INVALID_CHAR, "'ab'"),
+		"'\\n\\n'" to error(ErrorKind.INVALID_CHAR, "'\\n\\n'"),
+		"'😀'" to error(ErrorKind.INVALID_CHAR, "'😀'"),
+		"'\$name'" to error(ErrorKind.INVALID_CHAR, "'\$name'"),
+	)
+
+	@Test
+	fun `同じ行で閉じられていない文字列と char をエラーにする`() = assertErrors(
+		"\"abc" to error(ErrorKind.UNCLOSED_QUOTE, "\""),
+		"\"abc\\\"" to error(ErrorKind.UNCLOSED_QUOTE, "\""),
+		"\"abc\\" to error(ErrorKind.UNCLOSED_QUOTE, "\""),
+		"\"" to error(ErrorKind.UNCLOSED_QUOTE, "\""),
+		"'a" to error(ErrorKind.UNCLOSED_QUOTE, "'"),
+		"'\\'" to error(ErrorKind.UNCLOSED_QUOTE, "'"),
+	)
+
+	@Test
+	fun `閉じられていない複数行の文字列を、開始の行のエラーだけにする`() {
+		for (end in listOf("", "\n", "\n  \$ 1 2\n\$ \"b\"\nfor x", "\\$QUOTES")) {
+			assertEquals(
+				listOf(error(2, ErrorKind.UNCLOSED_QUOTE, QUOTES)),
+				compileErrors("say a\n\$ print(${QUOTES}a$end"),
+			)
+		}
+	}
+
+	@Test
+	fun `複数行の文字列の中の間違いを、その行のエラーにし、続きの行を読み飛ばす`() {
+		fun assertError(expected: CompileError, vararg lines: String) = assertEquals(
+			listOf(expected, error(6, ErrorKind.UNEXPECTED_TOKEN, "2")),
+			compileErrors("\$ print($QUOTES\n${lines.joinToString("\n")}$QUOTES)\n\$ 1 2"),
+		)
+
+		assertError(error(3, ErrorKind.STRING_INDENT_MISMATCH), "    a", "  b", "for", "    ")
+		assertError(error(4, ErrorKind.STRING_INDENT_MISMATCH), "    a", "", "\t\t\t\tb", "    ")
+		assertError(error(3, ErrorKind.INVALID_ESCAPE, "\\q"), "for", "\\q", "for", "for")
+		assertError(error(4, ErrorKind.INVALID_ESCAPE, "\\"), "for", "", "for \\", "for")
+		assertError(error(4, ErrorKind.UNSUPPORTED_SYNTAX, "\$name"), "for", "", "for \$name", "for")
+	}
+
+	@Test
+	fun `文字列の後の間違いを、その行のエラーにする`() {
+		assertEquals(
+			listOf(
+				error(3, ErrorKind.UNEXPECTED_TOKEN, "2"),
+				error(6, ErrorKind.UNEXPECTED_END),
+				error(7, ErrorKind.UNEXPECTED_TOKEN, QUOTES),
+			),
+			compileErrors("\$ print($QUOTES\na\n$QUOTES 2)\n\$ print($QUOTES\na\n$QUOTES\n\$ 1 $QUOTES\na$QUOTES"),
+		)
+	}
+
+	@Test
+	fun `1 つの文に間違いが続いても、最初の 1 件だけを報告し、文の終わりまで読む`() {
+		assertEquals(
+			listOf(error(1, ErrorKind.INVALID_ESCAPE, "\\q"), error(4, ErrorKind.INVALID_NUMBER, "1x")),
+			compileErrors("\$ print(\"\\q\", '', $QUOTES\nfor\n$QUOTES)\n\$ print(1x, $QUOTES\nfor\n$QUOTES)"),
+		)
+	}
+
+	@Test
+	fun `対応していない行にある複数行の文字列も、終わりまで読み飛ばす`() {
+		assertEquals(
+			listOf(
+				error(1, ErrorKind.UNSUPPORTED_LINE, "throw"),
+				error(4, ErrorKind.UNSUPPORTED_LINE, "class"),
+				error(8, ErrorKind.UNSUPPORTED_LINE, "for"),
+			),
+			compileErrors(
+				"throw f($QUOTES\nfor\n$QUOTES)\nclass A:\n    throw f($QUOTES\nfor\n$QUOTES)\nfor 0..<10: (i)",
+			),
+		)
+	}
+
+	@Test
+	fun `文字列への値の埋め込みは、まだ対応していないことを示すエラーにする`() = assertErrors(
+		"\"a \$name b\"" to error(ErrorKind.UNSUPPORTED_SYNTAX, "\$name"),
+		"\"\$_a1あ\"" to error(ErrorKind.UNSUPPORTED_SYNTAX, "\$_a1"),
+		"\"$\$name\"" to error(ErrorKind.UNSUPPORTED_SYNTAX, "\$name"),
+		"\"\${text.replace(\"a\", \"b\")}\"" to error(ErrorKind.UNSUPPORTED_SYNTAX, "\${"),
+		"$QUOTES{\"text\":\${name}}$QUOTES" to error(ErrorKind.UNSUPPORTED_SYNTAX, "\${"),
+	)
+
+	@Test
+	fun `文字列と char の値を捨てる`() {
+		val kit = ScriptTestKit()
+		kit.load("\$ \"a\"\n\$ 'a'\n".repeat(2000) + "\$ print(1)")
+
+		kit.run()
+
+		assertEquals(listOf("1"), kit.printed)
+	}
+
+	/** 1 つのリテラルを書いた行 1 つにつき、エラーが 1 件だけになることを確かめる。 */
+	private fun assertErrors(vararg expected: Pair<String, CompileError>) = assertEquals(
+		expected.mapIndexed { index, (_, error) -> error.copy(line = index + 1) },
+		compileErrors(expected.joinToString("\n") { (literal) -> "\$ print($literal)" }),
+	)
+
+	private fun assertPrintedText(expected: String, literal: String) {
+		val kit = ScriptTestKit()
+		kit.load("    \$ print($literal)")
+
+		kit.run()
+
+		assertEquals(listOf(expected), kit.printed)
+	}
+
 	private fun assertPrinted(vararg expected: Pair<String, String>) {
 		val kit = ScriptTestKit()
 		kit.load(expected.joinToString("\n") { (literal) -> "\$ print($literal)" })
@@ -174,6 +414,13 @@ class LiteralTest {
 
 	private fun compileErrors(source: String): List<CompileError> = ScriptTestKit().compileErrors(source)
 
+	private fun error(kind: ErrorKind, vararg args: String) = error(1, kind, *args)
+
 	private fun error(line: Int, kind: ErrorKind, vararg args: String) =
 		CompileError("Test.lmc", line, kind, args.toList())
+
+	private companion object {
+		/** 複数行の文字列を囲む記号。 */
+		const val QUOTES = "\"\"\""
+	}
 }
