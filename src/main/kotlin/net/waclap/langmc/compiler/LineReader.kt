@@ -6,7 +6,7 @@ package net.waclap.langmc.compiler
 /** ソースの 1 行。[number] は 1 から数える。 */
 internal class SourceLine(val number: Int, source: String) {
 	/** 行頭のスペースとタブ。 */
-	val indent: String = source.takeWhile { it.isIndentChar }
+	val indent: String = source.takeWhile { it.isSpaceOrTab }
 
 	/** インデントと行末の空白を除いた内容。 */
 	val text: String = source.substring(indent.length).trimEnd()
@@ -45,7 +45,8 @@ internal class SourceLine(val number: Int, source: String) {
 internal val Char.isNameChar: Boolean
 	get() = this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9' || this == '_'
 
-private val Char.isIndentChar: Boolean
+/** インデントと、トークンの区切りに使える空白か。 */
+internal val Char.isSpaceOrTab: Boolean
 	get() = this == ' ' || this == '\t'
 
 /** ソースを、文の単位で先頭から読む。 */

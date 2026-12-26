@@ -34,7 +34,14 @@ enum class ErrorKind {
 	INCONSISTENT_INDENT,
 	MISSING_CONTINUATION,
 	UNSUPPORTED_LINE,
-	UNSUPPORTED_EMBEDDING;
+	UNSUPPORTED_EMBEDDING,
+	UNSUPPORTED_SYNTAX,
+	UNEXPECTED_TOKEN,
+	UNEXPECTED_END,
+	INVALID_NUMBER,
+	NUMBER_OUT_OF_RANGE,
+	WRONG_ARGUMENT_COUNT,
+	NO_RETURN_VALUE;
 
 	val translationKey: String = "langmc.error.${name.lowercase()}"
 }
@@ -50,7 +57,11 @@ sealed interface CompileResult {
 }
 
 /** `.lmc` のファイルをコンパイルし、確定前の [vm] に登録する。1 つの [vm] に対して 1 つだけ作る。 */
-class Compiler(private val vm: Mcvm, private val host: CompilerHost) {
+class Compiler(private val vm: Mcvm, host: CompilerHost) {
+	init {
+		registerRuntime(vm, host)
+	}
+
 	/**
 	 * [source] を、トップレベルのコードを `main()` に持つクラスとして登録する。
 	 *
@@ -59,9 +70,12 @@ class Compiler(private val vm: Mcvm, private val host: CompilerHost) {
 	fun compile(source: SourceFile): CompileResult {
 		val parser = Parser(source)
 		val script = parser.parse()
-		if (parser.errors.isNotEmpty()) return CompileResult.Failure(parser.errors)
+		val checker = Checker(source)
+		val checkedScript = checker.check(script)
+		val errors = (parser.errors + checker.errors).sortedBy { it.line }
+		if (errors.isNotEmpty()) return CompileResult.Failure(errors)
 
-		generate(vm, source.className, script)
+		generate(vm, source.className, checkedScript)
 		return CompileResult.Success
 	}
 }

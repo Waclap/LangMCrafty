@@ -180,6 +180,62 @@ class LineTest {
 		)
 	}
 
+	@Test
+	fun `ドル記号と空白で始まる行を式として実行し、値を捨てる`() {
+		val kit = ScriptTestKit()
+		// 値がスタックに残っていれば、1,024 個の上限を超えて例外になる。
+		kit.load("\$ 5\n\$\t1l\n\$ 2.5d\n\$ true\n".repeat(2000) + "\$ print(1)")
+
+		kit.run()
+
+		assertEquals(listOf("1"), kit.printed)
+	}
+
+	@Test
+	fun `式として読めない行を、行番号つきでエラーにする`() {
+		val errors = mapOf(
+			"\$" to (ErrorKind.UNEXPECTED_END to null),
+			"\$ (1" to (ErrorKind.UNEXPECTED_END to null),
+			"\$ print(1," to (ErrorKind.UNEXPECTED_END to null),
+			"\$ print(1))" to (ErrorKind.UNEXPECTED_TOKEN to ")"),
+			"\$ print(,)" to (ErrorKind.UNEXPECTED_TOKEN to ","),
+			"\$ 1 2" to (ErrorKind.UNEXPECTED_TOKEN to "2"),
+			"\$ あ" to (ErrorKind.UNEXPECTED_TOKEN to "あ"),
+			"\$ 😀" to (ErrorKind.UNEXPECTED_TOKEN to "😀"),
+			"\$ 1 + 2" to (ErrorKind.UNSUPPORTED_SYNTAX to "+"),
+			"\$ -(1)" to (ErrorKind.UNSUPPORTED_SYNTAX to "-"),
+			"\$ count" to (ErrorKind.UNSUPPORTED_SYNTAX to "count"),
+			"\$ print(\"1abc\")" to (ErrorKind.UNSUPPORTED_SYNTAX to "\""),
+			"\$ if (true) 1 else 2" to (ErrorKind.UNSUPPORTED_SYNTAX to "if"),
+			"\$ print(if (true) 1 else 2)" to (ErrorKind.UNSUPPORTED_SYNTAX to "if"),
+			"\$ when (1):" to (ErrorKind.UNSUPPORTED_SYNTAX to "when"),
+			"\$ print(when(1))" to (ErrorKind.UNSUPPORTED_SYNTAX to "when"),
+			"\$ print(\u30001)" to (ErrorKind.UNEXPECTED_TOKEN to "\u3000"),
+			"\$ print(1\u00a0)" to (ErrorKind.UNEXPECTED_TOKEN to "\u00a0"),
+			"\$ 1 in 2" to (ErrorKind.UNSUPPORTED_SYNTAX to "in"),
+			"\$ print(explode(1b))" to (ErrorKind.UNSUPPORTED_SYNTAX to "explode"),
+		)
+
+		assertEquals(
+			errors.values.mapIndexed { index, (kind, text) ->
+				CompileError("Test.lmc", index + 1, kind, listOfNotNull(text))
+			},
+			compileErrors(errors.keys.joinToString("\n")),
+		)
+	}
+
+	@Test
+	fun `構文エラーと、その前後の行の型のエラーを、行番号の順に報告する`() {
+		assertEquals(
+			listOf(
+				CompileError("Test.lmc", 1, ErrorKind.NUMBER_OUT_OF_RANGE, listOf("300b", "byte")),
+				unsupported(2, "for"),
+				CompileError("Test.lmc", 3, ErrorKind.NO_RETURN_VALUE),
+			),
+			compileErrors("\$ print(300b)\nfor 0..<10: (i)\n\$ print(print(1))"),
+		)
+	}
+
 	private fun run(source: String): List<String> = ScriptTestKit().run {
 		load(source)
 		run()

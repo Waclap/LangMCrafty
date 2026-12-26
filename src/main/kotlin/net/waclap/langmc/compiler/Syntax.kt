@@ -3,5 +3,30 @@
 
 package net.waclap.langmc.compiler
 
-/** Minecraft のコマンドとして実行する行。 */
-internal class CommandLine(val line: Int, val command: String)
+/** 構文木の文。 */
+internal sealed interface Statement {
+	val line: Int
+
+	/** Minecraft のコマンドとして実行する行。 */
+	class Command(override val line: Int, val command: String) : Statement
+
+	/** 式を実行し、値を捨てる行。 */
+	class Evaluate(override val line: Int, val expression: Expression) : Statement
+}
+
+/** 構文木の式。 */
+internal sealed interface Expression {
+	val line: Int
+
+	/** [text] は、直接付いた `-` と接尾辞を含む表記。[suffix] は小文字で、無ければ空。 */
+	class NumberLiteral(
+		override val line: Int,
+		val text: String,
+		val suffix: String,
+		val isDecimal: Boolean,
+	) : Expression
+
+	class BoolLiteral(override val line: Int, val value: Boolean) : Expression
+
+	class Call(override val line: Int, val name: String, val arguments: List<Expression>) : Expression
+}
