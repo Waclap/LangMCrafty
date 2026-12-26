@@ -290,8 +290,8 @@ class LineTest {
 	@Test
 	fun `ブロックの中の、対応していない構文を飛ばす`() {
 		assertErrors(
-			"if true:\n    while true:\n        \$ 1 2\n    \$ 3 4\nelse:\n    for a:\n        say b\n\$ 5 6",
-			unsupported(2, "while"), unexpected(4, "4"), unsupported(6, "for"), unexpected(8, "6"),
+			"if true:\n    for x: (i)\n        \$ 1 2\n    \$ 3 4\nelse:\n    for a:\n        say b\n\$ 5 6",
+			unsupported(2, "for"), unexpected(4, "4"), unsupported(6, "for"), unexpected(8, "6"),
 		)
 	}
 

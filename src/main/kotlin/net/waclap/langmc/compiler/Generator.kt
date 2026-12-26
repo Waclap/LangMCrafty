@@ -50,7 +50,13 @@ private class Output(path: String) {
 
 	/** 関数の末尾に出力する、コマンドの失敗の処理。 */
 	val failureHandlers = mutableListOf<FailureHandler>()
+
+	/** ループの、アンカーの番号。 */
+	val loopAnchors = mutableMapOf<Loop, LoopAnchors>()
 }
+
+/** [start] は条件の確認を始める位置、[end] はループの次の位置。 */
+private class LoopAnchors(val start: Int, val end: Int)
 
 /**
  * [line] の行のコマンドを実行中に起きた例外の処理。[start] のアンカーに置く。
@@ -141,6 +147,23 @@ private fun FrameImage.appendStatement(statement: CheckedStatement, output: Outp
 		}
 		is CheckedStatement.When -> appendSelection(statement.selection, output) { content ->
 			for (child in content) appendStatement(child, output)
+		}
+		is CheckedStatement.While -> {
+			val anchors = LoopAnchors(start = createAnchor(), end = createAnchor())
+			output.loopAnchors[statement.loop] = anchors
+			placeAnchor(anchors.start)
+			appendExpression(statement.condition, output)
+			append(I.SETF, I.JEL)
+			appendIndex(anchors.end)
+			for (child in statement.body) appendStatement(child, output)
+			append(I.JMP)
+			appendIndex(anchors.start)
+			placeAnchor(anchors.end)
+		}
+		is CheckedStatement.Jump -> {
+			val anchors = output.loopAnchors.getValue(statement.loop)
+			append(I.JMP)
+			appendIndex(if (statement.kind == JumpKind.BREAK) anchors.end else anchors.start)
 		}
 	}
 }

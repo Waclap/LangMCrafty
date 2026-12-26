@@ -28,6 +28,17 @@ internal sealed interface Statement {
 	/** `when` の文。[subject] を [cases] の値と上から順に比べ、最初に合ったものだけを実行する。間違いがあれば、[subject] は null。 */
 	class When(override val line: Int, val subject: Expression?, val cases: List<Case<List<Statement>>>) : Statement
 
+	/** [condition] が true の間、[body] を繰り返す。[label] は無ければ null。間違いがあって読み取れなければ、[condition] は null。 */
+	class While(
+		override val line: Int,
+		val label: String?,
+		val condition: Expression?,
+		val body: List<Statement>,
+	) : Statement
+
+	/** `break` か `continue`。[label] が null なら、一番内側のループに対して働く。 */
+	class Jump(override val line: Int, val kind: JumpKind, val label: String?) : Statement
+
 	/** 何もしない行。 */
 	class Pass(override val line: Int) : Statement
 
@@ -54,6 +65,17 @@ internal enum class DeclarationKind(val keyword: String) {
 	companion object {
 		/** 行頭の語が [head] の宣言の種類。宣言でなければ null。 */
 		fun of(head: String): DeclarationKind? = entries.find { it.keyword == head }
+	}
+}
+
+/** ループから抜ける処理と、次の繰り返しへ進む処理。[keyword] は、ソースでの行頭の語。 */
+internal enum class JumpKind(val keyword: String) {
+	BREAK("break"),
+	CONTINUE("continue");
+
+	companion object {
+		/** 行頭の語が [head] の処理の種類。`break` でも `continue` でもなければ null。 */
+		fun of(head: String): JumpKind? = entries.find { it.keyword == head }
 	}
 }
 

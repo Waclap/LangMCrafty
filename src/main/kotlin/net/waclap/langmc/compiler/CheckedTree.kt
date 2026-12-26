@@ -58,7 +58,21 @@ internal sealed interface CheckedStatement {
 	class If(override val line: Int, val branches: List<CheckedBranch>) : CheckedStatement
 
 	class When(override val line: Int, val selection: Selection<List<CheckedStatement>>) : CheckedStatement
+
+	/** `bool` の [condition] が true の間、[body] を繰り返す。 */
+	class While(
+		override val line: Int,
+		val loop: Loop,
+		val condition: CheckedExpression,
+		val body: List<CheckedStatement>,
+	) : CheckedStatement
+
+	/** [loop] を抜けるか、[loop] の条件の確認に進む。[loop] は、この文を囲むループのどれか。 */
+	class Jump(override val line: Int, val kind: JumpKind, val loop: Loop) : CheckedStatement
 }
+
+/** 1 つのループを表し、[CheckedStatement.Jump] の対象を示す。[label] は、無ければ null。 */
+internal class Loop(val label: String?)
 
 /** `bool` の [condition] が true のときに実行するブロック。`else` では、[condition] が null。 */
 internal class CheckedBranch(val condition: CheckedExpression?, val body: List<CheckedStatement>)

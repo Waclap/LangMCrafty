@@ -5,6 +5,8 @@ package net.waclap.langmc.compiler
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import net.waclap.mcvm.interpreter.McvmInstructionLimitException
 
 class ControlFlowTest {
 	@Test
@@ -1016,6 +1018,283 @@ class ControlFlowTest {
 		val values = (1..3000).joinToString("") { "    case $it -> $it\n" }
 		assertPrinted("val x = when 3000:\n$values    else -> 0\n§ print(x)", "3000")
 		assertPrinted("when 3000:\n    case ${(1..3000).joinToString()}:\n        § print(1)", "1")
+	}
+
+	@Test
+	fun `while の条件が true の間、ブロックを繰り返す`() {
+		val kit = run(
+			"""
+			var i = 0
+			while i < 3: // コメント
+
+			# コメント
+			    say §i
+			    § i++
+			say end
+			while (i > 0 &&
+			i != 1):
+			    § i--
+			    say §i
+			while false:
+			    say never
+			while run("return §i") == 1:
+			    § i = 0
+			""".trimIndent(),
+		)
+
+		assertEquals(
+			listOf("say 0", "say 1", "say 2", "say end", "say 2", "say 1", "return 1", "return 0"),
+			kit.commands,
+		)
+	}
+
+	@Test
+	fun `break と continue を、if と when の中からも、一番内側の while に対して働かせる`() {
+		val kit = run(
+			"""
+			var i = 0
+			while (i += 1) < 10:
+			    if i == 2:
+			        continue
+			        say never
+			    elif i > 5:
+			        say break
+			        break
+			    when i:
+			        case 3:
+			            if true:
+			                continue // コメント
+			        case 4:
+			            pass
+			        else:
+			            var j = 0
+			            while true:
+			                § j++
+			                when j:
+			                    case 1:
+			                        continue
+			                    case 3:
+			                        break
+			                say §i-§j
+			    say §i
+			say end §i
+			""".trimIndent(),
+		)
+
+		assertEquals(listOf("say 1-2", "say 1", "say 4", "say 5-2", "say 5", "say break", "say end 6"), kit.commands)
+	}
+
+	@Test
+	fun `ラベルを付けた外側の while に対して、break と continue を働かせる`() {
+		val kit = run(
+			"""
+			var i = 0
+			while@outer (i += 1) < 10:
+			    var j = 0
+			    while@inner true:
+			        § j++
+			        say §i §j
+			        if j == 1:
+			            continue@inner
+			        when i:
+			            case 1:
+			                continue@outer
+			            case 2:
+			                break@inner
+			            case 3:
+			                while true:
+			                    break@outer
+			        say never
+			    say after §i
+			say end
+			""".trimIndent(),
+		)
+
+		assertEquals(
+			listOf("say 1 1", "say 1 2", "say 2 1", "say 2 2", "say after 2", "say 3 1", "say 3 2", "say end"),
+			kit.commands,
+		)
+	}
+
+	@Test
+	fun `並んだ while には、同じラベルを付けられる`() {
+		val loop = "while@a true:\n    val a = 1\n    while true:\n        break@a\n"
+		assertEquals(listOf("say end"), run("$loop${loop}say end").commands)
+		assertErrors(
+			"while@a true:\n    if true:\n        while@a true:\n            break@a\n    break@a",
+			error(3, ErrorKind.DUPLICATE_LABEL, "a"),
+		)
+	}
+
+	@Test
+	fun `ブロックの中で宣言した変数を、繰り返すたびに初期化し、外では使えない`() {
+		assertPrinted(
+			"var i = 0\nwhile i < 3:\n    var a = 0\n    var s = \"\"\n    var l = 0l\n    const C = 1\n" +
+				"    § a += ++i\n    § s += \"§i\"\n    § l += 1l\n    § print(\"§a§s§l§C\")\nval a = 5\n§ print(a)",
+			"1111", "2211", "3311", "5",
+		)
+		assertErrors(
+			"while a == 1:\n    val a = 1\n    const C = 1\n§ a\n§ C\nval i = 1\nwhile true:\n    val i = 2",
+			error(1, ErrorKind.UNKNOWN_VARIABLE, "a"),
+			error(4, ErrorKind.UNKNOWN_VARIABLE, "a"),
+			error(5, ErrorKind.UNKNOWN_VARIABLE, "C"),
+			error(8, ErrorKind.DUPLICATE_VARIABLE, "i"),
+		)
+	}
+
+	@Test
+	fun `bool ではない while の条件をエラーにする`() = assertErrors(
+		"while 1:\n    § x\nwhile@a \"a\":\n    break@a\nwhile print(1):\n    pass",
+		error(1, ErrorKind.TYPE_MISMATCH, "bool", "int"),
+		error(2, ErrorKind.UNKNOWN_VARIABLE, "x"),
+		error(3, ErrorKind.TYPE_MISMATCH, "bool", "string"),
+		error(5, ErrorKind.NO_RETURN_VALUE),
+	)
+
+	@Test
+	fun `while の外の break と continue、囲んでいる while に無いラベルをエラーにする`() {
+		assertErrors(
+			"""
+			break
+			if true:
+			    continue
+			when 1:
+			    case 1:
+			        break@a
+			while@a true:
+			    while@b true:
+			        continue@c
+			    break@b
+			    § x
+			continue@a
+			""".trimIndent(),
+			error(1, ErrorKind.JUMP_OUTSIDE_LOOP, "break"),
+			error(3, ErrorKind.JUMP_OUTSIDE_LOOP, "continue"),
+			error(6, ErrorKind.JUMP_OUTSIDE_LOOP, "break"),
+			error(9, ErrorKind.UNKNOWN_LABEL, "c"),
+			error(10, ErrorKind.UNKNOWN_LABEL, "b"),
+			error(11, ErrorKind.UNKNOWN_VARIABLE, "x"),
+			error(12, ErrorKind.JUMP_OUTSIDE_LOOP, "continue"),
+		)
+	}
+
+	@Test
+	fun `ラベルとして読めない行をエラーにし、ブロックを続けて調べる`() {
+		val spaced = ErrorKind.SPACED_LABEL to emptyList<String>()
+		val labels = mapOf(
+			" @a" to spaced,
+			"@ a" to spaced,
+			"\t@\ta" to spaced,
+			"/* */@a" to spaced,
+			"@/* */a" to spaced,
+			"@" to (ErrorKind.UNEXPECTED_END to emptyList()),
+			" @ // a" to (ErrorKind.UNEXPECTED_END to emptyList()),
+			"@if" to (ErrorKind.INVALID_NAME to listOf("if")),
+			"@_" to (ErrorKind.INVALID_NAME to listOf("_")),
+			"@1" to (ErrorKind.UNEXPECTED_TOKEN to listOf("1")),
+			"@1a" to (ErrorKind.INVALID_NUMBER to listOf("1a")),
+			"@\"a\"" to (ErrorKind.UNEXPECTED_TOKEN to listOf("\"a\"")),
+			"@@a" to (ErrorKind.UNEXPECTED_TOKEN to listOf("@")),
+			"@a@b" to (ErrorKind.UNEXPECTED_TOKEN to listOf("@")),
+			"@あ" to (ErrorKind.UNEXPECTED_TOKEN to listOf("あ")),
+		)
+		for ((label, expected) in labels) {
+			val (kind, args) = expected
+			val jumpError = error(2, kind, *args.toTypedArray())
+			for (head in listOf("break", "continue")) {
+				assertErrors("while true:\n    $head$label\n    § x", jumpError, error(3, ErrorKind.UNKNOWN_VARIABLE, "x"))
+			}
+			if (kind == ErrorKind.UNEXPECTED_END) continue
+			assertErrors(
+				"while$label true:\n    § x\n    break", jumpError.copy(line = 1), error(2, ErrorKind.UNKNOWN_VARIABLE, "x"),
+			)
+		}
+		assertErrors("while@:\n    break", error(1, ErrorKind.UNEXPECTED_TOKEN, ":"))
+		assertErrors("while@ true:\n    break", error(1, ErrorKind.SPACED_LABEL))
+	}
+
+	@Test
+	fun `while の始まりの行に間違いがあっても、ブロックとラベルを続けて調べる`() {
+		val errors = mapOf(
+			"while@a:" to error(1, ErrorKind.UNEXPECTED_TOKEN, ":"),
+			"while@a" to error(1, ErrorKind.MISSING_BLOCK_COLON),
+			"while@a true" to error(1, ErrorKind.MISSING_BLOCK_COLON),
+			"while@a 1 2:" to error(1, ErrorKind.UNEXPECTED_TOKEN, "2"),
+			"while@a true: say a" to error(1, ErrorKind.BLOCK_ON_SAME_LINE),
+			"while@a \"b:" to error(1, ErrorKind.UNCLOSED_QUOTE, "\""),
+			"while @a true:" to error(1, ErrorKind.SPACED_LABEL),
+			"while@a :{1} == 1:" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, ":"),
+			"while@a when 1:" to error(1, ErrorKind.WHEN_NOT_AT_LINE_END),
+		)
+		for ((header, expected) in errors) {
+			assertErrors(
+				"$header\n    § 3 4\n    break@a\n    continue@b",
+				expected, error(2, ErrorKind.UNEXPECTED_TOKEN, "4"), error(4, ErrorKind.UNKNOWN_LABEL, "b"),
+			)
+			assertErrors(header, expected)
+		}
+		assertErrors("while true:\nsay a", error(1, ErrorKind.EMPTY_BLOCK))
+		assertErrors("while true:\n    break\nelse:\n    say a", error(3, ErrorKind.ELSE_WITHOUT_IF, "else"))
+	}
+
+	@Test
+	fun `break と continue の後に続く文字をエラーにする`() {
+		for (head in listOf("break", "continue", "break@a", "continue@a")) {
+			for ((rest, token) in listOf(" say a" to "say", " 1" to "1", ":" to ":", ":\n        § 1 2" to ":", " // a\n    § )" to ")")) {
+				val line = if (token == ")") 3 else 2
+				assertErrors("while@a true:\n    $head$rest", error(line, ErrorKind.UNEXPECTED_TOKEN, token))
+			}
+		}
+	}
+
+	@Test
+	fun `対応していない for の中の break と continue を報告しない`() = assertErrors(
+		"for@a list: (x)\n    break@a\n    continue\nwhile true:\n    for list: (x)\n        break@b\n    break",
+		error(1, ErrorKind.UNSUPPORTED_LINE, "for"),
+		error(5, ErrorKind.UNSUPPORTED_LINE, "for"),
+	)
+
+	@Test
+	fun `繰り返しの条件、ブロック、後の行で起きた例外の行を返す`() {
+		val sources = mapOf(
+			"var i = 2\nwhile 1 / i >= 0:\n    § i--\n    say a" to 2,
+			"var i = 2\nwhile (true &&\n1 / i >= 0):\n    § i--\n    if i == 1:\n        continue\n    say a" to 3,
+			"var i = 2\nwhile true:\n    § i--\n    § 1 / i\n    say a" to 4,
+			"while true:\n    if true:\n        break\n    say a\n§ 1 / 0" to 5,
+		)
+		for ((source, line) in sources) {
+			val kit = ScriptTestKit()
+			kit.load(source.withDollars())
+			assertEquals(line, kit.runError().line, source)
+		}
+	}
+
+	@Test
+	fun `何度繰り返しても、値と例外を捕まえる範囲を残さない`() {
+		// 残っていれば、1,024 個の上限を超えて例外になる。
+		val bodies = listOf(
+			"    fail\n    if i % 2 == 0:\n        continue\n    invalid",
+			"    say §i\n    if run(\"fail\") == 0:\n        continue",
+			"    while true:\n        fail §i\n        break",
+			"    while true:\n        § 1.5d + run(\"fail\")\n        continue@a",
+			"    when \"§i\":\n        case \"0\":\n            break\n        else:\n            continue",
+			"    val x = 1l + when i:\n        case 0 -> 1l\n        else -> (long) run(\"invalid\")\n    § x\n    continue",
+		)
+		for (body in bodies) {
+			val kit = run("var i = 0\nwhile@a (i += 1) <= 1500:\n$body\n§ print(i)")
+			assertEquals(listOf("1501"), kit.printed, body)
+		}
+	}
+
+	@Test
+	fun `終わらない while を、命令数の上限で止める`() {
+		for (body in listOf("pass", "continue", "fail")) {
+			val kit = ScriptTestKit()
+			kit.load("while true:\n    $body\nsay never")
+
+			assertFailsWith<McvmInstructionLimitException> { kit.run() }
+			assertEquals(false, "say never" in kit.commands)
+		}
 	}
 
 	private fun run(source: String): ScriptTestKit = ScriptTestKit().apply {

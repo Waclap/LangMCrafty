@@ -17,6 +17,9 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	/** 今の行で使える定数。[variables] と同じ名前は入らない。 */
 	private var constants = mutableMapOf<String, CheckedExpression.Constant>()
 
+	/** 今の行を囲むループ。内側のものほど後に並ぶ。 */
+	private val loops = mutableListOf<Loop>()
+
 	fun check(script: List<Statement>) = CheckedBody(checkBlock(script), locals)
 
 	/** [statements] を調べ、その中で宣言された変数と定数を、使えない状態に戻す。 */
@@ -43,11 +46,36 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		}
 		is Statement.When ->
 			CheckedStatement.When(statement.line, checkSelection(statement.subject, statement.cases) { checkBlock(it) })
+		is Statement.While -> checkWhile(statement)
+		is Statement.Jump -> checkJump(statement)
 		is Statement.Pass -> null
 		is Statement.InvalidDeclare -> {
 			for (name in statement.names) addUnknownVariable(name)
 			null
 		}
+	}
+
+	private fun checkWhile(statement: Statement.While): CheckedStatement {
+		val line = statement.line
+		val label = statement.label
+		if (label != null && loops.any { it.label == label }) report(line, ErrorKind.DUPLICATE_LABEL, label)
+		val condition = statement.condition?.let { checkValue(it, Type.BOOL) } ?: CheckedExpression.Invalid(line)
+		val loop = Loop(label)
+		loops += loop
+		val body = checkBlock(statement.body)
+		loops.removeLast()
+		return CheckedStatement.While(line, loop, condition, body)
+	}
+
+	private fun checkJump(statement: Statement.Jump): CheckedStatement? {
+		val label = statement.label
+		val loop = loops.lastOrNull { label == null || it.label == label }
+		when {
+			loop != null -> return CheckedStatement.Jump(statement.line, statement.kind, loop)
+			label == null || loops.isEmpty() -> report(statement.line, ErrorKind.JUMP_OUTSIDE_LOOP, statement.kind.keyword)
+			else -> report(statement.line, ErrorKind.UNKNOWN_LABEL, label)
+		}
+		return null
 	}
 
 	private fun checkCommand(statement: Statement.Command): CheckedStatement {

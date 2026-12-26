@@ -75,6 +75,7 @@ internal class Parser(private val source: SourceFile) {
 		line.head == "*" -> parseCommand(line, line.indent.length + line.head.length)
 		line.head == "if" || line.head in BRANCH_HEADS -> parseIf(line)
 		line.head == "when" -> parseWhen(line)
+		line.head == "while" -> parseWhile(line)
 		line.isCode -> parseCode(line)
 		else -> parseCommand(line, line.indent.length)
 	}
@@ -102,10 +103,26 @@ internal class Parser(private val source: SourceFile) {
 		return Branch(condition, parseContent(line, errorCount))
 	}
 
-	/** ブロックを始める [line] を、[parse] で読む。[isCase] は、`when` の中の行なら true。間違いがあれば、報告して null を返す。 */
-	private fun <T> parseBlockStart(line: SourceLine, isCase: Boolean = false, parse: StatementParser.() -> T): T? {
+	/** `while` と、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。 */
+	private fun parseWhile(line: SourceLine): Statement {
+		val errorCount = errors.size
 		val lexer = Lexer(reader, line, line.indent.length + line.head.length)
 		val parser = StatementParser(lexer.tokenize())
+		val condition = parseBlockStart(line, lexer, parser) {
+			skipLabel(line)
+			parseBranchStart(line)
+		}
+		return Statement.While(line.number, parser.label, condition, parseContent(line, errorCount))
+	}
+
+	/** ブロックを始める [line] を、[parse] で読む。[isCase] は、`when` の中の行なら true。間違いがあれば、報告して null を返す。 */
+	private fun <T> parseBlockStart(
+		line: SourceLine,
+		lexer: Lexer = Lexer(reader, line, line.indent.length + line.head.length),
+		parser: StatementParser = StatementParser(lexer.tokenize()),
+		isCase: Boolean = false,
+		parse: StatementParser.() -> T,
+	): T? {
 		return try {
 			// 同じ行の中身は式とは限らないので、字句の間違いより先に調べる。
 			if (isCase) parser.checkCaseSeparator(":")
@@ -274,7 +291,8 @@ internal class Parser(private val source: SourceFile) {
 	private companion object {
 		val CLOSING_BRACKETS = setOf(")", "]", "}")
 		val BRANCH_HEADS = setOf("elif", "else")
-		val SUPPORTED_HEADS = setOf("$", "pass") + DeclarationKind.entries.map { it.keyword }
+		val SUPPORTED_HEADS =
+			setOf("$", "pass") + DeclarationKind.entries.map { it.keyword } + JumpKind.entries.map { it.keyword }
 	}
 }
 
@@ -323,14 +341,36 @@ private class StatementParser(
 		get() = tokens[index]
 
 	fun parseStatement(line: SourceLine): Statement {
-		val kind = DeclarationKind.of(line.head)
+		val declaration = DeclarationKind.of(line.head)
+		val jump = JumpKind.of(line.head)
 		val statement = when {
-			kind != null -> parseDeclare(line.number, kind)
+			declaration != null -> parseDeclare(line.number, declaration)
+			jump != null -> {
+				skipLabel(line)
+				Statement.Jump(line.number, jump, label)
+			}
 			line.head == "pass" -> Statement.Pass(line.number)
 			else -> Statement.Evaluate(line.number, parseExpression())
 		}
 		expectEnd()
 		return statement
+	}
+
+	/** 行頭の語に付けた `@` の後の名前。`@` の前後に間違いがあっても読み取る。無ければ null。 */
+	val label: String?
+		get() = tokens.getOrNull(1)?.takeIf { it is Token.Name && tokens.first().text == "@" }?.text
+
+	/** [line] の行頭の語に付けたラベルがあれば、正しいことを確かめて読み飛ばす。 */
+	fun skipLabel(line: SourceLine) {
+		if (current.text != "@") return
+		index++
+		val name = current
+		if (name !is Token.Name) fail(emptySet())
+		if (!line.text.startsWith("@${name.text}", line.head.length)) {
+			throw SyntaxException(line.number, ErrorKind.SPACED_LABEL)
+		}
+		checkName(name)
+		index++
 	}
 
 	fun expectEnd() {
@@ -348,13 +388,15 @@ private class StatementParser(
 	private val separator: IndexedValue<Token>? by lazy {
 		var depth = 0
 		var ternaryCount = 0
+		// ラベルの `@名前` は、値として数えない。
+		val start = if (label == null) 0 else 2
 		tokens.withIndex().find { (index, token) ->
 			when (token.text) {
 				"(", "[", "{" -> depth++
 				")", "]", "}" -> depth = maxOf(depth - 1, 0)
 				"?" -> if (depth == 0) ternaryCount++
 			}
-			val isAfterValue = index > 0 && tokens[index - 1].let { it !is Token.Symbol || it.text in VALUE_ENDS }
+			val isAfterValue = index > start && tokens[index - 1].let { it !is Token.Symbol || it.text in VALUE_ENDS }
 			val startsValue = !isAfterValue && tokens.getOrNull(index + 1)?.text == "{"
 			depth == 0 && (token.text == "->" || token.text == ":" && !startsValue && ternaryCount-- == 0)
 		}
@@ -398,7 +440,7 @@ private class StatementParser(
 		return values
 	}
 
-	/** `if` か `elif` か `else` か `when` の行を、行末の `:` まで読み、条件か調べる値を返す。`else` では null。 */
+	/** `if` か `elif` か `else` か `when` か `while` の行を、行末の `:` まで読み、条件か調べる値を返す。`else` では null。 */
 	fun parseBranchStart(line: SourceLine): Expression? {
 		var condition: Expression? = null
 		if (line.head != "else") {
