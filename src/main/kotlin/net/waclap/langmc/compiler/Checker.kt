@@ -26,6 +26,9 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 
 	private val constantEvaluator = ConstantEvaluator()
 
+	/** コマンド行に埋め込んだ定数の式を計算する。間違いを報告しないので、[constantEvaluator] とは分ける。 */
+	private val commandEvaluator = ConstantEvaluator()
+
 	/** 関数の中から使えない、トップレベルの変数。トップレベルのコードを調べ終わるまでは空。 */
 	private var topLevelVariables = emptyMap<String, LocalVariable>()
 
@@ -225,7 +228,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 
 	private fun checkCommand(statement: Statement.Command): CheckedStatement {
 		val line = statement.line
-		val command = checkExpression(statement.command)
+		val command = foldConstants(checkExpression(statement.command))
 		if (command is CheckedExpression.Constant) {
 			host.findCommandError(toText(command.value))?.let { report(line, ErrorKind.INVALID_COMMAND, it) }
 		} else if (command is CheckedExpression.Template) {
@@ -237,6 +240,24 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			if (isChecked && !host.commandExists(head)) report(line, ErrorKind.UNKNOWN_COMMAND, head)
 		}
 		return CheckedStatement.Command(line, command, locals.commandText)
+	}
+
+	/**
+	 * [command] に埋め込んだ式のうち、`const` の値として書けるものを計算する。
+	 *
+	 * 0 での割り算のように計算できない式は、実行時に例外にするため、そのまま残す。
+	 */
+	private fun foldConstants(command: CheckedExpression): CheckedExpression {
+		if (command !is CheckedExpression.Template) return command
+
+		val folded = CheckedExpression.Template(command.line, command.parts.map { evaluateOrNull(it) ?: it })
+		return evaluateOrNull(folded) ?: folded
+	}
+
+	private fun evaluateOrNull(expression: CheckedExpression): CheckedExpression.Constant? = try {
+		commandEvaluator.evaluate(expression)?.let { CheckedExpression.Constant(expression.line, expression.type, it) }
+	} catch (_: ConstantException) {
+		null
 	}
 
 	private fun checkDeclare(statement: Statement.Declare): CheckedStatement? {
@@ -532,17 +553,21 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			val type = value.literalType ?: checkedValues[value]?.type
 			if (type == Type.UNKNOWN) type else type?.let { literalType?.commonWith(it) }
 		}.distinct()
-		// 複数の型と比べるリテラルは、どの型とも比べられる `double` にする。
-		val required = if (subjectTypes.size > 1) Type.DOUBLE else subjectTypes.singleOrNull()
+		// 複数の型と比べるリテラルは、どの型の値も表せる `double` で計算しておき、`float` とは `float` に変換して比べる。
+		val hasManyTypes = subjectTypes.size > 1
+		val required = if (hasManyTypes) Type.DOUBLE else subjectTypes.singleOrNull()
 		val checkedSubject = subject?.let { checkOperand(it, required) } ?: CheckedExpression.Invalid(0)
 		val subjectType = checkedSubject.type
 
 		val checkedCases = cases.map { case ->
 			val operands = case.values?.map { value ->
-				val operand = checkedValues[value] ?: checkOperand(value, subjectType)
+				val valueType = value.literalType ?: checkedValues[value]?.type
+				val isFloat = hasManyTypes && valueType != null && literalType?.commonWith(valueType) == Type.FLOAT
+				val comparedType = if (isFloat) Type.FLOAT else subjectType
+				val operand = checkedValues[value] ?: checkOperand(value, comparedType)
 				if (subjectType == Type.UNKNOWN || operand.type == Type.UNKNOWN) return@map operand
 
-				val type = subjectType commonWith operand.type
+				val type = comparedType commonWith operand.type
 				type?.let { operand.convertTo(it) } ?: invalid(
 					value.line, ErrorKind.INVALID_OPERANDS,
 					BinaryOperator.EQUAL.symbol, subjectType.sourceName, operand.type.sourceName,

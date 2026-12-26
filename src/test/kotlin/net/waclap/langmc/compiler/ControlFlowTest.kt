@@ -577,6 +577,42 @@ class ControlFlowTest {
 	}
 
 	@Test
+	fun `型の違う case があっても、それぞれの値を単独の == と同じ規則で比べる`() {
+		val header = "val i = 16777217\nval f = 0.1\nval g = 16777216.0\nval d = 0.1d\nval e = 16777217.0d\nval t = true\n"
+		val subjects = listOf("0.1", "-0.1", "16777217", "16777217.0", "(t ? 0.1 : 1.0)", "(t ? 16777217 : 1)")
+		val values = listOf("i", "f", "-f", "g", "d", "-d", "e", "0.1", "0.1d", "16777217", "16777216.0", "1")
+		for (subject in subjects) {
+			// どの順に並べても、最初に単独で合う値が選ばれる。
+			for (order in listOf(values, values.reversed(), values.sorted())) {
+				val equal = run(header + order.joinToString("\n") { "§ print($subject == $it)" }).printed
+				val expected = order.indices.filter { equal[it] == "true" }
+				for (start in order.indices) {
+					val cases = order.drop(start).mapIndexed { index, value -> "    case $value -> ${start + index}\n" }
+					val source = "${header}val r = when $subject:\n${cases.joinToString("")}    else -> -1\n§ print(r)"
+					assertEquals(listOf("${expected.find { it >= start } ?: -1}"), run(source).printed, source)
+				}
+			}
+		}
+		assertPrinted(
+			"""
+			const F = 0.1
+			const A = when 0.1:
+			    case F -> "float"
+			    case 0.1d -> "double"
+			    else -> "else"
+			val f = 0.1
+			§ print(A)
+			when 0.1:
+			    case f:
+			        § print("float")
+			    case 0.1d:
+			        § print("double")
+			""".trimIndent(),
+			"float", "float",
+		)
+	}
+
+	@Test
 	fun `when の比較できない値を、それぞれの行でエラーにする`() {
 		assertErrors(
 			"""

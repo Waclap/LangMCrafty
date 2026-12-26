@@ -320,12 +320,14 @@ class CommandTest {
 			*return 1
 			* say \§x
 			§HEAD §COUNT §{"<§{COUNT}>"} §{1.0}
+			§{HEAD + "x"} §{COUNT + 1} §{COUNT > 2 ? "a" : "b"} §{(double) COUNT}
 			say a \
 			  §COUNT \
 			  b
 			*
 			""",
-			"command: say a", "command: return 1", "command: say §x", "command: say 3 <3> 1.0", "command: say a 3 b",
+			"command: say a", "command: return 1", "command: say §x", "command: say 3 <3> 1.0", "command: sayx 4 a 3.0",
+			"command: say a 3 b",
 			"command: ",
 		)
 	}
@@ -343,7 +345,9 @@ class CommandTest {
 			say \
 			  §{x + 1}
 			minecraft:say a §x
-			say §{ONE + 1}
+			say §{ONE / 0}
+			§{HEAD + "x"} §{ONE + 1} §x
+			say §{ONE + 1} §{run("a")}
 			explode(§x)
 			explode(§x, 1)
 			a\§§x b
@@ -353,9 +357,32 @@ class CommandTest {
 			mc:§HEAD §x
 			x§ARGUMENT§x
 			""",
-			"head: say", "head: return", "head: say", "head: minecraft:say", "head: say", "head: explode(",
-			"head: explode(", "head: a§", "head: say,", "head: あ", "head: say", "head: mc:say", "head: xab",
+			"head: say", "head: return", "head: say", "head: minecraft:say", "head: say", "head: sayx",
+			"head: say", "head: explode(", "head: explode(", "head: a§", "head: say,", "head: あ", "head: say", "head: mc:say", "head: xab",
 		)
+	}
+
+	@Test
+	fun `定数の計算を埋め込んだ行を、計算した結果で実行する`() = assertCommands(
+		"""
+		const N = 1
+		val x = 5
+		say §{N + 1} §{N / 2.0}
+		say §{N + 1} §{x + N}
+		§{"sa" + "y"} §N
+		""",
+		"say 2 0.5", "say 2 6", "say 1",
+	)
+
+	@Test
+	fun `計算できない定数の式を埋め込んだ行は、実行時に例外で止める`() {
+		for (expression in listOf("1 / 0", "2 ** -1")) {
+			val kit = ScriptTestKit()
+			kit.load("say a\nsay §{$expression}\nsay b".withDollars())
+			val error = kit.runError()
+			assertEquals("ArithmeticException" to 2, error.kind to error.line, expression)
+			assertEquals(listOf("say a"), kit.commands, expression)
+		}
 	}
 
 	@Test
@@ -365,7 +392,6 @@ class CommandTest {
 		val x = 1
 		§x foo
 		§{x} foo
-		§{PREFIX + "a"} foo
 		*§x
 		say§x foo
 		a_B-1.c:§x[ foo
