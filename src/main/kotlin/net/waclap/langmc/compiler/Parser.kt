@@ -61,7 +61,7 @@ internal class Parser(private val source: SourceFile) {
 		} catch (e: SyntaxException) {
 			report(e.line, e.kind, *e.args)
 			skipBlock(line)
-			if (line.head in DECLARATION_HEADS) Statement.InvalidDeclare(line.number, parser.declaredNames()) else null
+			DeclarationKind.of(line.head)?.let { Statement.InvalidDeclare(line.number, parser.declaredNames()) }
 		}
 	}
 
@@ -99,9 +99,7 @@ internal class Parser(private val source: SourceFile) {
 	}
 
 	private companion object {
-		val DECLARATION_HEADS = setOf("val", "var", "const")
-
-		val SUPPORTED_HEADS = setOf("$", "val", "var")
+		val SUPPORTED_HEADS = setOf("$") + DeclarationKind.entries.map { it.keyword }
 	}
 }
 
@@ -143,7 +141,9 @@ private class StatementParser(private val tokens: List<Token>) {
 		get() = tokens[index]
 
 	fun parseStatement(line: SourceLine): Statement {
-		val statement = if (line.head == "$") Statement.Evaluate(line.number, parseExpression()) else parseDeclare(line)
+		val kind = DeclarationKind.of(line.head)
+		val statement =
+			if (kind == null) Statement.Evaluate(line.number, parseExpression()) else parseDeclare(line.number, kind)
 		if (current !is Token.End) fail()
 		return statement
 	}
@@ -157,26 +157,31 @@ private class StatementParser(private val tokens: List<Token>) {
 		.filter { it is Token.Name && it.text !in INVALID_NAMES }
 		.map { it.text }
 
-	private fun parseDeclare(line: SourceLine): Statement {
+	private fun parseDeclare(line: Int, kind: DeclarationKind): Statement {
+		val isConst = kind == DeclarationKind.CONST
 		val name = current
 		if (name !is Token.Name) {
-			// クラスの分解。
-			if (name.text == "(") unsupported(name)
+			// クラスの分解。定数にはできない。
+			if (name.text == "(" && !isConst) unsupported(name)
 			fail(emptySet())
 		}
 		index++
-		// 複数の値の受け取り。
-		if (current.text == ",") unsupported(current)
+		// 複数の値の受け取り。関数の結果なので、定数にはできない。
+		if (current.text == ",") {
+			if (isConst) fail(emptySet())
+			unsupported(current)
+		}
 		checkName(name)
 
 		val type = if (accept(":")) parseType() else null
 		if (current is Token.End) {
+			if (isConst) throw SyntaxException(name.line, ErrorKind.MISSING_CONSTANT_VALUE, name.text)
 			if (type == null) throw SyntaxException(name.line, ErrorKind.MISSING_TYPE_AND_VALUE, name.text)
-			val declaration = "${line.head} ${name.text}: ${type.sourceName}"
+			val declaration = "${kind.keyword} ${name.text}: ${type.sourceName}"
 			throw SyntaxException(name.line, ErrorKind.UNSUPPORTED_SYNTAX, declaration)
 		}
 		if (!accept("=")) fail(if (type == null) emptySet() else UNSUPPORTED_TYPE_SUFFIXES)
-		return Statement.Declare(line.number, name.text, line.head == "val", type, parseExpression())
+		return Statement.Declare(line, name.text, kind, type, parseExpression())
 	}
 
 	private fun parseType(): Type {

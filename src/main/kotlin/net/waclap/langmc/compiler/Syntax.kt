@@ -13,17 +13,29 @@ internal sealed interface Statement {
 	/** 式を実行し、値を捨てる行。 */
 	class Evaluate(override val line: Int, val expression: Expression) : Statement
 
-	/** 変数の宣言。[type] は、省略されていれば null。 */
+	/** 変数か定数の宣言。[type] は、省略されていれば null。 */
 	class Declare(
 		override val line: Int,
 		val name: String,
-		val isReadOnly: Boolean,
+		val kind: DeclarationKind,
 		val type: Type?,
 		val value: Expression,
 	) : Statement
 
 	/** 間違いがあって読み取れなかった宣言。[names] を使う後の行で、エラーを追加しないために残す。 */
 	class InvalidDeclare(override val line: Int, val names: List<String>) : Statement
+}
+
+/** 宣言の種類。[keyword] は、ソースでの行頭の語。 */
+internal enum class DeclarationKind(val keyword: String) {
+	VAL("val"),
+	VAR("var"),
+	CONST("const");
+
+	companion object {
+		/** 行頭の語が [head] の宣言の種類。宣言でなければ null。 */
+		fun of(head: String): DeclarationKind? = entries.find { it.keyword == head }
+	}
 }
 
 /** 構文木の式。 */

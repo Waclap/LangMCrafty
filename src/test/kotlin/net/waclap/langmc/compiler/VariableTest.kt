@@ -268,7 +268,11 @@ class VariableTest {
 			"val x: Player = 1" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "Player"),
 			"val _, x = f()" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, ","),
 			"val (_, x) = f()" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "("),
-			"const x = 1" to error(1, ErrorKind.UNSUPPORTED_LINE, "const"),
+			"const x" to error(1, ErrorKind.MISSING_CONSTANT_VALUE, "x"),
+			"const _, x = 1" to error(1, ErrorKind.UNEXPECTED_TOKEN, ","),
+			"const x = 1 / 0" to error(1, ErrorKind.DIVISION_BY_ZERO),
+			"const x: byte = 1" to error(1, ErrorKind.TYPE_MISMATCH, "byte", "int"),
+			"const x = \"${'$'}y\"" to error(1, ErrorKind.UNKNOWN_VARIABLE, "y"),
 		)
 
 		for ((declaration, expected) in declarations) {
@@ -283,11 +287,252 @@ class VariableTest {
 		}
 	}
 
+	@Test
+	fun `定数を宣言して、値、文字列、コマンドで使う`() {
+		val kit = ScriptTestKit()
+		kit.load(
+			"""
+			const EXPLOSION_RADIUS = 10.0d
+			const EXPLOSION_RADIUS_SQR: double = EXPLOSION_RADIUS ** 2
+			const NAME = "zombie"
+			const TARGET = "@e[type=${'$'}NAME,distance=..${'$'}{(int) EXPLOSION_RADIUS + 2}]"
+			const HALF: float = 1
+			var x = EXPLOSION_RADIUS_SQR
+			${'$'} x += EXPLOSION_RADIUS
+			${'$'} print(x)
+			${'$'} print(HALF / 2)
+			kill ${'$'}TARGET
+			say ${'$'}NAME ${'$'}{HALF} ${'$'}{EXPLOSION_RADIUS + 1}
+			""".trimIndent(),
+		)
+
+		kit.run()
+		kit.run()
+
+		assertEquals(listOf("110.0", "0.5", "110.0", "0.5"), kit.printed)
+		val commands = listOf("kill @e[type=zombie,distance=..12]", "say zombie 1.0 11.0")
+		assertEquals(commands + commands, kit.commands)
+	}
+
+	@Test
+	fun `すべての型の定数を使う`() {
+		val values = listOf(
+			"true" to "true", "'あ'" to "あ", "-128b" to "-128", "32767s" to "32767", "-2147483648" to "-2147483648",
+			"9223372036854775807l" to "9223372036854775807", "-0.0" to "-0.0", "0.1d" to "0.1", "\"a\\n\"" to "a\n",
+		)
+
+		assertEquals(
+			values.flatMap { (_, text) -> listOf(text, "<$text>") },
+			print(
+				values.withIndex().joinToString("\n") { (index, value) ->
+					"const c$index = ${value.first}\n\$ print(c$index)\n\$ print(\"<\$c$index>\")"
+				},
+			),
+		)
+	}
+
+	@Test
+	fun `定数の型は、変数と同じ規則で決まる`() {
+		assertEquals(
+			listOf("0.1", "0.10000000149011612", "16777216.0"),
+			print("const A: double = 0.1\nconst B = 0.1\nconst C: double = B\nconst D: float = 16777217\n\$ print(A)\n\$ print(C)\n\$ print(D)"),
+		)
+		assertErrors(
+			"const A = 1\nconst B: long = A\nval c: string = A\nconst D = A + 1b\nconst E = (bool) A\nconst F = -\"a\"",
+			error(2, ErrorKind.TYPE_MISMATCH, "long", "int"),
+			error(3, ErrorKind.TYPE_MISMATCH, "string", "int"),
+			error(4, ErrorKind.INVALID_OPERANDS, "+", "int", "byte"),
+			error(5, ErrorKind.INVALID_CAST, "int", "bool"),
+			error(6, ErrorKind.INVALID_OPERAND, "-", "string"),
+		)
+	}
+
+	@Test
+	fun `同じ式を定数と変数で計算した結果が一致する`() {
+		val integers = listOf("+", "-", "*", "/", "%", "**", "&", "|", "^")
+		val decimals = listOf("+", "-", "*", "/", "%", "**")
+		val comparisons = listOf("==", "!=", "<", "<=", ">", ">=")
+		assertSameResults(listOf("0b", "1b", "-1b", "2b", "7b", "-7b", "127b", "-128b"), integers + comparisons)
+		assertSameResults(listOf("0s", "1s", "-1s", "2s", "7s", "-7s", "32767s", "-32768s"), integers + comparisons)
+		assertSameResults(listOf("0", "1", "-1", "2", "7", "-7", "2147483647", "-2147483648"), integers + comparisons)
+		assertSameResults(
+			listOf("0l", "1l", "-1l", "2l", "7l", "-7l", "9223372036854775807l", "-9223372036854775808l"),
+			integers + comparisons,
+		)
+		assertSameResults(
+			listOf("0.0", "-0.0", "0.1", "-2.5", "3.0", "3e38", "1e-45", "0.0 / 0.0", "1.0 / 0.0", "-1.0 / 0.0"),
+			decimals + comparisons,
+		)
+		assertSameResults(
+			listOf("0.0d", "-0.0d", "0.1d", "-2.5d", "3.0d", "1e308d", "4.9e-324d", "0.0d / 0.0d", "1.0d / 0.0d", "-1.0d / 0.0d"),
+			decimals + comparisons,
+		)
+		// 自動変換を含む計算と比較。
+		assertSameResults(listOf("3", "16777217", "0.1", "-2.5", "0.1d", "0.0 / 0.0", "1.0d / 0.0d"), decimals + comparisons)
+		assertSameResults(listOf("'a'", "'あ'", "'\\uffff'"), comparisons)
+		assertSameResults(listOf("true", "false"), listOf("&&", "||", "==", "!="))
+		assertSameResults(listOf("\"\"", "\"a\"", "\"A\"", "\"あ\""), listOf("+", "==", "!="))
+	}
+
+	@Test
+	fun `シフトの結果が、定数と変数で一致する`() {
+		val values = listOf(
+			"1b", "-1b", "-128b", "1s", "-1s", "-32768s", "1", "-1", "-2147483648", "1l", "-1l", "-9223372036854775808l",
+		)
+		val distances = listOf("0", "1", "4", "7", "8", "15", "31", "32", "33", "63", "64", "65", "-1", "-2147483648")
+		for (operator in listOf("<<", ">>", ">>>")) assertSameResults(values, listOf(operator), distances)
+	}
+
+	@Test
+	fun `前置の演算子、キャスト、埋め込みの結果が、定数と変数で一致する`() {
+		val integers = listOf("7b", "-128b", "-7s", "-32768s", "70000", "-2147483648", "4294967393l", "-9223372036854775808l")
+		val decimals = listOf(
+			"-0.0", "3.9", "-300.7", "1e10", "-1e30", "0.0 / 0.0", "1.0 / 0.0",
+			"0.1d", "-3.9d", "1e10d", "-1e300d", "1e-50d", "0.0d / 0.0d", "-1.0d / 0.0d",
+		)
+		val casts = listOf("char", "byte", "short", "int", "long", "float", "double").map { "($it) %s" }
+		assertSameResults(integers.flatMap { value -> (casts + listOf("-%s", "+%s", "~%s", "-(-%s)")).map { listOf(value) to it } })
+		assertSameResults(decimals.flatMap { value -> (casts + listOf("-%s", "+%s")).map { listOf(value) to it } })
+		assertSameResults(listOf("'a'", "'\\uffff'").flatMap { value -> casts.map { listOf(value) to it } })
+		assertSameResults(listOf("true", "false").map { listOf(it) to "!%s" })
+		assertSameResults((integers + decimals + "true" + "'a'" + "\"\\n\"").map { listOf(it) to "\"<\${%s}>\"" })
+		assertSameResults(
+			listOf(
+				listOf("0.1", "0.2", "0.3") to "%s + %s + %s",
+				listOf("127b", "1b", "2b") to "(%s + %s) / %s",
+				listOf("-128b", "-1b", "3b") to "%s / %s * %s",
+				listOf("-1b", "2", "1b") to "(%s >>> %s) + %s",
+				listOf("3000000000l", "2.5", "7") to "(int) ((float) %s * %s) %% %s",
+			),
+		)
+	}
+
+	@Test
+	fun `必要なときだけ計算する式は、定数でも右側を計算しない`() = assertEquals(
+		listOf("false", "true", "true"),
+		print(
+			"const A = false && 1 / 0 == 0\nconst B = true || 2 ** -1 == 0\nconst C = A && 1 % 0 == 0 || B\n" +
+				"\$ print(A)\n\$ print(B)\n\$ print(C)",
+		),
+	)
+
+	@Test
+	fun `コンパイル時に決められない定数をエラーにする`() {
+		val expressions = listOf(
+			"x", "x + 1", "1 + x", "-x", "(long) x", "\"\$x\"", "\"a\${1 + x}\"", "x == 1", "x = 1", "x += 1", "x++", "--x", "v",
+			// 計算しない側にも、変数は使えない。
+			"false && x == 1", "true || x == 1",
+		)
+		assertErrors(
+			"var x = 1\nval v = 2\n" + expressions.withIndex().joinToString("\n") { (index, value) -> "const c$index = $value" },
+			*expressions.indices.map { error(it + 3, ErrorKind.NOT_CONSTANT) }.toTypedArray(),
+		)
+		assertErrors("const c = print(1)", error(1, ErrorKind.NO_RETURN_VALUE))
+		assertErrors("var x = 1\nconst c = (1 +\n\t2 +\n\tx)", error(4, ErrorKind.NOT_CONSTANT))
+	}
+
+	@Test
+	fun `定数の計算での 0 での割り算と負の指数を、演算子の行のエラーにする`() {
+		val errors = listOf("1", "1b", "1s", "1l").flatMap { one ->
+			val zero = one.replace('1', '0')
+			listOf(
+				"$one / $zero" to ErrorKind.DIVISION_BY_ZERO,
+				"$one % $zero" to ErrorKind.DIVISION_BY_ZERO,
+				"$one ** -$one" to ErrorKind.NEGATIVE_EXPONENT,
+			)
+		} + listOf("true && 1 / 0 == 0" to ErrorKind.DIVISION_BY_ZERO, "\"\${1 / 0}\"" to ErrorKind.DIVISION_BY_ZERO)
+		assertErrors(
+			errors.withIndex().joinToString("\n") { (index, value) -> "const c$index = ${value.first}" },
+			*errors.mapIndexed { index, (_, kind) -> error(index + 1, kind) }.toTypedArray(),
+		)
+		assertErrors("const ZERO = 0\nconst c = (1 +\n\t2\n\t/ ZERO)", error(4, ErrorKind.DIVISION_BY_ZERO))
+		assertErrors("const s = \"\"\"\na\n\${1 % 0}\"\"\"", error(3, ErrorKind.DIVISION_BY_ZERO))
+		// 定数でなければ、実行時の例外になる。
+		ScriptTestKit().load("const ZERO = 0\nval x = 1 / ZERO\nsay \${2 ** (ZERO - 1)}")
+	}
+
+	@Test
+	fun `定数への代入と増減をエラーにする`() = assertErrors(
+		"const C = 1.0d\n\$ C = 3000000000\n\$ C += 1\n\$ C++\n\$ --C\n\$ C = y",
+		error(2, ErrorKind.CONSTANT_ASSIGNMENT, "C"),
+		error(3, ErrorKind.CONSTANT_ASSIGNMENT, "C"),
+		error(4, ErrorKind.CONSTANT_ASSIGNMENT, "C"),
+		error(5, ErrorKind.CONSTANT_ASSIGNMENT, "C"),
+		error(6, ErrorKind.CONSTANT_ASSIGNMENT, "C"),
+		error(6, ErrorKind.UNKNOWN_VARIABLE, "y"),
+	)
+
+	@Test
+	fun `定数も、宣言より後の行からだけ使え、変数と同じ名前にはできない`() {
+		assertErrors(
+			"\$ print(C)\nconst C = C\nconst D = 1\nval D = 2\nval e = 1\nconst e = 2\nconst D = 3\n\$ print(D + e)",
+			error(1, ErrorKind.UNKNOWN_VARIABLE, "C"),
+			error(2, ErrorKind.UNKNOWN_VARIABLE, "C"),
+			error(4, ErrorKind.DUPLICATE_VARIABLE, "D"),
+			error(6, ErrorKind.DUPLICATE_VARIABLE, "e"),
+			error(7, ErrorKind.DUPLICATE_VARIABLE, "D"),
+		)
+	}
+
+	@Test
+	fun `定数の宣言として読めない行をエラーにする`() = assertErrors(
+		"const a\nconst b: int\nconst c, d = 1\nconst (e, f) = 1\nconst if = 1\nconst g =\nconst _ = 1\nconst h: Player = 1",
+		error(1, ErrorKind.MISSING_CONSTANT_VALUE, "a"),
+		error(2, ErrorKind.MISSING_CONSTANT_VALUE, "b"),
+		error(3, ErrorKind.UNEXPECTED_TOKEN, ","),
+		error(4, ErrorKind.UNEXPECTED_TOKEN, "("),
+		error(5, ErrorKind.INVALID_NAME, "if"),
+		error(6, ErrorKind.UNEXPECTED_END),
+		error(7, ErrorKind.INVALID_NAME, "_"),
+		error(8, ErrorKind.UNSUPPORTED_SYNTAX, "Player"),
+	)
+
+	@Test
+	fun `間違いのある定数を使う定数に、エラーを追加しない`() = assertErrors(
+		"const A = 1 / 0\nconst B = A\nconst C = A + 1\nconst D = \"\$A \$B\"\nconst E: string = -A\nconst F = D + \"a\"\nval g: bool = F",
+		error(1, ErrorKind.DIVISION_BY_ZERO),
+	)
+
 	private fun assertNames(names: List<String>) {
 		val declarations = names.withIndex().joinToString("\n") { (index, name) -> "var $name = $index\n\$ $name = $name" }
 		val copies = names.joinToString("\n") { "val copy_of_$it: int = $it\n\$ print($it)" }
 
 		assertEquals(List(names.size) { "$it" }, print("$declarations\n$copies"))
+	}
+
+	/** [lefts] と [rights] のすべての組み合わせを [operators] で計算し、定数と変数の結果を比べる。例外になる計算は除く。 */
+	private fun assertSameResults(lefts: List<String>, operators: List<String>, rights: List<String> = lefts) {
+		for (operator in operators) {
+			val pairs = lefts.flatMap { left -> rights.map { listOf(left, it) } }
+			assertSameResults(
+				pairs.filterNot { (_, right) ->
+					val isInteger = right.none { it in ".\"'" } && right !in listOf("true", "false")
+					isInteger && (operator in listOf("/", "%") && right.startsWith("0") || operator == "**" && right.startsWith("-"))
+				}.map { it to "%s ${operator.replace("%", "%%")} %s" },
+			)
+		}
+	}
+
+	/** それぞれの値を `%s` に入れた式を、値を定数と変数に入れて計算し、表示が同じことを確かめる。 */
+	private fun assertSameResults(expressions: List<Pair<List<String>, String>>) {
+		fun results(source: (index: Int, values: List<String>, expression: String) -> String): List<String> =
+			print(expressions.withIndex().joinToString("\n") { (index, value) -> source(index, value.first, value.second) })
+
+		fun names(index: Int, values: List<String>) = values.indices.map { "v${index}_$it" }
+
+		val constants = results { index, values, expression ->
+			val names = names(index, values)
+			names.zip(values).joinToString("") { (name, value) -> "const $name = $value\n" } +
+				"const r$index = ${expression.format(*names.toTypedArray())}\n\$ print(r$index)"
+		}
+		val variables = results { index, values, expression ->
+			val names = names(index, values)
+			names.zip(values).joinToString("") { (name, value) -> "var $name = $value\n" } +
+				"\$ print(${expression.format(*names.toTypedArray())})"
+		}
+
+		assertEquals(expressions.size, constants.size)
+		assertEquals(expressions.zip(variables), expressions.zip(constants))
 	}
 
 	private fun print(source: String): List<String> = ScriptTestKit().run {

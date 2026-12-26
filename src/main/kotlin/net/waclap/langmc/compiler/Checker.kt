@@ -14,6 +14,9 @@ internal class Checker(private val source: SourceFile) {
 	/** 今の行で使える変数。 */
 	private val variables = mutableMapOf<String, LocalVariable>()
 
+	/** 今の行で使える定数。[variables] と同じ名前は入らない。 */
+	private val constants = mutableMapOf<String, CheckedExpression.Constant>()
+
 	fun check(script: List<Statement>) = CheckedBody(script.mapNotNull { checkStatement(it) }, locals)
 
 	private fun checkStatement(statement: Statement): CheckedStatement? = when (statement) {
@@ -28,19 +31,36 @@ internal class Checker(private val source: SourceFile) {
 
 	private fun checkDeclare(statement: Statement.Declare): CheckedStatement? {
 		val value = checkValue(statement.value, statement.type)
+		val constant = if (statement.kind == DeclarationKind.CONST) checkConstant(value) else null
 		val name = statement.name
-		if (name in variables) {
+		if (name in variables || name in constants) {
 			report(statement.line, ErrorKind.DUPLICATE_VARIABLE, name)
 			addUnknownVariable(name)
 			return null
 		}
-		val variable = locals.add(statement.type ?: value.type, statement.isReadOnly)
+		if (statement.kind == DeclarationKind.CONST) {
+			if (constant != null) constants[name] = constant else addUnknownVariable(name)
+			return null
+		}
+		val variable = locals.add(statement.type ?: value.type, isReadOnly = statement.kind == DeclarationKind.VAL)
 		variables[name] = variable
 		return CheckedStatement.Evaluate(statement.line, CheckedExpression.Assign(statement.line, variable, value))
 	}
 
-	/** 宣言に間違いがある変数を、どの型としても読み書きできるようにする。 */
+	/** 定数の値 [value] を計算する。計算できなければ null。 */
+	private fun checkConstant(value: CheckedExpression): CheckedExpression.Constant? {
+		val result = try {
+			evaluateConstant(value)
+		} catch (e: ConstantException) {
+			report(e.line, e.kind)
+			null
+		}
+		return result?.let { CheckedExpression.Constant(value.line, value.type, it) }
+	}
+
+	/** 宣言に間違いがある変数か定数を、どの型としても読み書きできるようにする。 */
 	private fun addUnknownVariable(name: String) {
+		constants -= name
 		variables[name] = locals.add(Type.UNKNOWN, isReadOnly = false)
 	}
 
@@ -48,6 +68,13 @@ internal class Checker(private val source: SourceFile) {
 		val variable = variables[name]
 		if (variable == null) report(line, ErrorKind.UNKNOWN_VARIABLE, name)
 		return variable
+	}
+
+	/** 代入か増減の対象の変数。代入できない名前なら、エラーを報告して null を返す。`val` はここでは調べない。 */
+	private fun findTarget(target: Expression.Variable): LocalVariable? {
+		if (target.name !in constants) return findVariable(target.line, target.name)
+		report(target.line, ErrorKind.CONSTANT_ASSIGNMENT, target.name)
+		return null
 	}
 
 	/**
@@ -61,8 +88,9 @@ internal class Checker(private val source: SourceFile) {
 		is Expression.Template -> checkTemplate(expression)
 		is Expression.CharLiteral -> CheckedExpression.Constant(expression.line, Type.CHAR, expression.value)
 		is Expression.NumberLiteral -> checkNumber(expression, required)
-		is Expression.Variable -> findVariable(expression.line, expression.name)
-			?.let { CheckedExpression.Variable(expression.line, it) }
+		is Expression.Variable -> constants[expression.name]
+			?.let { CheckedExpression.Constant(expression.line, it.type, it.value) }
+			?: findVariable(expression.line, expression.name)?.let { CheckedExpression.Variable(expression.line, it) }
 			?: CheckedExpression.Invalid(expression.line)
 		is Expression.Call -> checkCall(expression)
 		is Expression.Unary -> checkUnary(expression, required)
@@ -169,9 +197,9 @@ internal class Checker(private val source: SourceFile) {
 
 	private fun checkAssign(assign: Expression.Assign): CheckedExpression {
 		val target = assign.target
-		val variable = findVariable(target.line, target.name)
+		val variable = findTarget(target)
 		if (variable == null) {
-			checkValue(assign.value)
+			checkValue(assign.value, Type.UNKNOWN)
 			return CheckedExpression.Invalid(assign.line)
 		}
 
@@ -184,7 +212,7 @@ internal class Checker(private val source: SourceFile) {
 		val line = increment.line
 		val target = increment.target
 		val operator = increment.operator
-		val variable = findVariable(target.line, target.name) ?: return CheckedExpression.Invalid(line)
+		val variable = findTarget(target) ?: return CheckedExpression.Invalid(line)
 		val type = variable.type
 		if (type == Type.UNKNOWN) return CheckedExpression.Invalid(line)
 		if (!type.isNumber) return invalid(line, ErrorKind.INVALID_OPERAND, operator.symbol.repeat(2), type.sourceName)

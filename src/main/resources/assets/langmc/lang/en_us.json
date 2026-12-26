@@ -28,5 +28,10 @@
   "langmc.error.duplicate_variable": "A variable `%s` can already be used here. Choose another name",
   "langmc.error.read_only_variable": "`%s` is declared with `val`, so it cannot be reassigned. Declare it with `var` to change its value",
   "langmc.error.invalid_assignment_target": "`%s` can only change the value of a variable",
-  "langmc.error.missing_type_and_value": "`%s` needs a type or an initial value"
+  "langmc.error.missing_type_and_value": "`%s` needs a type or an initial value",
+  "langmc.error.missing_constant_value": "The constant `%s` needs a value",
+  "langmc.error.constant_assignment": "`%s` is declared with `const`, so it cannot be reassigned. Declare it with `var` to change its value",
+  "langmc.error.not_constant": "The value of this `const` cannot be decided at compile time. Variables, function calls, and assignments cannot be used in it",
+  "langmc.error.division_by_zero": "The value of this `const` divides an integer by 0",
+  "langmc.error.negative_exponent": "The value of this `const` raises an integer to a negative power. Use `float` or `double` to calculate it"
 }
