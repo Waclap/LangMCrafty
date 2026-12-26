@@ -146,6 +146,69 @@ class ScriptHeaderTest {
 		for ((source, expected) in errors) assertEquals(expected, ScriptTestKit().compileErrors(source), source)
 	}
 
+	@Test
+	fun `フォルダの構成と同じ package を、最初の処理より前に書ける`() {
+		val sources = mapOf(
+			"package net.waclap.sample\nsay a" to "net.waclap.sample.Hello",
+			"\n# comment\n  # comment\n\npackage a // comment\n\nsay a" to "a.Hello",
+			"package a /* b\n*/\nsay a" to "a.Hello",
+			"package at.data._x1\nsay a" to "at.data._x1.args",
+		)
+
+		for ((source, className) in sources) {
+			val kit = ScriptTestKit()
+			assertEquals(CompileResult.Success, kit.compile(SourceFile(className, "Test.lmc", source)), source)
+			kit.vm.confirm()
+			kit.vm.invokeStatic(className, "main()I")
+			assertEquals(listOf("say a"), kit.commands, source)
+		}
+	}
+
+	@Test
+	fun `package がフォルダの構成と違うか、足りないか、余分なら、エラーにする`() {
+		assertErrors("a.b.Hello", "\npackage a\nsay a", error(2, ErrorKind.PACKAGE_MISMATCH, "a.b"))
+		assertErrors("a.b.Hello", "package a.b.Hello", error(1, ErrorKind.PACKAGE_MISMATCH, "a.b"))
+		assertErrors("a.b.Hello", "package a.B", error(1, ErrorKind.PACKAGE_MISMATCH, "a.b"))
+		assertErrors("Hello", "# a\npackage a\nsay a", error(2, ErrorKind.UNEXPECTED_PACKAGE))
+		for (source in listOf("", "\n\nsay a")) assertErrors("a.b.Hello", source, error(1, ErrorKind.MISSING_PACKAGE, "a.b"))
+		assertErrors("a.Hello", "§ x\n§ 1 2", error(1, ErrorKind.MISSING_PACKAGE, "a"), error(1, ErrorKind.UNKNOWN_VARIABLE, "x"), error(2, ErrorKind.UNEXPECTED_TOKEN, "2"))
+	}
+
+	@Test
+	fun `package の位置の間違いと重複をエラーにする`() {
+		for (first in listOf("say a", "val x = 1", "import a.B", "pass")) {
+			val expected = listOf(error(1, ErrorKind.UNSUPPORTED_LINE, "import")).filter { first.startsWith("import") }
+			assertErrors("a.Hello", "$first\npackage a", *expected.toTypedArray(), error(2, ErrorKind.MISPLACED_HEADER, "package"))
+		}
+		assertErrors("a.Hello", "fun f():\n    pass\npackage a", error(3, ErrorKind.MISPLACED_HEADER, "package"))
+		assertErrors("a.Hello", "if true:\n    package a", error(2, ErrorKind.MISPLACED_HEADER, "package"))
+		assertErrors("a.Hello", "package a\npackage a", error(2, ErrorKind.DUPLICATE_HEADER, "package"))
+		assertErrors("a.Hello", "package a\nsay a\npackage b\npackage a", error(3, ErrorKind.DUPLICATE_HEADER, "package"), error(4, ErrorKind.DUPLICATE_HEADER, "package"))
+		assertErrors("a.Hello", "say a\npackage b", error(2, ErrorKind.MISPLACED_HEADER, "package"), error(2, ErrorKind.PACKAGE_MISMATCH, "a"))
+	}
+
+	@Test
+	fun `package の構文の間違いを、内容のエラーを追加せずに報告する`() {
+		assertErrors("a.Hello", "package\nsay a", error(1, ErrorKind.UNEXPECTED_END))
+		assertErrors("a.Hello", "package a.", error(1, ErrorKind.UNEXPECTED_END))
+		assertErrors("a.Hello", "package a-b", error(1, ErrorKind.UNEXPECTED_TOKEN, "-"))
+		assertErrors("a.Hello", "package a b", error(1, ErrorKind.UNEXPECTED_TOKEN, "b"))
+		assertErrors("a.Hello", "package \"a\"\n§ x", error(1, ErrorKind.UNEXPECTED_TOKEN, "\"a\""), error(2, ErrorKind.UNKNOWN_VARIABLE, "x"))
+	}
+
+	@Test
+	fun `名前の規則に合わないクラス名とフォルダ名をエラーにする`() {
+		for (name in listOf("my-script", "1st", "if", "_", "こんにちは", "a b", "")) {
+			assertErrors(name, "say a", error(1, ErrorKind.INVALID_SCRIPT_NAME, name))
+			assertErrors("a.$name", "package b", error(1, ErrorKind.INVALID_SCRIPT_NAME, name), error(1, ErrorKind.PACKAGE_MISMATCH, "a"))
+			assertErrors("a.$name.Hello", "say a", error(1, ErrorKind.INVALID_SCRIPT_NAME, name))
+		}
+		assertErrors("my-pack.1st", "", error(1, ErrorKind.INVALID_SCRIPT_NAME, "my-pack"), error(1, ErrorKind.INVALID_SCRIPT_NAME, "1st"))
+	}
+
+	private fun assertErrors(className: String, source: String, vararg expected: CompileError) =
+		assertEquals(expected.toList(), ScriptTestKit().compileErrors(source.withDollars(), className), "$className: $source")
+
 	private fun error(line: Int, kind: ErrorKind, vararg args: String) =
 		CompileError("Test.lmc", line, kind, args.toList())
 }

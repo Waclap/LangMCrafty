@@ -72,5 +72,11 @@
   "langmc.error.unknown_command": "There is no command `%s`. To run the line as an expression, such as a function call, start it with `$` and a space",
   "langmc.error.function_too_large": "The function `%s` is too large to run. Split it into several functions",
   "langmc.error.top_level_too_large": "The top-level code of this file is too large to run. Move part of it to functions",
-  "langmc.error.too_many_script_results": "A script can return only one value, but %s are written"
+  "langmc.error.too_many_script_results": "A script can return only one value, but %s are written",
+  "langmc.error.invalid_script_name": "`%s` cannot be used in a script name. Name files and folders with letters, digits, and `_`. The name cannot start with a digit or be a reserved word such as `if`",
+  "langmc.error.package_mismatch": "The `package` does not match the folders. Write `package %s`",
+  "langmc.error.unexpected_package": "A file directly in the project folder cannot have a `package`. Remove this line",
+  "langmc.error.missing_package": "The `package` is missing. Write `package %s` at the start of the file",
+  "langmc.error.misplaced_header": "Write `%s` before the first statement or declaration. `package` comes first, and then `args`",
+  "langmc.error.duplicate_header": "`%s` can be written only once in a file"
 }

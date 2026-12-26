@@ -43,6 +43,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 
 	/** 最初の要素は、トップレベルのコードを持つ `main()I`。 */
 	fun check(script: Script): List<CheckedFunction> {
+		checkPackage(script.packageDeclaration)
 		for (declaration in script.functions) addFunction(declaration)
 
 		val statements = script.statements.mapNotNull { checkStatement(it) }
@@ -58,6 +59,24 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			variables = mutableMapOf()
 			constants = topLevelConstants.toMutableMap()
 			checkFunction(declaration)
+		}
+	}
+
+	/** スクリプト名が名前の規則に合い、[declaration] がフォルダの構成と一致することを確かめる。 */
+	private fun checkPackage(declaration: PackageDeclaration?) {
+		val names = source.className.split('.')
+		for (name in names) {
+			if (!isValidName(name)) report(1, ErrorKind.INVALID_SCRIPT_NAME, name)
+		}
+		val folders = names.dropLast(1)
+		val expected = folders.joinToString(".")
+		when {
+			folders.isEmpty() -> if (declaration != null) report(declaration.line, ErrorKind.UNEXPECTED_PACKAGE)
+			// フォルダの名前を直すと、正しい `package` も変わる。
+			!folders.all(::isValidName) -> {}
+			declaration == null -> report(1, ErrorKind.MISSING_PACKAGE, expected)
+			declaration.name != null && declaration.name != expected ->
+				report(declaration.line, ErrorKind.PACKAGE_MISMATCH, expected)
 		}
 	}
 

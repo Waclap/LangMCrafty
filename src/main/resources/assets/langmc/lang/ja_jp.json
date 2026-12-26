@@ -72,5 +72,11 @@
   "langmc.error.unknown_command": "`%s` というコマンドはありません。関数の呼び出しなどの式を実行する場合は、行頭に `$` と空白を付けてください",
   "langmc.error.function_too_large": "関数 `%s` が大きすぎて、実行できません。複数の関数に分けてください",
   "langmc.error.top_level_too_large": "このファイルのトップレベルのコードが大きすぎて、実行できません。一部を関数に移してください",
-  "langmc.error.too_many_script_results": "スクリプトが返せる値は 1 つだけですが、%s 個書かれています"
+  "langmc.error.too_many_script_results": "スクリプトが返せる値は 1 つだけですが、%s 個書かれています",
+  "langmc.error.invalid_script_name": "`%s` は、スクリプト名に使えません。ファイルとフォルダの名前には、英数字と `_` を使ってください。数字で始まる名前と、`if` などの予約された語は使えません",
+  "langmc.error.package_mismatch": "`package` が、フォルダの構成と一致しません。`package %s` と書いてください",
+  "langmc.error.unexpected_package": "プロジェクトフォルダの直下のファイルには、`package` を書けません。この行を消してください",
+  "langmc.error.missing_package": "`package` がありません。ファイルの最初に `package %s` と書いてください",
+  "langmc.error.misplaced_header": "`%s` は、最初の処理や宣言より前に書いてください。`package`、`args` の順に書きます",
+  "langmc.error.duplicate_header": "`%s` は、1 つのファイルに 1 回だけ書けます"
 }

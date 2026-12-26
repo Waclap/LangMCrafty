@@ -22,7 +22,15 @@ internal class Parser(private val source: SourceFile) {
 	/** 読み終えた関数。ブロックの中で定義されたものも含む。 */
 	private val functions = mutableListOf<FunctionDeclaration>()
 
-	fun parse(): Script = Script(parseBlock(owner = null), functions)
+	private var packageDeclaration: PackageDeclaration? = null
+
+	/** まだどの行も読んでいないか。 */
+	private var isAtStart = true
+
+	fun parse(): Script {
+		val statements = parseBlock(owner = null)
+		return Script(packageDeclaration, statements, functions)
+	}
 
 	/** [owner] のブロックの中身を読む。[owner] が null なら、ファイルの最後まで読む。 */
 	private fun parseBlock(owner: SourceLine?): List<Statement> {
@@ -31,6 +39,8 @@ internal class Parser(private val source: SourceFile) {
 		var isIfOpen = false
 		readBlock(owner) { line, isAligned ->
 			val errorCount = errors.size
+			val isFirst = isAtStart
+			isAtStart = false
 			// インデントがずれた行では、対応する `if` や `when` が無い原因もずれにあるとみなす。
 			val isBranch = line.head in BRANCH_HEADS && isAligned
 			val isOrphan = isBranch && !isIfOpen
@@ -40,6 +50,10 @@ internal class Parser(private val source: SourceFile) {
 				line.head == "if" -> parseIf(line).also { isIfOpen = isIfOpen || isBranchEmpty }
 				line.head == "fun" -> {
 					functions += parseFunction(line, isTopLevel = owner == null)
+					null
+				}
+				line.head == "package" -> {
+					parsePackage(line, isFirst)
 					null
 				}
 				line.head == "case" && !isAligned -> {
@@ -107,6 +121,30 @@ internal class Parser(private val source: SourceFile) {
 		line.head == "while" -> parseWhile(line)
 		line.isCode -> parseCode(line)
 		else -> parseCommand(line, line.indent.length)
+	}
+
+	/** `package` の行を読む。[isFirst] は、ファイルの最初の行なら true。 */
+	private fun parsePackage(line: SourceLine, isFirst: Boolean) {
+		val isDuplicate = packageDeclaration != null
+		if (isDuplicate) {
+			report(line.number, ErrorKind.DUPLICATE_HEADER, line.head)
+		} else if (!isFirst) {
+			report(line.number, ErrorKind.MISPLACED_HEADER, line.head)
+		}
+		val lexer = createLexer(line)
+		val parser = StatementParser(lexer.tokenize(), depth)
+		val name = parseHeader(line, lexer, parser) { parsePackageName() }
+		if (!isDuplicate) packageDeclaration = PackageDeclaration(line.number, name)
+	}
+
+	/** ブロックの無い [line] を、[parse] で行の終わりまで読む。間違いがあれば、報告して null を返す。 */
+	private fun <T> parseHeader(line: SourceLine, lexer: Lexer, parser: StatementParser, parse: StatementParser.() -> T): T? = try {
+		checkErrors(lexer)
+		parser.parse().also { parser.expectEnd() }
+	} catch (e: SyntaxException) {
+		report(e)
+		skipBlock(line)
+		null
 	}
 
 	/** `fun` と、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。 */
@@ -416,14 +454,6 @@ private fun checkName(name: Token.Name) {
 	if (name.text in INVALID_NAMES) throw SyntaxException(name.line, ErrorKind.INVALID_NAME, name.text)
 }
 
-/** 変数と関数の名前に使えない語。 */
-private val INVALID_NAMES = setOf(
-	"_", "if", "else", "elif", "when", "case", "while", "for", "continue", "break", "return", "try", "catch",
-	"finally", "throw", "pass", "package", "import", "const", "val", "var", "fun", "class", "struct", "enum",
-	"interface", "constructor", "new", "this", "super", "instance", "is", "in", "true", "false", "null", "bool",
-	"char", "byte", "short", "int", "long", "float", "double", "string",
-)
-
 /**
  * 1 つの文か式を構文木にする。[tokens] は、文では行頭の語より後の部分。間違いは [SyntaxException] で伝える。
  *
@@ -476,6 +506,18 @@ private class StatementParser(
 		}
 		expectEnd()
 		return statement
+	}
+
+	/** `package` の後の、`.` で区切った名前。フォルダ名と比べるので、名前に使えない語も読む。 */
+	fun parsePackageName(): String {
+		val names = mutableListOf<String>()
+		do {
+			val name = current
+			if (name !is Token.Name) fail(emptySet())
+			names += name.text
+			index++
+		} while (accept("."))
+		return names.joinToString(".")
 	}
 
 	/** 行頭の語に付けた `@` の後の名前。`@` の前後に間違いがあっても読み取り、`@a@b` のように続いていれば、すべて返す。 */

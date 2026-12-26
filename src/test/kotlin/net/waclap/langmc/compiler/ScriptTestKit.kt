@@ -114,8 +114,8 @@ class ScriptTestKit(
 	fun runError(): ScriptError = compiler.describe(assertFailsWith<McvmRuntimeException> { run() })
 
 	/** [source] のコンパイルが失敗し、すべての言語の文言がエラーの値を過不足なく使うことを確かめ、エラーを返す。 */
-	fun compileErrors(source: String): List<CompileError> =
-		assertIs<CompileResult.Failure>(compile(source)).errors.onEach { error ->
+	fun compileErrors(source: String, className: String = CLASS_NAME): List<CompileError> =
+		assertIs<CompileResult.Failure>(compile(SourceFile(className, "Test.lmc", source))).errors.onEach { error ->
 			for ((file, texts) in languages) {
 				val text = texts.getValue(error.kind.translationKey)
 				assertEquals((1..error.args.size).toSet(), placeholderNumbers(text), "$file の ${error.kind}")
