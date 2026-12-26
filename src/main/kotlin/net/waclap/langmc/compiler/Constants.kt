@@ -30,6 +30,10 @@ private fun findNonConstant(expression: CheckedExpression): CheckedExpression? =
 	is CheckedExpression.Conditional -> findNonConstant(expression.condition)
 		?: findNonConstant(expression.whenTrue)
 		?: findNonConstant(expression.whenFalse)
+	is CheckedExpression.When -> findNonConstant(expression.selection.subject)
+		?: expression.selection.cases.firstNotNullOfOrNull { case ->
+			(case.values.orEmpty() + case.content).firstNotNullOfOrNull { findNonConstant(it) }
+		}
 	is CheckedExpression.Convert -> findNonConstant(expression.value)
 	is CheckedExpression.ToText -> findNonConstant(expression.value)
 	is CheckedExpression.Template -> expression.parts.firstNotNullOfOrNull { findNonConstant(it) }
@@ -42,6 +46,7 @@ private fun evaluate(expression: CheckedExpression): Any? = when (expression) {
 	is CheckedExpression.Conditional -> evaluate(expression.condition)?.let {
 		evaluate(if (it == true) expression.whenTrue else expression.whenFalse)
 	}
+	is CheckedExpression.When -> evaluateWhen(expression.selection)
 	is CheckedExpression.Convert -> evaluate(expression.value)?.let { convert(it, expression.type) }
 	is CheckedExpression.ToText -> evaluate(expression.value)?.let { toText(it) }
 	is CheckedExpression.Template -> {
@@ -52,6 +57,19 @@ private fun evaluate(expression: CheckedExpression): Any? = when (expression) {
 	is CheckedExpression.Variable, is CheckedExpression.Assign, is CheckedExpression.Run,
 	is CheckedExpression.RunOrThrow, is CheckedExpression.Print, is CheckedExpression.Invalid,
 	-> null
+}
+
+private fun evaluateWhen(selection: Selection<CheckedExpression>): Any? {
+	val subject = evaluate(selection.subject) ?: return null
+	for (case in selection.cases) {
+		// 実行時と同じく、最初に合った値より後の値を計算しない。
+		val isMatched = case.values == null || case.values.any { value ->
+			val operand = if (value.type == selection.subject.type) subject else convert(subject, value.type)
+			compare(BinaryOperator.EQUAL, operand, evaluate(value) ?: return null)
+		}
+		if (isMatched) return evaluate(case.content)
+	}
+	return null
 }
 
 private fun evaluateBinary(binary: CheckedExpression.Binary): Any? {

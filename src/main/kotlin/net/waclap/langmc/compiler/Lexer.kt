@@ -458,7 +458,7 @@ internal class Lexer(private val reader: LineReader, private var line: SourceLin
 
 	private companion object {
 		/** 2 文字以上の演算子。長いものを先に調べる。 */
-		val OPERATOR = Regex("""(?:>>>|>>|<<|\*\*|[-+*/%&|^])=|>>>|>>|<<|\*\*|[=!]==?|[<>]=|&&|\|\||\+\+|--|\?[.:?]""")
+		val OPERATOR = Regex("""(?:>>>|>>|<<|\*\*|[-+*/%&|^])=|>>>|>>|<<|\*\*|[=!]==?|[<>]=|&&|\|\||\+\+|--|->|\?[.:?]""")
 
 		/** 開く括弧と、対応する閉じる括弧。 */
 		val BRACKETS = mapOf("(" to ")", "[" to "]", "{" to "}")

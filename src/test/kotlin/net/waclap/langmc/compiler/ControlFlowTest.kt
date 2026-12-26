@@ -457,6 +457,567 @@ class ControlFlowTest {
 		assertEquals(listOf("say 3000"), run("val x = 3000\nif x == 0:\n    say 0\n$branches").commands)
 	}
 
+	@Test
+	fun `when で、最初に合った case のブロックだけを実行する`() {
+		fun commands(type: Int) = run(
+			"""
+			val type = $type
+			when type: // コメント
+
+			# コメント
+			    case 0:
+			        say error
+			        val a = "a"
+			        say §a
+
+			# コメント
+			    case 1, 2, 1 + 2:
+			        val a = 5
+			        say ok §a
+			    case 2:
+			        say never
+			    else:
+			        say unknown
+			say end
+			""".trimIndent(),
+		).commands
+
+		assertEquals(listOf("say error", "say a", "say end"), commands(0))
+		for (type in 1..3) assertEquals(listOf("say ok 5", "say end"), commands(type))
+		assertEquals(listOf("say unknown", "say end"), commands(4))
+	}
+
+	@Test
+	fun `when のどの case にも合わず、else も無ければ、何もせずに次へ進む`() {
+		assertEquals(listOf("say b"), run("when 1:\n    case 2, 3:\n        say a\n    case 4:\n        pass\nsay b").commands)
+		assertEquals(emptyList(), run("when 1:\n    case 2:\n        say a").commands)
+		assertEquals(listOf("say a"), run("when 1:\n    else:\n        say a").commands)
+	}
+
+	@Test
+	fun `when の値を 1 回だけ計算し、case の値を、合うまでの分だけ上から順に計算する`() {
+		val statement = "when run(\"return 3\"):\n" +
+			"    case run(\"return 1\"), run(\"return 2\"):\n        say a\n" +
+			"    case run(\"return 3\"), run(\"return 4\"):\n        say b\n" +
+			"    case run(\"return 5\"):\n        say c"
+		assertEquals(listOf("return 3", "return 1", "return 2", "return 3", "say b"), run(statement).commands)
+
+		val value = "val x = 10 + when run(\"return 3\"):\n" +
+			"    case run(\"return 1\"), run(\"return 2\") -> run(\"return 7\")\n" +
+			"    case run(\"return 3\"), run(\"return 4\") -> run(\"return 8\")\n" +
+			"    else -> run(\"return 9\")\nsay §x"
+		assertEquals(listOf("return 3", "return 1", "return 2", "return 3", "return 8", "say 18"), run(value).commands)
+
+		// 調べる変数を case の途中で変えても、最初の値と比べる。
+		assertPrinted("var x = 1\nwhen x:\n    case x += 1:\n        § print(\"a\")\n    case 1:\n        § print(x)", "2")
+	}
+
+	@Test
+	fun `when を値として使う`() {
+		for ((type, color) in listOf(0 to "red", 1 to "yellow", 2 to "yellow", 3 to "gray")) {
+			assertPrinted(
+				"""
+				val type = $type
+				val color = when type:
+				    case 0 -> "red" // コメント
+
+				# コメント
+				    case 1, 2 -> "yellow"
+				    else -> "gray"
+				§ print(color)
+				""".trimIndent(),
+				color,
+			)
+		}
+	}
+
+	@Test
+	fun `すべての型の値を、when で調べて選ぶ`() {
+		val values = listOf(
+			"true" to "false", "'a'" to "'b'", "1b" to "2b", "1s" to "2s", "1" to "2", "1l" to "4294967297l",
+			"1.5" to "2.5", "1.5d" to "2.5d", "\"x\" + \"y\"" to "\"xz\"",
+		)
+		for ((left, right) in values) {
+			val source = "val a = $left\nval b = $right\nwhen b:\n    case a:\n        § print(1)\n    case b:\n        § print(2)\n" +
+				"val c = when a:\n    case $right -> b\n    case $left -> a\n    else -> b\n§ print(c)\n" +
+				"§ when a:\n    case a -> b\n    else -> a"
+
+			assertEquals(listOf("2") + run("§ print($left)").printed, run(source).printed, left)
+		}
+	}
+
+	@Test
+	fun `when の比較を、== と同じ規則で行う`() {
+		fun matches(subject: String, value: String): Boolean {
+			val header = "val i = 1\nval f = 0.1\nval d = 0.1d\nval e = 1.0d\nval t = true\nval nan = 0.0 / 0\nval s = \"a\"\n"
+			val kit = run(
+				"${header}when $subject:\n    case $value:\n        § print(true)\n    else:\n        § print(false)\n" +
+					"§ print(($subject) == ($value))",
+			)
+			assertEquals(kit.printed[1], kit.printed[0], "$subject, $value")
+			return kit.printed[0].toBoolean()
+		}
+
+		val equal = listOf(
+			"i" to "1.0", "1.0" to "i", "i" to "e", "e" to "i", "e" to "1", "1" to "e", "d" to "0.1", "0.1" to "d",
+			"-0.1" to "-d", "-d" to "-0.1", "0.0" to "-0.0", "(t ? 0.1 : 2)" to "d", "d" to "t ? 0.1 : 2",
+			"f" to "0.1", "0.1" to "f", "s + s" to "\"aa\"", "99999999999" to "99999999999.0d", "1" to "1.0",
+		)
+		for ((subject, value) in equal) assertEquals(true, matches(subject, value), "$subject, $value")
+		for ((subject, value) in listOf("nan" to "nan", "f" to "d", "s" to "\"b\"", "1" to "2.5", "0.1" to "0")) {
+			assertEquals(false, matches(subject, value), "$subject, $value")
+		}
+		// 型の違う case があっても、それぞれと比べられる。
+		assertPrinted(
+			"val i = 16777216\nval d = 0.1d\nval f = 1.0\nwhen 16777217:\n    case i, f:\n        § print(1)\n    case d, 16777217:\n        § print(2)",
+			"2",
+		)
+	}
+
+	@Test
+	fun `when の比較できない値を、それぞれの行でエラーにする`() {
+		assertErrors(
+			"""
+			val b = 1b
+			when b:
+			    case 1b, 1:
+			        § x
+			    case "a":
+			        pass
+			    case print(1):
+			        pass
+			    else:
+			        § y
+			§ when print(1):
+			    case 1 -> 2
+			    case z -> 3
+			    else -> 4
+			when u:
+			    case 99999999999, 1:
+			        pass
+			when 99999999999:
+			    case v:
+			        pass
+			when 99999999999:
+			    case 1:
+			        pass
+			""".trimIndent(),
+			error(3, ErrorKind.INVALID_OPERANDS, "==", "byte", "int"),
+			error(4, ErrorKind.UNKNOWN_VARIABLE, "x"),
+			error(5, ErrorKind.INVALID_OPERANDS, "==", "byte", "string"),
+			error(7, ErrorKind.NO_RETURN_VALUE),
+			error(10, ErrorKind.UNKNOWN_VARIABLE, "y"),
+			error(11, ErrorKind.NO_RETURN_VALUE),
+			error(13, ErrorKind.UNKNOWN_VARIABLE, "z"),
+			error(15, ErrorKind.UNKNOWN_VARIABLE, "u"),
+			error(19, ErrorKind.UNKNOWN_VARIABLE, "v"),
+			error(21, ErrorKind.NUMBER_OUT_OF_RANGE, "99999999999", "int"),
+		)
+	}
+
+	@Test
+	fun `case のブロックで宣言した変数を、外では使えない`() = assertErrors(
+		"val x = 1\nwhen x:\n    case 1:\n        val a = 1\n    case a:\n        val x = 2\n    else:\n        § a\n§ a",
+		error(5, ErrorKind.UNKNOWN_VARIABLE, "a"),
+		error(6, ErrorKind.DUPLICATE_VARIABLE, "x"),
+		error(8, ErrorKind.UNKNOWN_VARIABLE, "a"),
+		error(9, ErrorKind.UNKNOWN_VARIABLE, "a"),
+	)
+
+	@Test
+	fun `when を、ほかのブロックや when の中に書く`() {
+		val source = """
+			val a = §a
+			if true:
+			    when a:
+			        case 1:
+			            when a + 1:
+			                case 2:
+			                    say inner
+			                else:
+			                    say never
+			            if a == 2:
+			                say never
+			            else:
+			                say if
+			        case 2:
+			            val b = when a:
+			                case 1 -> "x"
+			                case 2 -> when a * 2:
+			                    case 4 -> "y"
+			                    else -> "z"
+			                else -> "w"
+			            say §b
+			    say out
+		""".trimIndent()
+
+		assertEquals(listOf("say inner", "say if", "say out"), run(source.replace("§a\n", "1\n")).commands)
+		assertEquals(listOf("say y", "say out"), run(source.replace("§a\n", "2\n")).commands)
+	}
+
+	@Test
+	fun `値の when を、行の最後の式として、計算の途中の値を残したまま使う`() {
+		val cases = ":\n    case 1 -> 10\n    case 2, 3 -> 20\n    else -> 30\n"
+		assertPrinted(
+			"var x = 0\nval n = 2\nval t = true\n§ x = when n$cases§ print(x)\n§ x += 1 + 2 * when n + 5$cases§ print(x)\n" +
+				"val y: double = -when (n)$cases§ print(y)\nval z = t ? 1 : when n$cases§ print(z)\n" +
+				"val a = if (!t) 1 else (int) when (\nn\n)$cases§ print(a)\n" +
+				"val b = \"<\" + when t ? n : 1:\n    case 2 -> \"b\"\n    else -> \"c\"\n§ print(b)\n" +
+				"val c = 1l + when n:\n    case 2 -> (long) run(\"return 4\")\n    else -> 0l\n§ print(c)\n" +
+				"const N = 3\nconst C = N * when N + 0$cases§ print(C)",
+			"20", "81", "-20.0", "1", "20", "<b", "5", "60",
+		)
+	}
+
+	@Test
+	fun `値の when のリテラルを、最初から必要な型の値として読む`() {
+		val cases = "\n    case 1 -> 0.1\n    case 2 -> 2\n    else -> -3\n"
+		assertPrinted(
+			"val d = 0.0d\nval a: double = when 1:$cases§ print(a)\nval b = d + when 1:$cases§ print(b)\nval c: float = when 3:$cases§ print(c)",
+			"0.1", "0.1", "-3.0",
+		)
+		assertErrors(
+			"val a: byte = when 1:\n    case 1 -> 1\n    else -> 2",
+			error(1, ErrorKind.TYPE_MISMATCH, "byte", "int"),
+		)
+	}
+
+	@Test
+	fun `値の when で選ばれる値の型の違いを、それぞれの行でエラーにする`() {
+		assertErrors(
+			"""
+			val i = 1
+			val x = when i:
+			    case 1 -> 1
+			    case 2 -> "a"
+			    case 3 -> y
+			    case 4 -> 2
+			    else -> 1.5
+			val z: string = x
+			val d: double = when i:
+			    case 1 -> i
+			    else -> 1
+			""".trimIndent(),
+			error(4, ErrorKind.BRANCH_TYPE_MISMATCH, "int", "string"),
+			error(5, ErrorKind.UNKNOWN_VARIABLE, "y"),
+			error(7, ErrorKind.BRANCH_TYPE_MISMATCH, "int", "float"),
+			error(11, ErrorKind.BRANCH_TYPE_MISMATCH, "int", "double"),
+		)
+	}
+
+	@Test
+	fun `値を返さない関数の呼び出しを、値を使わない when でだけ選ぶ`() {
+		assertPrinted("§ when 2:\n    case 1 -> print(1)\n    case 2 -> print(2)\n    else -> print(3)", "2")
+		assertErrors(
+			"val x = when 1:\n    case 1 -> print(1)\n    else -> print(2)\n§ when 1:\n    case 1 -> print(1)\n    case 2 -> 2\n    else -> print(2)",
+			error(1, ErrorKind.NO_RETURN_VALUE),
+			error(5, ErrorKind.NO_RETURN_VALUE),
+			error(7, ErrorKind.NO_RETURN_VALUE),
+		)
+	}
+
+	@Test
+	fun `else の無い、値の when をエラーにする`() {
+		assertErrors(
+			"val x = when 1:\n    case 1 -> 2\nval y: string = x\n§ 1 + when 1:\n    case 1 -> when 2:\n        case 1 -> 1\n    else -> 1",
+			error(1, ErrorKind.MISSING_ELSE_VALUE, "when", "else"),
+			error(3, ErrorKind.TYPE_MISMATCH, "string", "int"),
+			error(5, ErrorKind.MISSING_ELSE_VALUE, "when", "else"),
+		)
+	}
+
+	@Test
+	fun `ブロックの形と矢印の形が混ざった when をエラーにする`() {
+		assertErrors(
+			"when 1:\n    case 1 -> 2\n    case 2:\n        § 1 2\n    else -> say it's",
+			error(2, ErrorKind.WRONG_CASE_SEPARATOR, "->", ":"),
+			error(4, ErrorKind.UNEXPECTED_TOKEN, "2"),
+			error(5, ErrorKind.WRONG_CASE_SEPARATOR, "->", ":"),
+		)
+		assertErrors(
+			"val x = when 1:\n    case 1:\n        say a\n    case 2: \"a\n    case 3 -> 1 2\n    else:\n        say b\n§ x",
+			error(2, ErrorKind.WRONG_CASE_SEPARATOR, ":", "->"),
+			error(4, ErrorKind.WRONG_CASE_SEPARATOR, ":", "->"),
+			error(5, ErrorKind.UNEXPECTED_TOKEN, "2"),
+			error(6, ErrorKind.WRONG_CASE_SEPARATOR, ":", "->"),
+		)
+	}
+
+	@Test
+	fun `case と else の並びの間違いをエラーにする`() {
+		val invalidLine = ErrorKind.INVALID_WHEN_LINE
+		assertErrors("when 1:\nsay a", error(1, ErrorKind.MISSING_CASE))
+		assertErrors("val x = when 1:", error(1, ErrorKind.MISSING_CASE))
+		assertErrors(
+			"when 1:\n    else:\n        § x\n    case 1:\n        § y\n    else:\n        say a",
+			error(3, ErrorKind.UNKNOWN_VARIABLE, "x"),
+			error(4, ErrorKind.CASE_AFTER_ELSE, "case"),
+			error(5, ErrorKind.UNKNOWN_VARIABLE, "y"),
+			error(6, ErrorKind.CASE_AFTER_ELSE, "else"),
+		)
+		assertErrors(
+			"val x = when 1:\n    else -> 1\n    case 1 -> 2\n    else -> 3",
+			error(3, ErrorKind.CASE_AFTER_ELSE, "case"),
+			error(4, ErrorKind.CASE_AFTER_ELSE, "else"),
+		)
+		assertErrors(
+			"when 1:\n    say a \\\n  b\n    case 1:\n        § x\n    § (\n1\n)\n    pass\n    if true:\n        say b\n    else:\n        say c\n" +
+				"    elif true:\n        say d\n    else:\n        § y",
+			error(2, invalidLine),
+			error(5, ErrorKind.UNKNOWN_VARIABLE, "x"),
+			error(6, invalidLine),
+			error(9, invalidLine),
+			error(10, invalidLine),
+			error(14, invalidLine),
+			error(17, ErrorKind.UNKNOWN_VARIABLE, "y"),
+		)
+		assertErrors("val x = when 1:\n    case 1 -> 1\n    esle -> 2", error(3, invalidLine))
+	}
+
+	@Test
+	fun `case in と case is を、対応していないエラーだけにする`() {
+		assertErrors(
+			"""
+			val x = 1
+			when x:
+			    case in 0..10:
+			        § 1 2
+			        when y:
+			            case 1:
+			                say a
+			    case is Player:
+			        x.kill()
+			    case 1, in 0..<3:
+			        § 3 4
+			    case 2:
+			        § 5 6
+			val a = when x:
+			    case in 0..10 -> 1
+			    case is Player -> x.name
+			    case 1 -> 1 2
+			    else -> "a"
+			val b: bool = a
+			""".trimIndent(),
+			error(3, ErrorKind.UNSUPPORTED_SYNTAX, "case in"),
+			error(8, ErrorKind.UNSUPPORTED_SYNTAX, "case is"),
+			error(10, ErrorKind.UNSUPPORTED_SYNTAX, "case in"),
+			error(13, ErrorKind.UNEXPECTED_TOKEN, "6"),
+			error(15, ErrorKind.UNSUPPORTED_SYNTAX, "case in"),
+			error(16, ErrorKind.UNSUPPORTED_SYNTAX, "case is"),
+			error(17, ErrorKind.UNEXPECTED_TOKEN, "2"),
+		)
+	}
+
+	@Test
+	fun `値の when を、行の最後の式のほかに書けない`() {
+		val sources = listOf(
+			"§ print(when 1:\n    case 1 -> 1\n    else -> 2)", "val x = (when 1:\n    case 1 -> 1)", "say §{when 1:}",
+			"§ print(\"§{when 1:}\")", "if when 1:\n    say a", "when when 1:\n    case 1:\n        say a",
+			"val x = when 1 + when 2:\n    case 1 -> 1\n    else -> 2", "§ when when 1:\n    case 1 -> 1\n    else -> 2",
+		)
+		for (source in sources) assertErrors(source, error(1, ErrorKind.WHEN_NOT_AT_LINE_END))
+		assertErrors(
+			"when 1:\n    case when 2:\n        say a\n    case 1:\n        § x",
+			error(2, ErrorKind.WHEN_NOT_AT_LINE_END),
+			error(5, ErrorKind.UNKNOWN_VARIABLE, "x"),
+		)
+	}
+
+	@Test
+	fun `when の始まりの行に間違いがあっても、case を続けて調べる`() {
+		val errors = mapOf(
+			"" to error(1, ErrorKind.UNEXPECTED_END),
+			" :" to error(1, ErrorKind.UNEXPECTED_TOKEN, ":"),
+			" 1" to error(1, ErrorKind.MISSING_BLOCK_COLON),
+			" (x)" to error(1, ErrorKind.MISSING_BLOCK_COLON),
+			" 1 2:" to error(1, ErrorKind.UNEXPECTED_TOKEN, "2"),
+			" 1: say a" to error(1, ErrorKind.BLOCK_ON_SAME_LINE),
+		)
+		for ((header, expected) in errors) {
+			val statementError = if (header.isEmpty()) error(1, ErrorKind.MISSING_BLOCK_COLON) else expected
+			assertErrors(
+				"when$header\n    case 1:\n        § 3 4\n    case y:\n        say a",
+				statementError, error(3, ErrorKind.UNEXPECTED_TOKEN, "4"), error(4, ErrorKind.UNKNOWN_VARIABLE, "y"),
+			)
+			assertErrors("when$header", statementError)
+			assertErrors(
+				"val a = when$header\n    case 1 -> 3 4\n    case y -> 5\n    else -> 6\n§ a",
+				expected, error(2, ErrorKind.UNEXPECTED_TOKEN, "4"), error(3, ErrorKind.UNKNOWN_VARIABLE, "y"),
+			)
+			assertErrors("val a = when$header\n§ a", expected)
+		}
+	}
+
+	@Test
+	fun `case として読めない行をエラーにし、ほかの case を続けて調べる`() {
+		val headers = mapOf(
+			"case:" to error(2, ErrorKind.UNEXPECTED_TOKEN, ":"),
+			"case" to error(2, ErrorKind.UNEXPECTED_END),
+			"case 1" to error(2, ErrorKind.MISSING_BLOCK_COLON),
+			"case 1,:" to error(2, ErrorKind.UNEXPECTED_TOKEN, ":"),
+			"case 1 2:" to error(2, ErrorKind.UNEXPECTED_TOKEN, "2"),
+			"case 1: say it's" to error(2, ErrorKind.BLOCK_ON_SAME_LINE),
+			"case \"a:" to error(2, ErrorKind.UNCLOSED_QUOTE, "\""),
+			"case true ? 1:" to error(2, ErrorKind.MISSING_ELSE_VALUE, "?", ":"),
+			"case 1.a:" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "."),
+		)
+		for ((header, expected) in headers) {
+			assertErrors("when 1:\n    $header\n    else:\n        § x", expected, error(4, ErrorKind.UNKNOWN_VARIABLE, "x"))
+		}
+		assertErrors("when 1:\n    case 1:\n    else:\nsay a", error(2, ErrorKind.EMPTY_BLOCK), error(3, ErrorKind.EMPTY_BLOCK))
+		assertErrors("when 1:\n    else if 1:\n        § x", error(2, ErrorKind.UNEXPECTED_TOKEN, "if"), error(3, ErrorKind.UNKNOWN_VARIABLE, "x"))
+
+		val values = mapOf(
+			"case -> 1" to error(2, ErrorKind.UNEXPECTED_TOKEN, "->"),
+			"case 1 ->" to error(2, ErrorKind.UNEXPECTED_END),
+			"case 1" to error(2, ErrorKind.UNEXPECTED_END),
+			"case 1 -> 2:" to error(2, ErrorKind.UNEXPECTED_TOKEN, ":"),
+			"case 1 -> 2, 3" to error(2, ErrorKind.UNEXPECTED_TOKEN, ","),
+			"case 1 -> 2 -> 3" to error(2, ErrorKind.UNEXPECTED_TOKEN, "->"),
+			"case true ? 1 -> 2" to error(2, ErrorKind.MISSING_ELSE_VALUE, "?", ":"),
+			"case 1 ->\n        2" to error(2, ErrorKind.UNEXPECTED_END),
+		)
+		for ((line, expected) in values) {
+			val lineCount = line.count { it == '\n' } + 1
+			assertErrors(
+				"val a = when 1:\n    $line\n    case x -> \"a\"\n    else -> \"b\"\n§ a",
+				expected, error(2 + lineCount, ErrorKind.UNKNOWN_VARIABLE, "x"),
+			)
+		}
+	}
+
+	@Test
+	fun `case を、when のブロックの直下でだけキーワードとして読む`() {
+		assertEquals(
+			listOf("case 1:", "case 2", "case"),
+			run("case 1:\nwhen 1:\n    case 1:\n        case 2\n        *case").commands,
+		)
+	}
+
+	@Test
+	fun `when の中のインデントの間違いを、1 件だけ報告する`() {
+		assertErrors(
+			"when 1:\n    case 1:\n        say a\n      case 2:\n        say b\n    else:\n        say c",
+			error(4, ErrorKind.INCONSISTENT_INDENT, "8", "6"),
+		)
+		assertErrors(
+			"val x = when 1:\n    case 1 -> 1\n  case 2 -> 2\n  else -> 3",
+			error(3, ErrorKind.INCONSISTENT_INDENT, "4", "2"),
+		)
+		assertErrors(
+			"when 1:\n    case 1:\n        say a\n\tcase 2:\n\t\tsay b\n\telse:\n\t\tsay c",
+			error(4, ErrorKind.MIXED_INDENT),
+		)
+	}
+
+	@Test
+	fun `対応する when の無い else を、エラーにする`() = assertErrors(
+		"when 1:\n    case 1:\n        say a\nelse:\n    say b",
+		error(4, ErrorKind.ELSE_WITHOUT_IF, "else"),
+	)
+
+	@Test
+	fun `定数でも when を使う`() {
+		assertPrinted(
+			"""
+			const N = 2
+			const A = when N:
+			    case 1 -> 1 / 0
+			    case 1.5, 2 -> 10
+			    case 1 / 0 -> 20
+			    else -> 30
+			const B: double = when "a§N":
+			    case "a2" -> 0.1
+			    else -> 1
+			const C = when 0.0 / 0:
+			    case 0.0 / 0 -> "nan"
+			    case 0.1d -> "x"
+			    else -> "else"
+			§ print("§A §B §C")
+			""".trimIndent(),
+			"10 0.1 else",
+		)
+		assertErrors(
+			"""
+			val x = 1
+			const A = when x:
+			    case 1 -> 1
+			    else -> 2
+			const B = when 1:
+			    case 1 -> 1
+			    case x -> 2
+			    else -> 3
+			const C = when 1:
+			    case 1 -> 1
+			    else -> x
+			const D = when 1:
+			    case 2 -> 1
+			    else -> 1 / 0
+			const E = when 1:
+			    case 1 / 0 -> 1
+			    else -> 1
+			const F = when 1:
+			    case y -> 1
+			    else -> 1
+			""".trimIndent(),
+			error(2, ErrorKind.NOT_CONSTANT),
+			error(7, ErrorKind.NOT_CONSTANT),
+			error(11, ErrorKind.NOT_CONSTANT),
+			error(14, ErrorKind.DIVISION_BY_ZERO),
+			error(16, ErrorKind.DIVISION_BY_ZERO),
+			error(19, ErrorKind.UNKNOWN_VARIABLE, "y"),
+		)
+		// 宣言に間違いのある変数を使っても、エラーを追加しない。
+		assertErrors(
+			"val x\nconst A = when 1:\n    case x = 1 -> 1\n    else -> 2\nconst B = when x:\n    case 1 -> 1\n    else -> 2",
+			error(1, ErrorKind.MISSING_TYPE_AND_VALUE, "x"),
+		)
+	}
+
+	@Test
+	fun `when の中と後で起きた例外の行を返す`() {
+		val sources = mapOf(
+			"when 1 / 0:\n    case 1:\n        say a" to 1,
+			"when 1:\n    case 2:\n        say a\n    case 3, 1 / 0:\n        say a" to 4,
+			"when 1:\n    case 2:\n        say a\n    else:\n        say a\n        § 1 / 0" to 6,
+			"when 1:\n    case 1:\n        say a\n§ 1 / 0" to 4,
+			"val x = when 1 / 0:\n    case 1 -> 1\n    else -> 2" to 1,
+			"val x = when 1:\n    case 1 / 0 -> 1\n    else -> 2" to 2,
+			"val x = when 1:\n    case 2 -> 1\n    case 1 -> 1 / 0\n    else -> 2" to 3,
+			"val x = when 1:\n    case 2 -> 1\n    else -> 1 / 0" to 3,
+			"val x = 1 / when 1:\n    case 1 -> 0\n    else -> 1" to 1,
+			"val x = when 1:\n    case 1 -> 1\n    else -> 2\n§ 1 / 0" to 4,
+		)
+		for ((source, line) in sources) {
+			val kit = ScriptTestKit()
+			kit.load(source.withDollars())
+			assertEquals(line, kit.runError().line, source)
+		}
+	}
+
+	@Test
+	fun `when の中で失敗したコマンドの後も続け、値を残さない`() {
+		val kit = run("val x = 1 + when run(\"fail\"):\n    case run(\"invalid\") -> run(\"invalid\") + 5\n    else -> 9\n§ print(x)")
+		assertEquals(listOf("fail", "invalid", "invalid"), kit.commands)
+		assertEquals(listOf(2, 2), kit.warnings.map { it.line })
+		assertEquals(listOf("6"), kit.printed)
+
+		// 値がスタックに残っていれば、1,024 個の上限を超えて例外になる。
+		for (type in listOf("", "l")) {
+			val statement = "when 1$type:\n    case 2$type, 1$type:\n        pass\n§ when 3$type:\n    case 2$type -> 1$type\n    else -> 2$type\n"
+			run(statement.repeat(1100))
+		}
+	}
+
+	@Test
+	fun `case と、1 つの case の値が多い when を読む`() {
+		val cases = (1..3000).joinToString("") { "    case $it:\n        say $it\n" }
+		assertEquals(listOf("say 3000"), run("when 3000:\n$cases").commands)
+		val values = (1..3000).joinToString("") { "    case $it -> $it\n" }
+		assertPrinted("val x = when 3000:\n$values    else -> 0\n§ print(x)", "3000")
+		assertPrinted("when 3000:\n    case ${(1..3000).joinToString()}:\n        § print(1)", "1")
+	}
+
 	private fun run(source: String): ScriptTestKit = ScriptTestKit().apply {
 		load(source.withDollars())
 		run()

@@ -139,7 +139,40 @@ private fun FrameImage.appendStatement(statement: CheckedStatement, output: Outp
 			}
 			placeAnchor(end)
 		}
+		is CheckedStatement.When -> appendSelection(statement.selection, output) { content ->
+			for (child in content) appendStatement(child, output)
+		}
 	}
+}
+
+/** [selection] の調べる値を計算し、最初に合った `case` の中身だけを、[appendContent] の出力で実行する。 */
+private fun <T> FrameImage.appendSelection(selection: Selection<T>, output: Output, appendContent: (T) -> Unit) {
+	val variable = selection.variable
+	appendExpression(selection.subject, output)
+	appendStore(variable)
+	val end = createAnchor()
+	for (case in selection.cases) {
+		val next = createAnchor()
+		if (case.values != null) {
+			val content = createAnchor()
+			for (value in case.values) {
+				appendLoad(variable)
+				if (variable.type != value.type) appendConvert(variable.type, value.type)
+				appendExpression(value, output)
+				appendComparison(BinaryOperator.EQUAL, value.type)
+				append(I.SETF, I.JIF)
+				appendIndex(content)
+			}
+			append(I.JMP)
+			appendIndex(next)
+			placeAnchor(content)
+		}
+		appendContent(case.content)
+		append(I.JMP)
+		appendIndex(end)
+		placeAnchor(next)
+	}
+	placeAnchor(end)
 }
 
 /** [expression] を計算し、値があればスタックに積む。後に続くコードの行は、呼び出す前の行に戻る。 */
@@ -166,6 +199,7 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 				{ appendExpression(expression.whenFalse, output) },
 			)
 		}
+		is CheckedExpression.When -> appendSelection(expression.selection, output) { appendExpression(it, output) }
 		is CheckedExpression.Assign -> {
 			if (expression.isPostfix) appendLoad(expression.variable)
 			appendExpression(expression.value, output)

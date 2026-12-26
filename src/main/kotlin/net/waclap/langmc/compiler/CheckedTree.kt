@@ -56,10 +56,26 @@ internal sealed interface CheckedStatement {
 
 	/** [branches] を上から順に調べ、最初に条件に合ったものだけを実行する。 */
 	class If(override val line: Int, val branches: List<CheckedBranch>) : CheckedStatement
+
+	class When(override val line: Int, val selection: Selection<List<CheckedStatement>>) : CheckedStatement
 }
 
 /** `bool` の [condition] が true のときに実行するブロック。`else` では、[condition] が null。 */
 internal class CheckedBranch(val condition: CheckedExpression?, val body: List<CheckedStatement>)
+
+/**
+ * `when` の、調べる値と `case`。[cases] を上から順に調べ、最初に合ったものだけを使う。
+ *
+ * [subject] の値は 1 回だけ計算し、同じ型の一時変数 [variable] に置く。
+ */
+internal class Selection<T>(val subject: CheckedExpression, val variable: LocalVariable, val cases: List<CheckedCase<T>>)
+
+/**
+ * `when` の `case` か `else`。`else` では、[values] が null。
+ *
+ * 調べる値は、[values] のそれぞれの型に変換してから比べる。
+ */
+internal class CheckedCase<T>(val values: List<CheckedExpression>?, val content: T)
 
 /** 検査済みの木の式。 */
 internal sealed interface CheckedExpression {
@@ -101,6 +117,13 @@ internal sealed interface CheckedExpression {
 	) : CheckedExpression {
 		override val type = whenTrue.type
 	}
+
+	/** [selection] で選んだ値だけを計算する。最後に `else` があり、値の型はすべて [type]。値が無いこともある。 */
+	class When(
+		override val line: Int,
+		override val type: Type,
+		val selection: Selection<CheckedExpression>,
+	) : CheckedExpression
 
 	/**
 	 * 変数の初期化、代入、増減。[value] の型は、[variable] の型と同じ。

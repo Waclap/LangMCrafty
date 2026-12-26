@@ -18,11 +18,21 @@ internal class Parser(private val source: SourceFile) {
 	/** [owner] のブロックの中身を読む。[owner] が null なら、ファイルの最後まで読む。 */
 	private fun parseBlock(owner: SourceLine?): List<Statement> {
 		val statements = mutableListOf<Statement>()
+		readBlock(owner) { line, isAligned ->
+			// インデントがずれた行では、対応する `if` や `when` が無い原因もずれにあるとみなす。
+			if (line.head in BRANCH_HEADS && isAligned) report(line.number, ErrorKind.ELSE_WITHOUT_IF, line.head)
+			if (line.head == "case" && !isAligned) skipStatement(line) else parseLine(line)?.let { statements += it }
+		}
+		return statements
+	}
+
+	/** [owner] のブロックにある文の最初の行を、1 つずつ [parse] に渡す。`isAligned` は、インデントの幅が揃っていれば true。 */
+	private fun readBlock(owner: SourceLine?, parse: (line: SourceLine, isAligned: Boolean) -> Unit) {
 		var width: Int? = null
 		var previousWidth: Int? = null
 		while (true) {
-			val line = reader.peek() ?: return statements
-			if (owner != null && !isInBlock(line, owner)) return statements
+			val line = reader.peek() ?: return
+			if (owner != null && !isInBlock(line, owner)) return
 			reader.next()
 
 			var isAligned = false
@@ -38,9 +48,7 @@ internal class Parser(private val source: SourceFile) {
 				}
 				previousWidth = lineWidth
 			}
-			// インデントがずれた行では、対応する `if` が無い原因もずれにあるとみなす。
-			if (line.head in BRANCH_HEADS && isAligned) report(line.number, ErrorKind.ELSE_WITHOUT_IF, line.head)
-			parseLine(line)?.let { statements += it }
+			parse(line, isAligned)
 		}
 	}
 
@@ -49,7 +57,7 @@ internal class Parser(private val source: SourceFile) {
 		owner.indent.startsWith(line.indent) -> false
 		line.indent.startsWith(owner.indent) -> true
 		// スペースとタブが混在していて、深さを比べられない。混在のほかにエラーが出にくいように、中にあるとみなす。
-		else -> line.head !in BRANCH_HEADS
+		else -> line.head !in BRANCH_HEADS && line.head != "case"
 	}
 
 	/** [line] のインデントが、ファイルで最初に使われた文字だけなら true。混在は最初の 1 か所だけを報告する。 */
@@ -66,6 +74,7 @@ internal class Parser(private val source: SourceFile) {
 	private fun parseLine(line: SourceLine): Statement? = when {
 		line.head == "*" -> parseCommand(line, line.indent.length + line.head.length)
 		line.head == "if" || line.head in BRANCH_HEADS -> parseIf(line)
+		line.head == "when" -> parseWhen(line)
 		line.isCode -> parseCode(line)
 		else -> parseCommand(line, line.indent.length)
 	}
@@ -89,25 +98,124 @@ internal class Parser(private val source: SourceFile) {
 	/** [line] の `if` か `elif` か `else` と、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。 */
 	private fun parseBranch(line: SourceLine): Branch {
 		val errorCount = errors.size
+		val condition = parseBlockStart(line) { parseBranchStart(line) }
+		return Branch(condition, parseContent(line, errorCount))
+	}
+
+	/** ブロックを始める [line] を、[parse] で読む。[isCase] は、`when` の中の行なら true。間違いがあれば、報告して null を返す。 */
+	private fun <T> parseBlockStart(line: SourceLine, isCase: Boolean = false, parse: StatementParser.() -> T): T? {
 		val lexer = Lexer(reader, line, line.indent.length + line.head.length)
 		val parser = StatementParser(lexer.tokenize())
-		val condition = try {
+		return try {
 			// 同じ行の中身は式とは限らないので、字句の間違いより先に調べる。
+			if (isCase) parser.checkCaseSeparator(":")
 			parser.checkBlockContent()
 			lexer.error?.let { throw it }
-			parser.parseBranchStart(line)
+			parser.parse().also { parser.expectEnd() }
 		} catch (e: SyntaxException) {
-			report(e.line, e.kind, *e.args)
+			report(e)
 			null
 		}
+	}
+
+	/** [line] のブロックの中身を読む。[line] を読む前の間違いの数 [errorCount] から増えていなければ、中身が無いことも報告する。 */
+	private fun parseContent(line: SourceLine, errorCount: Int): List<Statement> {
 		val isEmpty = reader.peek()?.let { isInBlock(it, line) } != true
 		if (isEmpty && errors.size == errorCount) report(line.number, ErrorKind.EMPTY_BLOCK)
-		return Branch(condition, parseBlock(line))
+		return parseBlock(line)
 	}
+
+	/** 文としての `when` を読む。[line] に間違いがあっても、`case` は読む。 */
+	private fun parseWhen(line: SourceLine): Statement {
+		val errorCount = errors.size
+		val subject = parseBlockStart(line) { parseBranchStart(line) }
+		return Statement.When(line.number, subject, readCases(line, line.number, errorCount, isValue = false, ::parseBlockCase))
+	}
+
+	/** 値としての `when` を、[parseSubject] で行の終わりまで読み、続けて [owner] のブロックにある `case` を読む。 */
+	private fun parseWhenValue(owner: SourceLine, line: Int, parseSubject: () -> Expression): Expression {
+		val errorCount = errors.size
+		val subject = try {
+			parseSubject()
+		} catch (e: SyntaxException) {
+			report(e)
+			null
+		}
+		return Expression.When(line, subject, readCases(owner, line, errorCount, isValue = true, ::parseValueCase))
+	}
+
+	/**
+	 * [owner] のブロックにある `case` と `else` を、[parse] で読む。
+	 *
+	 * [whenLine] は `when` のある行、[errorCount] は `when` を読む前の間違いの数。
+	 */
+	private fun <T> readCases(
+		owner: SourceLine,
+		whenLine: Int,
+		errorCount: Int,
+		isValue: Boolean,
+		parse: (SourceLine) -> Case<T>,
+	): List<Case<T>> {
+		val cases = mutableListOf<Case<T>>()
+		var hasElse = false
+		var hasInvalidLine = false
+		readBlock(owner) { line, _ ->
+			if (line.head == "case" || line.head == "else") {
+				if (hasElse) report(line.number, ErrorKind.CASE_AFTER_ELSE, line.head)
+				hasElse = hasElse || line.head == "else"
+				cases += parse(line)
+			} else {
+				hasInvalidLine = true
+				report(line.number, ErrorKind.INVALID_WHEN_LINE)
+				// `if` に続く `else` を、`when` のものとして読まないようにする。
+				if (line.head == "if") parseIf(line) else skipStatement(line)
+			}
+		}
+		if (hasInvalidLine) return cases
+
+		if (cases.isEmpty()) {
+			if (errors.size == errorCount) report(whenLine, ErrorKind.MISSING_CASE)
+		} else if (isValue && !hasElse) {
+			report(whenLine, ErrorKind.MISSING_ELSE_VALUE, "when", "else")
+		}
+		return cases
+	}
+
+	/** 文としての `when` の `case` か `else` と、そのブロックを読む。 */
+	private fun parseBlockCase(line: SourceLine): Case<List<Statement>> {
+		val errorCount = errors.size
+		val values = parseBlockStart(line, isCase = true) { parseCaseStart(line, ":") }
+		// 対応していない `case` の中身は、書かれたとおりには調べられない。
+		if (values == null && errors.last().kind == ErrorKind.UNSUPPORTED_SYNTAX) skipBlock(line)
+		return Case(line.caseValues(values), parseContent(line, errorCount))
+	}
+
+	/** 値としての `when` の `case` か `else` の行を読む。 */
+	private fun parseValueCase(line: SourceLine): Case<Expression?> {
+		val lexer = Lexer(reader, line, line.indent.length + line.head.length)
+		val parser = createParser(line, lexer.tokenize())
+		return try {
+			parser.checkCaseSeparator("->")
+			lexer.error?.let { throw it }
+			Case(line.caseValues(parser.parseCaseStart(line, "->")), parser.parseLast())
+		} catch (e: SyntaxException) {
+			report(e)
+			skipBlock(line)
+			Case(line.caseValues(null), null)
+		}
+	}
+
+	/** `case` か `else` の行から読んだ [values] を、[Case.values] の形にする。 */
+	private fun SourceLine.caseValues(values: List<Expression>?): List<Expression>? =
+		if (head == "else") null else values.orEmpty()
+
+	/** 値としての `when` も読める、[line] の [StatementParser] を作る。 */
+	private fun createParser(line: SourceLine, tokens: List<Token>) =
+		StatementParser(tokens) { number, parseSubject -> parseWhenValue(line, number, parseSubject) }
 
 	private fun parseCode(line: SourceLine): Statement? {
 		val lexer = Lexer(reader, line, line.indent.length + line.head.length)
-		val parser = StatementParser(lexer.tokenize())
+		val parser = createParser(line, lexer.tokenize())
 		return try {
 			if (line.head !in SUPPORTED_HEADS) {
 				throw SyntaxException(line.number, ErrorKind.UNSUPPORTED_LINE, line.head)
@@ -115,7 +223,7 @@ internal class Parser(private val source: SourceFile) {
 			lexer.error?.let { throw it }
 			parser.parseStatement(line)
 		} catch (e: SyntaxException) {
-			report(e.line, e.kind, *e.args)
+			report(e)
 			skipBlock(line)
 			DeclarationKind.of(line.head)?.let { Statement.InvalidDeclare(line.number, parser.declaredNames()) }
 		}
@@ -129,9 +237,15 @@ internal class Parser(private val source: SourceFile) {
 			lexer.error?.let { throw it }
 			Statement.Command(line.number, parseText(line.number, parts))
 		} catch (e: SyntaxException) {
-			report(e.line, e.kind, *e.args)
+			report(e)
 			null
 		}
+	}
+
+	/** [line] から始まる文を、そのブロックも含めて読み飛ばす。中の間違いは報告しない。 */
+	private fun skipStatement(line: SourceLine) {
+		skipContinued(line)
+		skipBlock(line)
 	}
 
 	/** [owner] のブロックの行と、閉じ括弧で始まる行を読み飛ばす。中の間違いは報告しない。 */
@@ -148,8 +262,10 @@ internal class Parser(private val source: SourceFile) {
 
 	/** [line] から始まる文の、続きの行を読み飛ばす。中の間違いは報告しない。 */
 	private fun skipContinued(line: SourceLine) {
-		if (line.isCode) Lexer(reader, line, line.indent.length).tokenize() else reader.readContinued(line.text)
+		if (line.isCode || line.head == "case") Lexer(reader, line, line.indent.length).tokenize() else reader.readContinued(line.text)
 	}
+
+	private fun report(exception: SyntaxException) = report(exception.line, exception.kind, *exception.args)
 
 	private fun report(line: Int, kind: ErrorKind, vararg args: String) {
 		errors += CompileError(source.path, line, kind, args.toList())
@@ -193,8 +309,15 @@ private val INVALID_NAMES = setOf(
 	"char", "byte", "short", "int", "long", "float", "double", "string",
 )
 
-/** 1 つの文か式を構文木にする。[tokens] は、文では行頭の語より後の部分。間違いは [SyntaxException] で伝える。 */
-private class StatementParser(private val tokens: List<Token>) {
+/**
+ * 1 つの文か式を構文木にする。[tokens] は、文では行頭の語より後の部分。間違いは [SyntaxException] で伝える。
+ *
+ * [parseWhenValue] は、値としての `when` を、その行番号と、調べる値を行の終わりまで読む処理から読む。`when` を書けない場所では null。
+ */
+private class StatementParser(
+	private val tokens: List<Token>,
+	private val parseWhenValue: ((line: Int, parseSubject: () -> Expression) -> Expression)? = null,
+) {
 	private var index = 0
 	private val current: Token
 		get() = tokens[index]
@@ -206,12 +329,23 @@ private class StatementParser(private val tokens: List<Token>) {
 			line.head == "pass" -> Statement.Pass(line.number)
 			else -> Statement.Evaluate(line.number, parseExpression())
 		}
-		if (current !is Token.End) fail()
+		expectEnd()
 		return statement
 	}
 
-	/** ブロックを始める `:`。括弧の中のもの、三項演算子のもの、`:{` で値を始めるものは除く。無ければ null。 */
-	private val blockColon: IndexedValue<Token>? by lazy {
+	fun expectEnd() {
+		if (current !is Token.End) fail()
+	}
+
+	/** 文の最後の式を読む。 */
+	fun parseLast(): Expression = parseExpression().also { expectEnd() }
+
+	/**
+	 * ブロックを始める `:` か、`case` の値を始める `->` のうち、最初のもの。
+	 *
+	 * 括弧の中のもの、三項演算子のもの、`:{` で値を始めるものは除く。無ければ null。
+	 */
+	private val separator: IndexedValue<Token>? by lazy {
 		var depth = 0
 		var ternaryCount = 0
 		tokens.withIndex().find { (index, token) ->
@@ -222,28 +356,58 @@ private class StatementParser(private val tokens: List<Token>) {
 			}
 			val isAfterValue = index > 0 && tokens[index - 1].let { it !is Token.Symbol || it.text in VALUE_ENDS }
 			val startsValue = !isAfterValue && tokens.getOrNull(index + 1)?.text == "{"
-			token.text == ":" && depth == 0 && !startsValue && ternaryCount-- == 0
+			depth == 0 && (token.text == "->" || token.text == ":" && !startsValue && ternaryCount-- == 0)
 		}
 	}
 
 	/** ブロックを始める `:` と同じ行に、中身が無いことを確かめる。 */
 	fun checkBlockContent() {
-		val (index, colon) = blockColon ?: return
-		val next = tokens[index + 1]
-		if (next !is Token.End && next.line == colon.line) throw SyntaxException(colon.line, ErrorKind.BLOCK_ON_SAME_LINE)
+		val (index, colon) = separator ?: return
+		if (colon.text == ":") checkBlockContent(index)
 	}
 
-	/** `if` か `elif` か `else` の行を、行末の `:` まで読み、条件を返す。`else` では null。 */
+	/** [colonIndex] 番目の `:` と同じ行に、中身が無いことを確かめる。 */
+	private fun checkBlockContent(colonIndex: Int) {
+		val line = tokens[colonIndex].line
+		val next = tokens[colonIndex + 1]
+		if (next !is Token.End && next.line == line) throw SyntaxException(line, ErrorKind.BLOCK_ON_SAME_LINE)
+	}
+
+	/** `case` か `else` の値と中身を分ける記号が、[expected] ではないほうの記号でないことを確かめる。 */
+	fun checkCaseSeparator(expected: String) {
+		val token = separator?.value ?: return
+		if (token.text != expected) {
+			throw SyntaxException(token.line, ErrorKind.WRONG_CASE_SEPARATOR, token.text, expected)
+		}
+	}
+
+	/** `case` か `else` の行を、[separator] まで読み、比べる値を返す。`else` では空。 */
+	fun parseCaseStart(line: SourceLine, separator: String): List<Expression> {
+		val values = mutableListOf<Expression>()
+		if (line.head == "case") {
+			do {
+				val token = current
+				if (token.text == "in" || token.text == "is") {
+					throw SyntaxException(token.line, ErrorKind.UNSUPPORTED_SYNTAX, "case ${token.text}")
+				}
+				values += parseExpression()
+			} while (accept(","))
+		}
+		if (separator == ":" && current is Token.End) throw missingBlockColon()
+		expect(separator)
+		return values
+	}
+
+	/** `if` か `elif` か `else` か `when` の行を、行末の `:` まで読み、条件か調べる値を返す。`else` では null。 */
 	fun parseBranchStart(line: SourceLine): Expression? {
 		var condition: Expression? = null
 		if (line.head != "else") {
 			// `(a) b` をキャストとして読む前に、`:` が無いことを伝える。`?` があれば、三項演算子の間違いかもしれない。
-			if (blockColon == null && tokens.none { it.text == "?" }) throw missingBlockColon()
+			if (separator == null && tokens.none { it.text == "?" }) throw missingBlockColon()
 			condition = parseExpression()
 		}
 		if (current is Token.End) throw missingBlockColon()
 		expect(":")
-		if (current !is Token.End) fail()
 		return condition
 	}
 
@@ -338,7 +502,8 @@ private class StatementParser(private val tokens: List<Token>) {
 
 	/** 式を囲む括弧、引数、ブロックを始める行などが、[current] で終わるか。 */
 	private fun isAtValueEnd(): Boolean =
-		current is Token.End || current.text in VALUE_ENDS || current.text == ":" && tokens[index + 1] is Token.End
+		current is Token.End || current.text in VALUE_ENDS || current.text == "->" ||
+			current.text == ":" && tokens[index + 1] is Token.End
 
 	/** 三項演算子の [symbol] の前後に、空白があることを確かめる。 */
 	private fun checkSpaces(symbol: Token) {
@@ -452,6 +617,7 @@ private class StatementParser(private val tokens: List<Token>) {
 			expect(")")
 			return parseChoices(name, condition, "else")
 		}
+		if (name.text == "when") return parseWhen(name)
 		if (name.text in UNSUPPORTED_KEYWORDS) unsupported(name)
 		checkName(name)
 		return if (accept("(")) {
@@ -459,6 +625,33 @@ private class StatementParser(private val tokens: List<Token>) {
 		} else {
 			Expression.Variable(name.line, name.text)
 		}
+	}
+
+	/** 値としての `when` の、[name] の次から、`case` の最後までを読む。 */
+	private fun parseWhen(name: Token.Name): Expression {
+		val previous = tokens.subList(0, index - 1)
+		val isInBrackets = previous.count { it.text in setOf("(", "[", "{") } > previous.count { it.text in setOf(")", "]", "}") }
+		// 前にある `when` は、この `when` を調べる値に含む。
+		if (parseWhenValue == null || isInBrackets || previous.any { it is Token.Name && it.text == "when" }) {
+			throw SyntaxException(name.line, ErrorKind.WHEN_NOT_AT_LINE_END)
+		}
+		return parseWhenValue(name.line) {
+			try {
+				parseSubject()
+			} finally {
+				index = tokens.lastIndex
+			}
+		}
+	}
+
+	/** 値としての `when` の調べる値を、行末の `:` まで読む。 */
+	private fun parseSubject(): Expression {
+		val subject = parseExpression()
+		if (current is Token.End) throw missingBlockColon()
+		if (current.text == ":") checkBlockContent(index)
+		expect(":")
+		expectEnd()
+		return subject
 	}
 
 	/** `(` の次から `)` までを読む。 */
@@ -526,9 +719,9 @@ private class StatementParser(private val tokens: List<Token>) {
 		val CAST_VALUE_START = setOf("(", "~", "!", "#")
 
 		/** まだ対応していない式を始める語。 */
-		val UNSUPPORTED_KEYWORDS = setOf("when", "new", "this", "super", "instance", "null")
+		val UNSUPPORTED_KEYWORDS = setOf("new", "this", "super", "instance", "null")
 
 		/** 式を始める語のうち、対応しているもの。 */
-		val VALUE_KEYWORDS = setOf("if", "true", "false")
+		val VALUE_KEYWORDS = setOf("if", "when", "true", "false")
 	}
 }

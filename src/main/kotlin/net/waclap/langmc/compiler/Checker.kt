@@ -41,6 +41,8 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			}
 			CheckedStatement.If(statement.line, branches)
 		}
+		is Statement.When ->
+			CheckedStatement.When(statement.line, checkSelection(statement.subject, statement.cases) { checkBlock(it) })
 		is Statement.Pass -> null
 		is Statement.InvalidDeclare -> {
 			for (name in statement.names) addUnknownVariable(name)
@@ -131,6 +133,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		is Expression.Unary -> checkUnary(expression, required)
 		is Expression.Binary -> checkBinary(expression)
 		is Expression.Conditional -> checkConditional(expression, required)
+		is Expression.When -> checkWhen(expression, required)
 		is Expression.Cast -> checkCast(expression)
 		is Expression.Assign -> checkAssign(expression)
 		is Expression.Increment -> checkIncrement(expression)
@@ -238,6 +241,67 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 				whenTrue.type.sourceName, whenFalse.type.sourceName,
 			)
 		}
+	}
+
+	private fun checkWhen(expression: Expression.When, required: Type?): CheckedExpression {
+		val errorCount = errors.size
+		val selection = checkSelection(expression.subject, expression.cases) { content ->
+			content?.let { checkExpression(it, required) } ?: CheckedExpression.Invalid(expression.line)
+		}
+		val contents = selection.cases.map { it.content }
+		val known = contents.filter { it.type != Type.UNKNOWN }
+		// 一部にだけ値が無いときは、値のあるほうに揃える。
+		val type = (known.find { it.type != Type.NONE } ?: known.firstOrNull())?.type
+		for (content in known) {
+			if (type == null || content.type == type) continue
+			if (content.type == Type.NONE) {
+				report(content.line, ErrorKind.NO_RETURN_VALUE)
+			} else {
+				report(content.line, ErrorKind.BRANCH_TYPE_MISMATCH, type.sourceName, content.type.sourceName)
+			}
+		}
+		val operands = selection.cases.flatMap { it.values.orEmpty() } + selection.subject
+		// 前の行の間違いで型が不明な変数があれば、この式のエラーは増えない。
+		val isInvalid = errors.size > errorCount || (contents + operands).any { it.type == Type.UNKNOWN }
+		if (type == null || isInvalid) return CheckedExpression.Invalid(expression.line)
+		return CheckedExpression.When(expression.line, type, selection)
+	}
+
+	/** `when` の [subject] と [cases] の値を、`==` と同じ規則で比べられるようにする。中身は [checkContent] で調べる。 */
+	private fun <T, R> checkSelection(
+		subject: Expression?,
+		cases: List<Case<T>>,
+		checkContent: (T) -> R,
+	): Selection<R> {
+		// 調べる値のリテラルの型は `case` の値で決まるので、先に調べる。
+		val literalType = subject?.literalType
+		val values = cases.flatMap { it.values.orEmpty() }
+		val checkedValues = values
+			.filter { literalType != null && it.literalType == null }
+			.associateWith { checkOperand(it) }
+		val subjectTypes = values.mapNotNull { value ->
+			val type = value.literalType ?: checkedValues[value]?.type
+			if (type == Type.UNKNOWN) type else type?.let { literalType?.commonWith(it) }
+		}.distinct()
+		// 複数の型と比べるリテラルは、どの型とも比べられる `double` にする。
+		val required = if (subjectTypes.size > 1) Type.DOUBLE else subjectTypes.singleOrNull()
+		val checkedSubject = subject?.let { checkOperand(it, required) } ?: CheckedExpression.Invalid(0)
+		val subjectType = checkedSubject.type
+
+		val checkedCases = cases.map { case ->
+			val operands = case.values?.map { value ->
+				val operand = checkedValues[value] ?: checkOperand(value, subjectType)
+				if (subjectType == Type.UNKNOWN || operand.type == Type.UNKNOWN) return@map operand
+
+				val type = subjectType commonWith operand.type
+				type?.let { operand.convertTo(it) } ?: invalid(
+					value.line, ErrorKind.INVALID_OPERANDS,
+					BinaryOperator.EQUAL.symbol, subjectType.sourceName, operand.type.sourceName,
+				)
+			}
+			CheckedCase(operands, checkContent(case.content))
+		}
+		return Selection(checkedSubject, locals.add(subjectType, isReadOnly = true), checkedCases)
 	}
 
 	/** 値のある式を調べる。[checkValue] と違い、[required] の型の値にはしない。 */
@@ -348,6 +412,7 @@ private val Expression.literalType: Type?
 		is Expression.NumberLiteral -> defaultType
 		is Expression.Unary -> if (operator.isSign) value.literalType else null
 		is Expression.Conditional -> whenTrue.literalType ?: whenFalse.literalType
+		is Expression.When -> cases.firstNotNullOfOrNull { it.content?.literalType }
 		else -> null
 	}
 

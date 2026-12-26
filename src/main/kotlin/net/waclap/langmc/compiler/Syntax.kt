@@ -25,6 +25,9 @@ internal sealed interface Statement {
 	/** `if` と、それに続く `elif` と `else`。[branches] を上から順に調べ、最初に条件に合ったものだけを実行する。 */
 	class If(override val line: Int, val branches: List<Branch>) : Statement
 
+	/** `when` の文。[subject] を [cases] の値と上から順に比べ、最初に合ったものだけを実行する。間違いがあれば、[subject] は null。 */
+	class When(override val line: Int, val subject: Expression?, val cases: List<Case<List<Statement>>>) : Statement
+
 	/** 何もしない行。 */
 	class Pass(override val line: Int) : Statement
 
@@ -34,6 +37,13 @@ internal sealed interface Statement {
 
 /** [condition] が true のときに実行するブロック。`else` と、条件に間違いがあって読み取れなかったときは、[condition] が null。 */
 internal class Branch(val condition: Expression?, val body: List<Statement>)
+
+/**
+ * `when` の `case` か `else`。
+ *
+ * [values] のどれかに合ったときに、[content] を使う。`else` では [values] が null、間違いがあって読み取れなかった `case` では空。
+ */
+internal class Case<T>(val values: List<Expression>?, val content: T)
 
 /** 宣言の種類。[keyword] は、ソースでの行頭の語。 */
 internal enum class DeclarationKind(val keyword: String) {
@@ -90,6 +100,9 @@ internal sealed interface Expression {
 		val whenTrue: Expression,
 		val whenFalse: Expression,
 	) : Expression
+
+	/** 値として使う `when`。[subject] と [cases] の値は、間違いがあって読み取れなければ null。[line] は、`when` のある行。 */
+	class When(override val line: Int, val subject: Expression?, val cases: List<Case<Expression?>>) : Expression
 
 	class Cast(override val line: Int, val type: Type, val value: Expression) : Expression
 
