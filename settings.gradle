@@ -8,5 +8,10 @@ pluginManagement {
 	}
 }
 
-// Should match your modid
+sourceControl {
+	gitRepository(uri('https://github.com/Waclap/MCraftyVM.git')) {
+		producesModule('net.waclap.mcvm:mcvm')
+	}
+}
+
 rootProject.name = 'langmc'
