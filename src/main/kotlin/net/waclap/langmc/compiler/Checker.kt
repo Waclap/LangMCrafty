@@ -43,12 +43,11 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	/** 最初の要素は、トップレベルのコードを持つ `main`。 */
 	fun check(script: Script): List<CheckedFunction> {
 		checkPackage(script.packageDeclaration)
-		for (declaration in script.functions) addFunction(declaration)
+		val declared = script.functions.map { it to declareFunction(it) }
 
-		val header = FunctionHeader("main", script.parameters, listOf(Type.INT))
-		checkDefaultOrder(header)
-		val function = createFunction(header)
-		parameters = addParameters(header)
+		checkDefaultOrder(script.parameters)
+		val function = createFunction("main", script.parameters, listOf(Type.INT))
+		parameters = addParameters(script.parameters, function)
 		val statements = script.statements.mapNotNull { checkStatement(it) }
 		AssignmentChecker(::report).checkBlock(statements)
 		// 最後まで進んだときは、値の無い `return` と同じ値を返す。
@@ -58,10 +57,10 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		topLevelVariables = variables
 		val topLevelConstants = constants
 		variables = mutableMapOf()
-		return listOf(main) + createShortMains(header, function) + checkDefaults(header, function) + script.functions.flatMap { declaration ->
+		return listOf(main) + createShortMains(function) + checkDefaults(script.parameters, function) + declared.flatMap { (declaration, function) ->
 			variables = mutableMapOf()
 			constants = topLevelConstants.toMutableMap()
-			checkFunction(declaration)
+			checkFunction(declaration, function)
 		}
 	}
 
@@ -83,12 +82,12 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		}
 	}
 
-	/** [header] の引数を後ろから省略できる数ごとに、残りをデフォルト値にして [main] を呼ぶ、短い引数の `main` を作る。 */
-	private fun createShortMains(header: FunctionHeader, main: Function): List<CheckedFunction> {
-		val optionalCount = header.parameters.takeLastWhile { it.default != null }.size
+	/** [main] の引数を後ろから省略できる数ごとに、残りをデフォルト値にして [main] を呼ぶ、短い引数の `main` を作る。 */
+	private fun createShortMains(main: Function): List<CheckedFunction> {
+		val optionalCount = main.parameters.takeLastWhile { it.default != null }.size
 		return (1..optionalCount).map { omittedCount ->
 			val locals = Locals()
-			val variables = header.parameters.dropLast(omittedCount).map { locals.add(it.type, isReadOnly = true) }
+			val variables = main.parameters.dropLast(omittedCount).map { locals.add(it.type ?: Type.UNKNOWN, isReadOnly = true) }
 			val defaults = main.parameters.takeLast(omittedCount).mapNotNull { it.default }
 			val arguments = variables.map { CheckedExpression.Variable(1, it) } +
 				defaults.map { CheckedExpression.Call(1, it, emptyList()) }
@@ -98,11 +97,14 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		}
 	}
 
-	private fun addFunction(declaration: FunctionDeclaration) {
+	/** [declaration] の引数と戻り値の型を決め、名前で呼び出せるようにする。 */
+	private fun declareFunction(declaration: FunctionDeclaration): Function {
 		val header = declaration.header
+		val returnTypes = header.returnTypes?.map(::resolveType) ?: listOf(Type.UNKNOWN)
+		val function = createFunction(header.name.orEmpty(), header.parameters, returnTypes)
 		// どの名前のつもりか分からないので、どれを呼び出してもエラーを追加しない。
 		for (name in header.otherNames) functions.putIfAbsent(name, null)
-		val name = header.name ?: return
+		val name = header.name ?: return function
 		val isReserved = name == "main" || name in STANDARD_FUNCTIONS
 		val isDuplicate = name in functions
 		if (isReserved) {
@@ -110,40 +112,50 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		} else if (isDuplicate) {
 			report(declaration.line, ErrorKind.DUPLICATE_FUNCTION, name)
 		}
-		val isOrdered = checkDefaultOrder(header)
+		val isOrdered = checkDefaultOrder(header.parameters)
 		val hasDuplicateParameter = header.parameters.distinctBy { it.name }.size < header.parameters.size
 		// どの定義や引数のつもりか分からないときは、呼び出しの間違いを報告しない。
-		val isUnknown = isReserved || isDuplicate || Type.UNKNOWN in header.returnTypes ||
+		val isUnknown = isReserved || isDuplicate || Type.UNKNOWN in function.returnTypes ||
 			!isOrdered || hasDuplicateParameter
-		functions[name] = if (isUnknown) null else createFunction(header)
+		functions[name] = if (isUnknown) null else function
+		return function
+	}
+
+	/** ソースに書かれた [reference] の型。使えない型なら、エラーを報告する。[reference] が null なら、報告済みとみなす。 */
+	private fun resolveType(reference: TypeReference?): Type {
+		if (reference == null) return Type.UNKNOWN
+		val type = findBuiltInType(reference.name)
+			?: return Type.UNKNOWN.also { report(reference.line, ErrorKind.UNKNOWN_CLASS, reference.name) }
+		if (!reference.isNullable) return type
+		report(reference.line, ErrorKind.UNSUPPORTED_SYNTAX, "?")
+		return Type.UNKNOWN
 	}
 
 	/** デフォルト値の無い引数が、デフォルト値のある引数より後にあれば、報告して false を返す。 */
-	private fun checkDefaultOrder(header: FunctionHeader): Boolean {
-		val required = header.parameters.dropWhile { it.default == null }.find { it.default == null } ?: return true
+	private fun checkDefaultOrder(parameters: List<Parameter>): Boolean {
+		val required = parameters.dropWhile { it.default == null }.find { it.default == null } ?: return true
 		report(required.line, ErrorKind.MISSING_DEFAULT_VALUE, required.name)
 		return false
 	}
 
-	private fun createFunction(header: FunctionHeader): Function {
-		val name = header.name.orEmpty()
-		val parameters = header.parameters.map { parameter ->
+	private fun createFunction(name: String, declarations: List<Parameter>, returnTypes: List<Type>): Function {
+		val parameters = declarations.map { parameter ->
+			val type = resolveType(parameter.type)
 			// `:` は言語の名前に使えないので、スクリプトの関数と重ならない。
-			val default = parameter.default?.let { Function("$name:${parameter.name}", emptyList(), listOf(parameter.type)) }
-			FunctionParameter(parameter.name, parameter.type, default)
+			val default = parameter.default?.let { Function("$name:${parameter.name}", emptyList(), listOf(type)) }
+			FunctionParameter(parameter.name, type, default)
 		}
-		return Function(name, parameters, header.returnTypes)
+		return Function(name, parameters, returnTypes)
 	}
 
-	/** [declaration] の関数と、そのデフォルト値を計算する関数を調べる。 */
-	private fun checkFunction(declaration: FunctionDeclaration): List<CheckedFunction> {
+	/** [declaration] の関数 [checked] と、そのデフォルト値を計算する関数を調べる。 */
+	private fun checkFunction(declaration: FunctionDeclaration, checked: Function): List<CheckedFunction> {
 		val header = declaration.header
 		val name = header.name.orEmpty()
-		val checked = createFunction(header)
-		val defaults = checkDefaults(header, checked)
+		val defaults = checkDefaults(header.parameters, checked)
 		function = checked
 		locals = Locals()
-		parameters = addParameters(header)
+		parameters = addParameters(header.parameters, checked)
 		val statements = checkBlock(declaration.body)
 		val assignmentChecker = AssignmentChecker(::report)
 		assignmentChecker.checkBlock(statements)
@@ -154,28 +166,31 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		return defaults + CheckedFunction(declaration.line, checked, parameters, statements, locals)
 	}
 
-	/** [header] の引数を、読み取り専用の変数として使えるようにする。 */
-	private fun addParameters(header: FunctionHeader): List<LocalVariable> = header.parameters.map { parameter ->
+	/** [declarations] に書かれた [function] の引数を、読み取り専用の変数として使えるようにする。 */
+	private fun addParameters(
+		declarations: List<Parameter>,
+		function: Function,
+	): List<LocalVariable> = declarations.zip(function.parameters) { declaration, parameter ->
 		val isDuplicate = parameter.name in variables || parameter.name in constants
-		if (isDuplicate) report(parameter.line, ErrorKind.DUPLICATE_VARIABLE, parameter.name)
+		if (isDuplicate) report(declaration.line, ErrorKind.DUPLICATE_VARIABLE, parameter.name)
 		constants -= parameter.name
-		val variable = locals.add(if (isDuplicate) Type.UNKNOWN else parameter.type, isReadOnly = true)
+		val variable = locals.add(parameter.type?.takeUnless { isDuplicate } ?: Type.UNKNOWN, isReadOnly = true)
 		variables[parameter.name] = variable
 		variable
 	}
 
 	/**
-	 * [header] のデフォルト値を、1 つずつ別の関数として調べる。
+	 * [declarations] に書かれた [function] のデフォルト値を、1 つずつ別の関数として調べる。
 	 *
 	 * 呼び出し元に式を展開すると、デフォルト値の中の呼び出しがさらにデフォルト値を使うときに、コードの量が際限なく増える。
 	 */
-	private fun checkDefaults(header: FunctionHeader, function: Function): List<CheckedFunction> {
-		unusableParameters = header.parameters.map { it.name }.toSet()
-		val defaults = header.parameters.zip(function.parameters).mapNotNull { (declaration, parameter) ->
+	private fun checkDefaults(declarations: List<Parameter>, function: Function): List<CheckedFunction> {
+		unusableParameters = declarations.map { it.name }.toSet()
+		val defaults = declarations.zip(function.parameters).mapNotNull { (declaration, parameter) ->
 			val expression = declaration.default ?: return@mapNotNull null
 			val default = parameter.default ?: return@mapNotNull null
 			locals = Locals()
-			val value = checkValue(expression, declaration.type)
+			val value = checkValue(expression, parameter.type)
 			val statement = CheckedStatement.Return(expression.line, listOf(value))
 			CheckedFunction(expression.line, default, emptyList(), listOf(statement), locals)
 		}
@@ -342,8 +357,11 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	private fun checkDeclare(statement: Statement.Declare): CheckedStatement? {
 		val line = statement.line
 		val name = statement.name
-		val value = statement.value?.let { checkValue(it, statement.type) }
-		val constant = if (statement.kind == DeclarationKind.CONST) value?.let { checkConstant(it) } else null
+		val declaredType = statement.type?.let(::resolveType)
+		val value = statement.value?.let { checkValue(it, declaredType) }
+		val isConstant = statement.kind == DeclarationKind.CONST
+		// 型に間違いがあれば、値の型も決められない。
+		val constant = if (isConstant && declaredType != Type.UNKNOWN) value?.let { checkConstant(it) } else null
 		if (name in variables || name in constants) {
 			report(line, ErrorKind.DUPLICATE_VARIABLE, name)
 			addUnknownVariable(name)
@@ -354,11 +372,11 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			constants[name] = constant
 			return null
 		}
-		if (statement.kind == DeclarationKind.CONST) {
+		if (isConstant) {
 			addUnknownVariable(name)
 			return CheckedStatement.InvalidConstant(line, value ?: CheckedExpression.Invalid(line))
 		}
-		val type = statement.type ?: value?.type ?: Type.UNKNOWN
+		val type = declaredType ?: value?.type ?: Type.UNKNOWN
 		val variable = locals.add(type, isReadOnly = statement.kind == DeclarationKind.VAL, hasInitialValue = value != null)
 		variables[name] = variable
 		return if (value == null) {
@@ -675,9 +693,9 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	private fun checkCast(cast: Expression.Cast): CheckedExpression {
 		val value = checkValue(cast.value)
 		val from = value.type
-		val to = cast.type
+		val to = resolveType(cast.type)
 		return when {
-			from == Type.UNKNOWN -> CheckedExpression.Invalid(cast.line, listOf(value))
+			from == Type.UNKNOWN || to == Type.UNKNOWN -> CheckedExpression.Invalid(cast.line, listOf(value))
 			from == to || from.isCastable && to.isCastable -> value.convertTo(to)
 			else -> invalid(cast.line, ErrorKind.INVALID_CAST, from.sourceName, to.sourceName, parts = listOf(value))
 		}

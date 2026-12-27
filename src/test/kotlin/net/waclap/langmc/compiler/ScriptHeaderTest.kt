@@ -258,7 +258,7 @@ class ScriptHeaderTest {
 
 	@Test
 	fun `args に使えない型をエラーにし、残りの引数も調べる`() {
-		for (type in listOf("char", "byte", "short", "Entity", "Vec3", "Entity[]", "int[]", "int?", "string[][]", "List<int>")) {
+		for (type in listOf("char", "byte", "short", "Entity", "Vec3", "Entity[]", "int[]", "int?", "string[][]", "List<int>", "lmc.mc.Entity", "lmc.mc.Entity[]")) {
 			assertErrors("Hello", "args: (a: $type, b: int)\n§ a + b\nfun f():\n    § a", error(1, ErrorKind.UNSUPPORTED_ARGS_TYPE, type))
 		}
 		assertErrors(

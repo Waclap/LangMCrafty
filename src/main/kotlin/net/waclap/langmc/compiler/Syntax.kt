@@ -26,21 +26,24 @@ internal class FunctionDeclaration(
 	val hasSyntaxError: Boolean,
 )
 
+/** ソースに書かれた型。[name] は、組み込みの型か、クラスの名前。[isNullable] は、後に `?` が付いていれば true。 */
+internal class TypeReference(val line: Int, val name: String, val isNullable: Boolean)
+
 /**
  * 関数の名前、引数、戻り値の型。
  *
- * 間違いがあれば、[returnTypes] は [Type.UNKNOWN] だけになる。[name] は、読み取れなければ null。
+ * [name] と [returnTypes] は、間違いがあって読み取れなければ null。
  * [otherNames] は、間違いがあって、[name] のほかに関数の名前かもしれない語。
  */
 internal class FunctionHeader(
 	val name: String?,
 	val parameters: List<Parameter>,
-	val returnTypes: List<Type>,
+	val returnTypes: List<TypeReference>?,
 	val otherNames: List<String> = emptyList(),
 )
 
-/** 関数か `args` の引数。[default] は、デフォルト値が無ければ null。間違いがあって型を読み取れなければ、[type] は [Type.UNKNOWN]。 */
-internal class Parameter(val line: Int, val name: String, val type: Type, val default: Expression?)
+/** 関数か `args` の引数。[default] は、デフォルト値が無ければ null。間違いがあって型を読み取れなければ、[type] は null。 */
+internal class Parameter(val line: Int, val name: String, val type: TypeReference?, val default: Expression?)
 
 /** 呼び出しに書かれた引数。[name] は、名前の指定が無ければ null。[line] は、引数の最初の行。 */
 internal class Argument(val line: Int, val name: String?, val value: Expression)
@@ -60,7 +63,7 @@ internal sealed interface Statement {
 		override val line: Int,
 		val name: String,
 		val kind: DeclarationKind,
-		val type: Type?,
+		val type: TypeReference?,
 		val value: Expression?,
 	) : Statement
 
@@ -198,7 +201,7 @@ internal sealed interface Expression {
 	/** 値として使う `when`。[subject] と [cases] の値は、間違いがあって読み取れなければ null。[line] は、`when` のある行。 */
 	class When(override val line: Int, val subject: Expression?, val cases: List<Case<Expression?>>) : Expression
 
-	class Cast(override val line: Int, val type: Type, val value: Expression) : Expression
+	class Cast(override val line: Int, val type: TypeReference, val value: Expression) : Expression
 
 	/** [operator] は、複合代入で計算に使う演算子。`=` では null。[line] は、`=` や `+=` のある行。 */
 	class Assign(

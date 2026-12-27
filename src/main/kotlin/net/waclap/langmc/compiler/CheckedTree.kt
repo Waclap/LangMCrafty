@@ -3,21 +3,6 @@
 
 package net.waclap.langmc.compiler
 
-/** 呼び出せる関数。[returnTypes] は、戻り値の型を返す順に並べたもので、戻り値が無ければ空。 */
-internal class Function(val name: String, val parameters: List<FunctionParameter>, val returnTypes: List<Type>) {
-	/** VM に登録するシグネチャ。 */
-	val signature = "$name(${parameters.joinToString(";") { it.type?.signature.orEmpty() }})" +
-		returnTypes.joinToString(";") { it.signature }
-}
-
-/**
- * 呼び出すときに値を渡す引数。
- *
- * @property type どの型の値も渡せる標準関数の引数では null。
- * @property default 引数が省略されたときに呼び出し、デフォルト値を計算する関数。省略できなければ null。
- */
-internal class FunctionParameter(val name: String, val type: Type?, val default: Function? = null)
-
 /** 検査済みの関数。[line] は定義の行。[locals] は、引数の値を入れる [parameters] も含む。 */
 internal class CheckedFunction(
 	val line: Int,

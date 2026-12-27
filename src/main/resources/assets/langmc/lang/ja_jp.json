@@ -53,6 +53,7 @@
   "langmc.error.chained_comparison": "比較を続けて `%s` を書けません。括弧で囲むか、`&&` でつないでください",
   "langmc.error.invalid_cast": "`%s` は、`%s` にキャストできません",
   "langmc.error.branch_type_mismatch": "選ばれる値の型が違います。`%s` と `%s` のどちらかに揃えてください",
+  "langmc.error.unknown_class": "ここで使えるクラス `%s` がありません。名前を確認し、ほかのパッケージのクラスは `import` してください",
   "langmc.error.invalid_name": "`%s` は、名前に使えません",
   "langmc.error.unknown_variable": "ここで使える変数 `%s` がありません。この行より前の、同じブロックか外側のブロックで宣言してください",
   "langmc.error.top_level_variable": "`%s` はトップレベルの変数なので、関数の中では使えません。引数で渡すか、`const` で宣言してください",

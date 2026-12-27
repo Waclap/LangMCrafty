@@ -53,6 +53,7 @@
   "langmc.error.chained_comparison": "`%s` cannot follow another comparison directly. Use parentheses, or combine the comparisons with `&&`",
   "langmc.error.invalid_cast": "`%s` cannot be cast to `%s`",
   "langmc.error.branch_type_mismatch": "The values to choose from have different types, `%s` and `%s`. Make them the same type",
+  "langmc.error.unknown_class": "There is no class `%s` that can be used here. Check the name, and `import` the class if it is in another package",
   "langmc.error.invalid_name": "`%s` cannot be used as a name",
   "langmc.error.unknown_variable": "There is no variable `%s` that can be used here. Declare it before this line, in this block or an outer one",
   "langmc.error.top_level_variable": "`%s` is a top-level variable, so it cannot be used inside a function. Pass it as an argument, or declare it with `const`",

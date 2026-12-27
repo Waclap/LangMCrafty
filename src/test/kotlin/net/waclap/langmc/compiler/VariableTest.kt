@@ -269,9 +269,10 @@ class VariableTest {
 	fun `まだ対応していない宣言と代入を、そのことを示すエラーにする`() {
 		val errors = mapOf(
 			"val (e, _) = f()" to "(",
-			"val g: Player = 1" to "Player",
-			"val h: none = 1" to "none",
-			"val i: int? = null" to "?",
+			"val g: List<int> = 1" to "<",
+			"val h: a.Box<int>? = 1" to "<",
+			"val i: int? = 1" to "?",
+			"val i2: int? = null" to "null",
 			"val j: int[] = [1]" to "[",
 			"val k: (int): int = 1" to "(",
 			"val l2 = null" to "null",
@@ -296,6 +297,23 @@ class VariableTest {
 	}
 
 	@Test
+	fun `存在しない型名を、書かれた行のエラーにする`() {
+		assertErrors(
+			"val a: Player = 1\nval b: none = 1\nvar c: a.b.Player\nconst D: unknown = 1\nfun f(\n    x: First,\n    y: Second? = 1\n) -> int, Third:\n    val z: Fourth\n    return 1, 2",
+			error(1, ErrorKind.UNKNOWN_CLASS, "Player"),
+			error(2, ErrorKind.UNKNOWN_CLASS, "none"),
+			error(3, ErrorKind.UNKNOWN_CLASS, "a.b.Player"),
+			error(4, ErrorKind.UNKNOWN_CLASS, "unknown"),
+			error(6, ErrorKind.UNKNOWN_CLASS, "First"),
+			error(7, ErrorKind.UNKNOWN_CLASS, "Second"),
+			error(8, ErrorKind.UNKNOWN_CLASS, "Third"),
+			error(9, ErrorKind.UNKNOWN_CLASS, "Fourth"),
+		)
+		assertErrors("val a: if = 1", error(1, ErrorKind.UNEXPECTED_TOKEN, "if"))
+		assertErrors("val a: b. = 1", error(1, ErrorKind.UNEXPECTED_TOKEN, "."))
+	}
+
+	@Test
 	fun `間違いのある宣言の変数を使っても、エラーを追加しない`() {
 		val declarations = mapOf(
 			"val x = 1 2" to error(1, ErrorKind.UNEXPECTED_TOKEN, "2"),
@@ -305,7 +323,9 @@ class VariableTest {
 			"val x = 300b" to error(1, ErrorKind.NUMBER_OUT_OF_RANGE, "300b", "byte"),
 			"val x = print(1)" to error(1, ErrorKind.NO_RETURN_VALUE),
 			"val x" to error(1, ErrorKind.MISSING_TYPE_AND_VALUE, "x"),
-			"val x: Player = 1" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "Player"),
+			"val x: Player = 1" to error(1, ErrorKind.UNKNOWN_CLASS, "Player"),
+			"const x: Player = 1" to error(1, ErrorKind.UNKNOWN_CLASS, "Player"),
+			"val x: int? = 1" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "?"),
 			"val _, x = f()" to error(1, ErrorKind.UNKNOWN_FUNCTION, "f"),
 			"val (_, x) = f()" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "("),
 			"const x" to error(1, ErrorKind.MISSING_CONSTANT_VALUE, "x"),
@@ -839,7 +859,7 @@ class VariableTest {
 		error(5, ErrorKind.INVALID_NAME, "if"),
 		error(6, ErrorKind.UNEXPECTED_END),
 		error(7, ErrorKind.INVALID_NAME, "_"),
-		error(8, ErrorKind.UNSUPPORTED_SYNTAX, "Player"),
+		error(8, ErrorKind.UNKNOWN_CLASS, "Player"),
 	)
 
 	@Test

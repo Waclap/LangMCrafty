@@ -694,6 +694,7 @@ private fun FrameImage.appendToText(type: Type) {
 		Type.LONG -> append(I.L2T)
 		Type.FLOAT, Type.DOUBLE -> appendCall(RUNTIME_CLASS, "text(${type.signature})T")
 		Type.STRING -> {}
+		is Type.Reference -> error("$type is not supported yet")
 		Type.NONE, Type.MULTIPLE, Type.UNKNOWN -> error("$type is not a single value")
 	}
 }
@@ -714,6 +715,7 @@ private fun FrameImage.appendDrop(type: Type) {
 		Type.BOOL, Type.CHAR, Type.BYTE, Type.SHORT, Type.INT, Type.FLOAT -> append(I.DROP_I)
 		Type.LONG, Type.DOUBLE -> append(I.DROP_L)
 		Type.STRING -> append(I.DROP_T)
+		is Type.Reference -> error("$type is not supported yet")
 		Type.NONE, Type.MULTIPLE, Type.UNKNOWN -> error("$type is not a single value")
 	}
 }

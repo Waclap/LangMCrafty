@@ -28,7 +28,11 @@ class ParsedScript internal constructor(
 	internal val errors: List<CompileError>,
 ) {
 	/** `args` の引数。`args` が無いか、読み取れなければ空。 */
-	val parameters: List<ScriptParameter> = script.parameters.map { ScriptParameter(it.name, it.type, it.default != null) }
+	val parameters: List<ScriptParameter> = script.parameters.map { parameter ->
+		// 使えない型の引数は、構文木に残らない。
+		val type = parameter.type?.let { findBuiltInType(it.name) } ?: Type.UNKNOWN
+		ScriptParameter(parameter.name, type, parameter.default != null)
+	}
 
 	val hasErrors: Boolean
 		get() = errors.isNotEmpty()
@@ -110,6 +114,7 @@ enum class ErrorKind {
 	CHAINED_COMPARISON,
 	INVALID_CAST,
 	BRANCH_TYPE_MISMATCH,
+	UNKNOWN_CLASS,
 	INVALID_NAME,
 	UNKNOWN_VARIABLE,
 	TOP_LEVEL_VARIABLE,

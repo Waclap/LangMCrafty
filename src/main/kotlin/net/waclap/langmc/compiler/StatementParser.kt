@@ -88,21 +88,22 @@ internal class StatementParser(
 	}
 
 	/** `args` の引数の型を読む。使えない型は [typeErrors] に加え、残りの引数を続けて読めるようにする。 */
-	private fun parseArgsType(): Type {
+	private fun parseArgsType(): TypeReference {
 		val start = index
 		val name = current
-		val type = Type.named(name.text)
+		val type = findBuiltInType(name.text)
 		if (type == null && (name !is Token.Name || name.text in INVALID_NAMES)) return parseType()
 
-		index++
+		index = qualifiedNameEnd(start)
 		typeArgumentsEnd(index)?.let { index = it }
 		while (current.text in UNSUPPORTED_TYPE_SUFFIXES) {
 			if (accept("[")) expect("]") else index++
 		}
-		if (type in ARGS_TYPES && index == start + 1) return type ?: Type.UNKNOWN
 		val text = tokens.subList(start, index).joinToString("") { it.text }
-		typeErrors += SyntaxException(name.line, ErrorKind.UNSUPPORTED_ARGS_TYPE, text)
-		return Type.UNKNOWN
+		if (type !in ARGS_TYPES || index > start + 1) {
+			typeErrors += SyntaxException(name.line, ErrorKind.UNSUPPORTED_ARGS_TYPE, text)
+		}
+		return TypeReference(name.line, text, isNullable = false)
 	}
 
 	/** 行頭の語に付けた `@` の後の名前。`@` の前後に間違いがあっても読み取り、`@a@b` のように続いていれば、すべて返す。 */
@@ -253,7 +254,7 @@ internal class StatementParser(
 		checkName(name)
 		expect("(")
 		val parameters = parseParameters { parseType() }
-		val returnTypes = mutableListOf<Type>()
+		val returnTypes = mutableListOf<TypeReference>()
 		if (accept("->")) {
 			do returnTypes += parseType() while (accept(","))
 		}
@@ -263,7 +264,7 @@ internal class StatementParser(
 	}
 
 	/** 引数を、`(` の次から `)` まで読む。型は [parseType] で読む。 */
-	private fun parseParameters(parseType: () -> Type): List<Parameter> {
+	private fun parseParameters(parseType: () -> TypeReference): List<Parameter> {
 		if (accept(")")) return emptyList()
 
 		val parameters = mutableListOf<Parameter>()
@@ -274,7 +275,7 @@ internal class StatementParser(
 		return parameters
 	}
 
-	private fun parseParameter(parseType: () -> Type): Parameter {
+	private fun parseParameter(parseType: () -> TypeReference): Parameter {
 		val name = current
 		// `[` は、前置詞付き引数の始まり。
 		if (name !is Token.Name) fail(setOf("["))
@@ -310,11 +311,11 @@ internal class StatementParser(
 				if (token.text == ":" || token.text == "=") isBeforeType = false
 				// `int a` や `val a` のように余分な語があれば、名前に使える語はどれも引数の名前かもしれない。
 				if (isBeforeType && token is Token.Name && token.text !in INVALID_NAMES) {
-					parameters += Parameter(token.line, token.text, Type.UNKNOWN, default = null)
+					parameters += Parameter(token.line, token.text, type = null, default = null)
 				}
 			}
 		}
-		return FunctionHeader(names.lastOrNull(), parameters, listOf(Type.UNKNOWN), names.dropLast(1))
+		return FunctionHeader(names.lastOrNull(), parameters, returnTypes = null, names.dropLast(1))
 	}
 
 	private fun missingBlockColon() = SyntaxException(tokens.last().line, ErrorKind.MISSING_BLOCK_COLON)
@@ -397,16 +398,24 @@ internal class StatementParser(
 		return Statement.Receive(line, names, kind, parseExpression())
 	}
 
-	private fun parseType(): Type {
+	private fun parseType(): TypeReference {
+		val start = index
 		val token = current
-		val type = Type.named(token.text)
-		if (type == null) {
-			// クラスか関数型。
-			if (token.text == "(" || token is Token.Name && token.text !in INVALID_NAMES) unsupported(token)
-			fail(emptySet())
-		}
-		index++
-		return type
+		val isBuiltIn = findBuiltInType(token.text) != null
+		// `(` は、関数型の始まり。
+		if (token !is Token.Name || !isBuiltIn && token.text in INVALID_NAMES) fail(setOf("("))
+		index = if (isBuiltIn) start + 1 else qualifiedNameEnd(start)
+		val name = tokens.subList(start, index).joinToString("") { it.text }
+		// 型引数。
+		if (!isBuiltIn && current.text == "<") unsupported(current)
+		return TypeReference(token.line, name, isNullable = accept("?"))
+	}
+
+	/** [start] 番目の名前から `.` で続く名前を、すべて読んだ次の番号。 */
+	private fun qualifiedNameEnd(start: Int): Int {
+		var end = start + 1
+		while (tokens[end].text == "." && tokens[end + 1] is Token.Name) end += 2
+		return end
 	}
 
 	/** [parseExpression] と同じように、今の式より 1 段深い式を読む。 */
@@ -567,9 +576,9 @@ internal class StatementParser(
 		// 関数型へのキャスト。
 		if (name.text == "(") findClosing(index)?.let { tokens[it + 1] }?.takeIf { it.text == "->" }?.let { unsupported(it) }
 		if (name is Token.Name && next.text == ")") {
-			val type = Type.named(name.text)
-			if (type != null) {
+			if (findBuiltInType(name.text) != null) {
 				index += 2
+				val type = TypeReference(name.line, name.text, isNullable = false)
 				return Expression.Cast(line, type, parseNested(CAST_RANK))
 			}
 			// クラスへのキャスト。`(x) - 1` は計算として読む。
@@ -578,7 +587,7 @@ internal class StatementParser(
 			}
 		}
 		// 配列型、nullable 型、型引数の付いた型へのキャスト。`(a ? b : c)` は計算として読む。
-		if (Type.named(name.text) != null && next.text in UNSUPPORTED_TYPE_SUFFIXES) unsupported(next)
+		if (findBuiltInType(name.text) != null && next.text in UNSUPPORTED_TYPE_SUFFIXES) unsupported(next)
 		if (name is Token.Name) {
 			if (next.text == "?" && tokens[index + 2].text in setOf(")", "[")) unsupported(next)
 			val end = typeArgumentsEnd(index + 1)
