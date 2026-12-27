@@ -5,12 +5,13 @@ package net.waclap.langmc.compiler
 
 import java.math.BigInteger
 
-/** 構文木の型と名前を調べ、検査済みの木にする。間違いは [errors] に集める。 */
-internal class Checker(private val source: SourceFile, private val host: CompilerHost) {
-	val errors = mutableListOf<CompileError>()
-
-	/** 使える関数。間違いがあって呼び出し方が分からないものは null。 */
-	private val functions = mutableMapOf<String, Function?>()
+/** [scope] のファイルの、[declarations] の関数の中身と式を調べ、検査済みの木にする。間違いは [scope] に報告する。 */
+internal class Checker(
+	private val scope: FileScope,
+	private val declarations: Declarations,
+	private val host: CompilerHost,
+) {
+	private val externalCommands = scope.script.source.externalCommands
 
 	/** 調べている関数。トップレベルのコードでは null。 */
 	private var function: Function? = null
@@ -41,12 +42,9 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	private val loops = mutableListOf<Loop>()
 
 	/** 最初の要素は、トップレベルのコードを持つ `main`。 */
-	fun check(script: Script): List<CheckedFunction> {
-		checkPackage(script.packageDeclaration)
-		val declared = script.functions.map { it to declareFunction(it) }
-
-		checkDefaultOrder(script.parameters)
-		val function = createFunction("main", script.parameters, listOf(Type.INT))
+	fun check(): List<CheckedFunction> {
+		val script = scope.script.script
+		val function = declarations.main
 		parameters = addParameters(script.parameters, function)
 		val statements = script.statements.mapNotNull { checkStatement(it) }
 		AssignmentChecker(::report).checkBlock(statements)
@@ -57,28 +55,10 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		topLevelVariables = variables
 		val topLevelConstants = constants
 		variables = mutableMapOf()
-		return listOf(main) + createShortMains(function) + checkDefaults(script.parameters, function) + declared.flatMap { (declaration, function) ->
+		return listOf(main) + createShortMains(function) + checkDefaults(script.parameters, function) + declarations.functions.flatMap { (declaration, function) ->
 			variables = mutableMapOf()
 			constants = topLevelConstants.toMutableMap()
 			checkFunction(declaration, function)
-		}
-	}
-
-	/** スクリプト名が名前の規則に合い、[declaration] がフォルダの構成と一致することを確かめる。 */
-	private fun checkPackage(declaration: PackageDeclaration?) {
-		val names = source.className.split('.')
-		for (name in names) {
-			if (!isValidName(name)) report(1, ErrorKind.INVALID_SCRIPT_NAME, name)
-		}
-		val folders = names.dropLast(1)
-		val expected = folders.joinToString(".")
-		when {
-			folders.isEmpty() -> if (declaration != null) report(declaration.line, ErrorKind.UNEXPECTED_PACKAGE)
-			// フォルダの名前を直すと、正しい `package` も変わる。
-			!folders.all(::isValidName) -> {}
-			declaration == null -> report(1, ErrorKind.MISSING_PACKAGE, expected)
-			declaration.name != null && declaration.name != expected ->
-				report(declaration.line, ErrorKind.PACKAGE_MISMATCH, expected)
 		}
 	}
 
@@ -92,60 +72,9 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			val arguments = variables.map { CheckedExpression.Variable(1, it) } +
 				defaults.map { CheckedExpression.Call(1, it, emptyList()) }
 			val call = CheckedStatement.Return(1, listOf(CheckedExpression.Call(1, main, arguments)))
-			val function = Function("main", main.parameters.dropLast(omittedCount), main.returnTypes)
+			val function = Function(main.owner, "main", main.parameters.dropLast(omittedCount), main.returnTypes)
 			CheckedFunction(1, function, variables, listOf(call), locals)
 		}
-	}
-
-	/** [declaration] の引数と戻り値の型を決め、名前で呼び出せるようにする。 */
-	private fun declareFunction(declaration: FunctionDeclaration): Function {
-		val header = declaration.header
-		val returnTypes = header.returnTypes?.map(::resolveType) ?: listOf(Type.UNKNOWN)
-		val function = createFunction(header.name.orEmpty(), header.parameters, returnTypes)
-		// どの名前のつもりか分からないので、どれを呼び出してもエラーを追加しない。
-		for (name in header.otherNames) functions.putIfAbsent(name, null)
-		val name = header.name ?: return function
-		val isReserved = name == "main" || name in STANDARD_FUNCTIONS
-		val isDuplicate = name in functions
-		if (isReserved) {
-			report(declaration.line, ErrorKind.RESERVED_FUNCTION_NAME, name)
-		} else if (isDuplicate) {
-			report(declaration.line, ErrorKind.DUPLICATE_FUNCTION, name)
-		}
-		val isOrdered = checkDefaultOrder(header.parameters)
-		val hasDuplicateParameter = header.parameters.distinctBy { it.name }.size < header.parameters.size
-		// どの定義や引数のつもりか分からないときは、呼び出しの間違いを報告しない。
-		val isUnknown = isReserved || isDuplicate || Type.UNKNOWN in function.returnTypes ||
-			!isOrdered || hasDuplicateParameter
-		functions[name] = if (isUnknown) null else function
-		return function
-	}
-
-	/** ソースに書かれた [reference] の型。使えない型なら、エラーを報告する。[reference] が null なら、報告済みとみなす。 */
-	private fun resolveType(reference: TypeReference?): Type {
-		if (reference == null) return Type.UNKNOWN
-		val type = findBuiltInType(reference.name)
-			?: return Type.UNKNOWN.also { report(reference.line, ErrorKind.UNKNOWN_CLASS, reference.name) }
-		if (!reference.isNullable) return type
-		report(reference.line, ErrorKind.UNSUPPORTED_SYNTAX, "?")
-		return Type.UNKNOWN
-	}
-
-	/** デフォルト値の無い引数が、デフォルト値のある引数より後にあれば、報告して false を返す。 */
-	private fun checkDefaultOrder(parameters: List<Parameter>): Boolean {
-		val required = parameters.dropWhile { it.default == null }.find { it.default == null } ?: return true
-		report(required.line, ErrorKind.MISSING_DEFAULT_VALUE, required.name)
-		return false
-	}
-
-	private fun createFunction(name: String, declarations: List<Parameter>, returnTypes: List<Type>): Function {
-		val parameters = declarations.map { parameter ->
-			val type = resolveType(parameter.type)
-			// `:` は言語の名前に使えないので、スクリプトの関数と重ならない。
-			val default = parameter.default?.let { Function("$name:${parameter.name}", emptyList(), listOf(type)) }
-			FunctionParameter(parameter.name, type, default)
-		}
-		return Function(name, parameters, returnTypes)
 	}
 
 	/** [declaration] の関数 [checked] と、そのデフォルト値を計算する関数を調べる。 */
@@ -322,7 +251,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		val command = foldConstants(checkExpression(statement.command))
 		if (command is CheckedExpression.Constant) {
 			val text = toText(command.value)
-			if (text.substringBefore(' ') !in source.externalCommands) {
+			if (text.substringBefore(' ') !in externalCommands) {
 				host.findCommandError(text)?.let { report(line, ErrorKind.INVALID_COMMAND, it) }
 			}
 		} else if (command is CheckedExpression.Template) {
@@ -330,7 +259,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			val start = leading.filterIsInstance<CheckedExpression.Constant>().joinToString("") { toText(it.value) }
 			val head = start.substringBefore(' ')
 			// 直後に値が埋め込まれていれば、語の一部しか分からない。コマンドの名前に使わない文字があるときだけ調べる。
-			val isChecked = head !in source.externalCommands && (head.length < start.length || !COMMAND_NAME.matches(head))
+			val isChecked = head !in externalCommands && (head.length < start.length || !COMMAND_NAME.matches(head))
 			if (isChecked && !host.commandExists(head)) report(line, ErrorKind.UNKNOWN_COMMAND, head)
 		}
 		return CheckedStatement.Command(line, command, locals.commandText)
@@ -357,7 +286,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	private fun checkDeclare(statement: Statement.Declare): CheckedStatement? {
 		val line = statement.line
 		val name = statement.name
-		val declaredType = statement.type?.let(::resolveType)
+		val declaredType = statement.type?.let(scope::resolveType)
 		val value = statement.value?.let { checkValue(it, declaredType) }
 		val isConstant = statement.kind == DeclarationKind.CONST
 		// 型に間違いがあれば、値の型も決められない。
@@ -389,12 +318,12 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	private fun checkReceive(statement: Statement.Receive): CheckedStatement {
 		val line = statement.line
 		val names = statement.names
-		val errorCount = errors.size
+		val errorCount = scope.errors.size
 		val value = checkExpression(statement.value)
 		val types = value.valueTypes
 		if (value.type == Type.NONE) {
 			report(value.line, ErrorKind.NO_RETURN_VALUE)
-		} else if (value.type != Type.UNKNOWN && types.size != names.size && errors.size == errorCount) {
+		} else if (value.type != Type.UNKNOWN && types.size != names.size && scope.errors.size == errorCount) {
 			// 式に間違いがあれば、直すと値の数も変わるかもしれない。
 			report(line, ErrorKind.WRONG_VARIABLE_COUNT, "${types.size}", "${names.size}")
 		}
@@ -480,6 +409,15 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			?: findVariable(expression.line, expression.name)?.let { CheckedExpression.Variable(expression.line, it) }
 			?: CheckedExpression.Invalid(expression.line)
 		is Expression.Call -> checkCall(expression)
+		is Expression.Member -> {
+			val names = findClassNames(expression.receiver)
+			if (names != null) {
+				findMainOwner(expression.receiver, names, expression.line, expression.name, isCall = false)
+				CheckedExpression.Invalid(expression.line)
+			} else {
+				CheckedExpression.Invalid(expression.line, listOf(checkValueMember(expression.line, expression.receiver)))
+			}
+		}
 		is Expression.Unary -> checkUnary(expression, required)
 		is Expression.Binary -> checkBinary(expression)
 		is Expression.Conditional -> checkConditional(expression, required)
@@ -611,7 +549,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	}
 
 	private fun checkWhen(expression: Expression.When, required: Type?): CheckedExpression {
-		val errorCount = errors.size
+		val errorCount = scope.errors.size
 		val selection = checkSelection(expression.subject, expression.cases) { content ->
 			content?.let { checkChoice(it, required) } ?: CheckedExpression.Invalid(expression.line)
 		}
@@ -629,7 +567,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		}
 		val operands = selection.cases.flatMap { it.values.orEmpty() } + selection.subject
 		// 前の行の間違いで型が不明な変数があれば、この式のエラーは増えない。
-		val isInvalid = errors.size > errorCount || (contents + operands).any { it.type == Type.UNKNOWN }
+		val isInvalid = scope.errors.size > errorCount || (contents + operands).any { it.type == Type.UNKNOWN }
 		val result = CheckedExpression.When(expression.line, type ?: Type.UNKNOWN, selection)
 		return if (type == null || isInvalid) CheckedExpression.Invalid(expression.line, listOf(result)) else result
 	}
@@ -693,7 +631,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	private fun checkCast(cast: Expression.Cast): CheckedExpression {
 		val value = checkValue(cast.value)
 		val from = value.type
-		val to = resolveType(cast.type)
+		val to = scope.resolveType(cast.type)
 		return when {
 			from == Type.UNKNOWN || to == Type.UNKNOWN -> CheckedExpression.Invalid(cast.line, listOf(value))
 			from == to || from.isCastable && to.isCastable -> value.convertTo(to)
@@ -731,10 +669,13 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 
 	private fun checkCall(call: Expression.Call): CheckedExpression {
 		val line = call.line
-		if (call.receiver != null) return checkFormat(call, call.receiver)
+		if (call.receiver != null) {
+			// 標準関数と同じ名前のメンバーは無い。
+			return if (call.name == "format") checkFormat(call, call.receiver) else checkMemberCall(call, call.receiver)
+		}
 		return when (call.name) {
-			in functions -> {
-				val function = functions[call.name] ?: return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+			in declarations.callableFunctions -> {
+				val function = declarations.callableFunctions[call.name] ?: return CheckedExpression.Invalid(line, checkUnknownArguments(call))
 				checkArguments(call, function.parameters) { CheckedExpression.Call(line, function, it) }
 			}
 			"print" -> checkArguments(call, listOf(FunctionParameter("value", type = null))) { (value) ->
@@ -755,6 +696,55 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			"floorMod" -> checkNumberFunction(call, NumberFunction.FLOOR_MOD)
 			else -> invalid(line, ErrorKind.UNKNOWN_FUNCTION, call.name, parts = checkUnknownArguments(call))
 		}
+	}
+
+	/** `クラス名.main(...)` の呼び出しを調べる。ほかのメンバーには、まだ対応していない。 */
+	private fun checkMemberCall(call: Expression.Call, receiver: Expression): CheckedExpression {
+		val line = call.line
+		val names = findClassNames(receiver)
+		if (names == null) {
+			val value = checkValueMember(line, receiver)
+			return CheckedExpression.Invalid(line, listOf(value) + checkUnknownArguments(call))
+		}
+		val main = findMainOwner(receiver, names, line, call.name, isCall = true)?.main
+			?: return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+		return checkArguments(call, main.parameters) { CheckedExpression.Call(line, main, it) }
+	}
+
+	/** [expression] が `a.b.C` のように名前だけを `.` でつないだもので、先頭が変数ではないとき、その名前を順に並べたもの。 */
+	private fun findClassNames(expression: Expression): List<String>? = when (expression) {
+		is Expression.Variable -> listOf(expression.name).takeUnless { (name) ->
+			name in variables || name in constants || name in unusableParameters || name in topLevelVariables
+		}
+		is Expression.Member -> findClassNames(expression.receiver)?.plus(expression.name)
+		else -> null
+	}
+
+	/**
+	 * [receiver] に書かれた [names] が表し、`main` を呼び出せるクラス。
+	 *
+	 * クラスが無いか、[line] の行の [member] が `main` の呼び出しでなければ、報告して null を返す。
+	 */
+	private fun findMainOwner(
+		receiver: Expression,
+		names: List<String>,
+		line: Int,
+		member: String,
+		isCall: Boolean,
+	): ClassSymbol? {
+		val prefixes = names.runningReduce { prefix, name -> "$prefix.$name" }
+		val classIndex = prefixes.indexOfFirst(scope::isClassName).takeIf { it >= 0 } ?: names.lastIndex
+		val symbol = scope.resolve(receiver.line, prefixes[classIndex]) ?: return null
+		if (symbol.hasUnknownMembers || classIndex == names.lastIndex && member == "main" && isCall) return symbol
+		report(line, ErrorKind.UNKNOWN_MEMBER, symbol.name, names.getOrNull(classIndex + 1) ?: member)
+		return null
+	}
+
+	/** まだ対応していない、値のメンバーの使用を報告し、検査済みの [receiver] を返す。 */
+	private fun checkValueMember(line: Int, receiver: Expression): CheckedExpression {
+		val value = checkExpression(receiver)
+		if (value.type != Type.UNKNOWN) report(line, ErrorKind.UNSUPPORTED_SYNTAX, ".")
+		return value
 	}
 
 	/** 2 つの引数の型を、二項演算と同じ規則で揃える。 */
@@ -851,7 +841,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		call: Expression.Call,
 		parameters: List<FunctionParameter>,
 	): Map<Argument, FunctionParameter>? {
-		val errorCount = errors.size
+		val errorCount = scope.errors.size
 		val matched = mutableMapOf<Argument, FunctionParameter>()
 		val (positional, named) = call.arguments.partition { it.name == null }
 		for (argument in named) {
@@ -877,10 +867,10 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		matched += positional.zip(rest)
 		val missing = rest.drop(positional.size).filter { it.default == null }
 		// 名前の間違いがあれば、その引数に渡すつもりだったかもしれない。
-		if (missing.isNotEmpty() && errors.size == errorCount) {
+		if (missing.isNotEmpty() && scope.errors.size == errorCount) {
 			report(call.line, ErrorKind.MISSING_ARGUMENT, call.name, missing.joinToString { it.name })
 		}
-		return matched.takeIf { errors.size == errorCount }
+		return matched.takeIf { scope.errors.size == errorCount }
 	}
 
 	/** どの引数に渡す値か分からない式を調べる。 */
@@ -898,9 +888,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		return CheckedExpression.Invalid(line, parts)
 	}
 
-	private fun report(line: Int, kind: ErrorKind, vararg args: String) {
-		errors += CompileError(source.path, line, kind, args.toList())
-	}
+	private fun report(line: Int, kind: ErrorKind, vararg args: String) = scope.report(line, kind, *args)
 }
 
 private fun CheckedExpression.convertTo(target: Type): CheckedExpression =

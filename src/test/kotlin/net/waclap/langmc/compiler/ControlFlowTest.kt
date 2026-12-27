@@ -901,11 +901,14 @@ class ControlFlowTest {
 			"case 1: say it's" to error(2, ErrorKind.BLOCK_ON_SAME_LINE),
 			"case \"a:" to error(2, ErrorKind.UNCLOSED_QUOTE, "\""),
 			"case true ? 1:" to error(2, ErrorKind.MISSING_ELSE_VALUE, "?", ":"),
-			"case 1.a:" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "."),
 		)
 		for ((header, expected) in headers) {
 			assertErrors("when 1:\n    $header\n    else:\n        § x", expected, error(4, ErrorKind.UNKNOWN_VARIABLE, "x"))
 		}
+		assertErrors(
+			"when 1:\n    case 1.a:\n        § y\n    else:\n        § x",
+			error(2, ErrorKind.UNSUPPORTED_SYNTAX, "."), error(3, ErrorKind.UNKNOWN_VARIABLE, "y"), error(5, ErrorKind.UNKNOWN_VARIABLE, "x"),
+		)
 		assertErrors("when 1:\n    case 1:\n    else:\nsay a", error(2, ErrorKind.EMPTY_BLOCK), error(3, ErrorKind.EMPTY_BLOCK))
 		assertErrors("when 1:\n    else if 1:\n        § x", error(2, ErrorKind.UNEXPECTED_TOKEN, "if"), error(3, ErrorKind.UNKNOWN_VARIABLE, "x"))
 

@@ -60,12 +60,15 @@ val COMMAND_FAILURES = mapOf(
  *
  * コンパイル時のコマンドの検査は、[commandExists] と [findCommandError] で決める。省略すると、すべて正しいとみなす。
  *
+ * 標準クラスは、[librarySources] のファイルにする。
+ *
  * 修飾を展開した結果は、修飾の文字列ごとに [expansions] で決める。修飾の検査では、[Expansion.Invalid] だけを間違いとする。
  */
 class ScriptTestKit(
 	commandExists: (name: String) -> Boolean = { true },
 	findCommandError: (command: String) -> String? = { null },
 	vm: Mcvm = Mcvm.create(),
+	librarySources: List<SourceFile> = STANDARD_LIBRARY.sources,
 ) {
 	val commands = mutableListOf<String>()
 	val printed = mutableListOf<String>()
@@ -131,6 +134,7 @@ class ScriptTestKit(
 				events += "warn $path:$line: $message"
 			},
 		),
+		StandardLibrary(librarySources),
 	)
 
 	/** [source] をコンパイルし、[run] で実行できる状態にする。 */
@@ -177,7 +181,9 @@ class ScriptTestKit(
 	 * すべての言語の文言が、エラーの値を過不足なく使うことも確かめる。
 	 */
 	fun compile(vararg projects: SourceProject): Map<String, List<CompileError>> {
-		val errors = compiler.compile(projects.asList()).errors.mapKeys { it.key.path }
+		val result = compiler.compile(projects.asList())
+		assertEquals(emptyList(), result.libraryErrors)
+		val errors = result.errors.mapKeys { it.key.path }
 		for (error in errors.values.flatten()) {
 			for ((file, texts) in languages) {
 				val text = texts.getValue(error.kind.translationKey)

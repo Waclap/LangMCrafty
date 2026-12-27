@@ -82,9 +82,6 @@ private fun McvmClass.appendFunction(function: CheckedFunction, output: Output):
 
 /** 1 つの関数の出力中に集める情報。 */
 private class Output(source: SourceFile) {
-	/** 呼び出す関数を持つクラス。 */
-	val className = source.className
-
 	val lines = LineTable(source.path)
 
 	/** 関数の末尾に出力する、コマンドと修飾の失敗の処理。 */
@@ -428,7 +425,7 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 		}
 		is CheckedExpression.Call -> {
 			appendOperands(expression.arguments, output)
-			appendCall(output.className, expression.function.signature)
+			appendCall(expression.function.owner.name, expression.function.signature)
 		}
 		is CheckedExpression.WithTemporaries -> {
 			for (temporary in expression.temporaries) {

@@ -38,7 +38,6 @@ class LineTest {
 	@Test
 	fun `まだ対応していないキーワードの行を、キーワードと行番号つきでエラーにする`() {
 		val heads = mapOf(
-			"import a.B" to "import",
 			"for 0..<10: (i)" to "for",
 			"try:" to "try",
 			"catch e: Exception:" to "catch",

@@ -3,11 +3,32 @@
 
 package net.waclap.langmc.compiler
 
-/** 1 つのファイルが表すクラス。[name] は、パッケージから書いた名前。 */
-internal class ClassSymbol(val name: String)
+/**
+ * 1 つのファイルが表すクラス。
+ *
+ * @property name パッケージから書いた名前。
+ * @property hasUnknownMembers 構文エラーがあるか、内容が分からず、書かれているメンバーがすべて分かるとは限らないか。
+ */
+internal class ClassSymbol(val name: String, val project: SourceProject, val hasUnknownMembers: Boolean) {
+	val packageName: String
+		get() = name.substringBeforeLast('.', "")
 
-/** 呼び出せる関数。[returnTypes] は、戻り値の型を返す順に並べたもので、戻り値が無ければ空。 */
-internal class Function(val name: String, val parameters: List<FunctionParameter>, val returnTypes: List<Type>) {
+	/** トップレベルのコード。[ClassChecker] が決める。間違いがあって呼び出し方が分からなければ null。 */
+	var main: Function? = null
+}
+
+/**
+ * 呼び出せる関数。
+ *
+ * @property owner 関数を登録するクラス。
+ * @property returnTypes 戻り値の型を返す順に並べたもの。戻り値が無ければ空。
+ */
+internal class Function(
+	val owner: ClassSymbol,
+	val name: String,
+	val parameters: List<FunctionParameter>,
+	val returnTypes: List<Type>,
+) {
 	/** VM に登録するシグネチャ。 */
 	val signature = "$name(${parameters.joinToString(";") { it.type?.signature.orEmpty() }})" +
 		returnTypes.joinToString(";") { it.signature }

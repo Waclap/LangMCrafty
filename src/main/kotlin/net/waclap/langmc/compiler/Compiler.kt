@@ -131,6 +131,10 @@ enum class ErrorKind {
 	INVALID_CAST,
 	BRANCH_TYPE_MISMATCH,
 	UNKNOWN_CLASS,
+	UNKNOWN_PACKAGE,
+	AMBIGUOUS_CLASS,
+	DUPLICATE_IMPORT,
+	UNKNOWN_MEMBER,
 	INVALID_NAME,
 	UNKNOWN_VARIABLE,
 	TOP_LEVEL_VARIABLE,
@@ -166,8 +170,12 @@ enum class ErrorKind {
 /** [args] は、文言の `%s` に順に入れる値。 */
 data class CompileError(val path: String, val line: Int, val kind: ErrorKind, val args: List<String> = emptyList())
 
-/** [errors] は、渡したすべてのプロジェクトのエラー。プロジェクトごとに、ファイルの順、行番号の順に並ぶ。 */
-class CompileResult(val errors: Map<SourceProject, List<CompileError>>)
+/**
+ * [errors] は、渡したすべてのプロジェクトのエラー。プロジェクトごとに、ファイルの順、行番号の順に並ぶ。
+ *
+ * [libraryErrors] は、標準クラスのエラー。mod に間違いが無ければ空。
+ */
+class CompileResult(val errors: Map<SourceProject, List<CompileError>>, val libraryErrors: List<CompileError>)
 
 /**
  * 実行時の例外。位置が分からないときは、[path] と [line] が null になる。
@@ -177,7 +185,13 @@ class CompileResult(val errors: Map<SourceProject, List<CompileError>>)
 data class ScriptError(val kind: String, val message: String?, val path: String?, val line: Int?)
 
 /** `.lmc` のファイルをコンパイルし、確定前の [vm] に登録する。1 つの [vm] に対して 1 つだけ作る。 */
-class Compiler(private val vm: Mcvm, private val host: CompilerHost) {
+class Compiler internal constructor(
+	private val vm: Mcvm,
+	private val host: CompilerHost,
+	private val library: StandardLibrary,
+) {
+	constructor(vm: Mcvm, host: CompilerHost) : this(vm, host, STANDARD_LIBRARY)
+
 	/** 登録した関数ごとの、行番号の対応表。 */
 	private val lineTables = mutableMapOf<McvmFunction, LineTable>()
 
@@ -201,23 +215,42 @@ class Compiler(private val vm: Mcvm, private val host: CompilerHost) {
 	 * 登録は取り消せないので、1 回だけ呼ぶ。スクリプト名は、すべてのプロジェクトを通して重複しないようにする。
 	 */
 	fun compile(projects: List<SourceProject>): CompileResult {
-		val checked = projects.associateWith { project -> project.scripts.map(::check) }
+		val libraryProject = SourceProject("langmc/library", isShared = true, library.sources.map(::parse))
+		val table = ClassTable(listOf(libraryProject) + projects)
+		val scopes = table.files.map { (script, file) -> FileScope(table, script, file) }
+		// ほかのファイルの `main` も呼び出せるように、すべてのファイルの宣言を調べてから、中身を調べる。
+		val declarations = scopes.map { ClassChecker(it).check() }
+		val files = scopes.zip(declarations, ::check).groupBy { it.project }
+		val checked = (listOf(libraryProject) + projects).associateWith { files[it].orEmpty() }
+
 		val running = checked.filter { (project, files) -> !project.hasErrors && files.all { it.errors.isEmpty() } }.values.flatten()
 		val classes = running.map { vm.createClass(it.source.className) }
 		for ((file, scriptClass) in running.zip(classes)) lineTables += generate(scriptClass, file.source, file.functions)
-		return CompileResult(checked.mapValues { (_, files) -> files.flatMap { it.errors } })
+		val errors = checked.mapValues { (_, files) -> files.flatMap { it.errors } }
+		return CompileResult(errors - libraryProject, errors[libraryProject].orEmpty())
 	}
 
 	/** 検査を終えたファイル。[errors] が空でなければ、[functions] は出力できない。 */
-	private class CheckedFile(val source: SourceFile, val functions: List<CheckedFunction>, val errors: List<CompileError>)
+	private class CheckedFile(
+		val project: SourceProject,
+		val source: SourceFile,
+		val functions: List<CheckedFunction>,
+		val errors: List<CompileError>,
+	)
 
-	private fun check(script: ParsedScript): CheckedFile {
-		val source = script.source
-		val checker = Checker(source, host)
-		val functions = checker.check(script.script)
+	private fun check(scope: FileScope, declarations: Declarations): CheckedFile {
+		val source = scope.script.source
+		val functions = Checker(scope, declarations, host).check()
 		// 1 つの行の複数の場所で同じ間違いが見つかったときは、1 件にまとめる。
-		val errors = (script.errors + checker.errors).distinct().sortedBy { it.line }
-		return CheckedFile(source, functions, errors.ifEmpty { findSizeErrors(source, functions) })
+		val errors = (scope.script.errors + scope.errors).distinct().sortedBy { it.line }
+		// ほかのファイルの間違いのために調べられなかった式は、出力できない。
+		val canGenerate = errors.isEmpty() && scope.uses.all { it.symbol.main != null }
+		return CheckedFile(
+			scope.file.project,
+			source,
+			functions,
+			if (canGenerate) findSizeErrors(source, functions) else errors,
+		)
 	}
 
 	/** [functions] のうち、大きすぎて実行できない関数のエラー。 */

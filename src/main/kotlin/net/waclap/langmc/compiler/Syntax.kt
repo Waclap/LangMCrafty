@@ -6,10 +6,11 @@ package net.waclap.langmc.compiler
 /**
  * 1 つのファイル。[statements] は、トップレベルのコード。
  *
- * [packageDeclaration] は、書かれていなければ null。[parameters] は `args` の引数で、`args` が無いか、間違いがあれば空。
+ * [packageDeclaration] は、書かれていなければ null。[imports] は、書かれた順に並ぶ。[parameters] は `args` の引数で、`args` が無いか、間違いがあれば空。
  */
 internal class Script(
 	val packageDeclaration: PackageDeclaration?,
+	val imports: List<ImportDeclaration>,
 	val parameters: List<Parameter>,
 	val statements: List<Statement>,
 	val functions: List<FunctionDeclaration>,
@@ -17,6 +18,13 @@ internal class Script(
 
 /** ファイルの `package`。[name] は、間違いがあって読み取れなければ null。 */
 internal class PackageDeclaration(val line: Int, val name: String?)
+
+/**
+ * `import`。[name] は、パッケージから書いたクラスの名前か、`*` の前に書かれたパッケージの名前。間違いがあって読み取れなければ null。
+ *
+ * [isPackage] は、`*` が書かれていれば true。
+ */
+internal class ImportDeclaration(val line: Int, val name: String?, val isPackage: Boolean)
 
 /** `fun` で定義した関数。[hasSyntaxError] なら、[body] に書かれていた `return` が、構文木に残っているとは限らない。 */
 internal class FunctionDeclaration(
@@ -171,7 +179,10 @@ internal sealed interface Expression {
 
 	class Variable(override val line: Int, val name: String) : Expression
 
-	/** [receiver] は、`x.format(2)` の `x` のように `.` の前に書かれた値。無ければ null。[line] は、[name] のある行。 */
+	/** `a.b` のような、値かクラスのメンバー。[line] は、[name] のある行。 */
+	class Member(override val line: Int, val receiver: Expression, val name: String) : Expression
+
+	/** [receiver] は、`x.format(2)` の `x` のように `.` の前に書かれた値かクラス。無ければ null。[line] は、[name] のある行。 */
 	class Call(
 		override val line: Int,
 		val name: String,

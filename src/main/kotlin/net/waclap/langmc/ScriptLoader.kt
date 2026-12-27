@@ -16,6 +16,7 @@ import net.minecraft.network.chat.Component
 import net.minecraft.server.MinecraftServer
 import net.minecraft.server.permissions.LevelBasedPermissionSet
 import net.minecraft.world.level.storage.LevelResource
+import net.waclap.langmc.compiler.CompileError
 import net.waclap.langmc.compiler.Compiler
 import net.waclap.langmc.compiler.CompilerHost
 import net.waclap.langmc.compiler.ParsedScript
@@ -153,11 +154,11 @@ internal fun compileProjects(
 	// どのファイルの `args` も分かっている状態でコマンド行を検査するため、すべての構文解析を先に終える。
 	val parsedProjects = projects.map { parseProject(it, duplicates, vm, compiler) }
 	registerScripts(parsedProjects.flatMap { project -> project.source.scripts.filterNot { it.hasErrors }.map(project::load) })
-	val compileErrors = compiler.compile(parsedProjects.map { it.source }).errors
+	val result = compiler.compile(parsedProjects.map { it.source })
 	vm.confirm()
 
 	val errors = parsedProjects.associateWith { project ->
-		project.errors + compileErrors[project.source].orEmpty().map { LoadError(it.path, it.line, it.kind.translationKey, it.args) }
+		project.errors + result.errors[project.source].orEmpty().map(::toLoadError)
 	}
 	// エラーのあるプロジェクトでは、どのスクリプトも実行しない。
 	val running = parsedProjects.filter { errors[it].isNullOrEmpty() }
@@ -172,9 +173,11 @@ internal fun compileProjects(
 		scripts,
 		running.flatMap { it.settings.load }.map(scripts::getValue),
 		running.flatMap { it.settings.tick }.map(scripts::getValue),
-		errors.values.flatten(),
+		result.libraryErrors.map(::toLoadError) + errors.values.flatten(),
 	)
 }
+
+private fun toLoadError(error: CompileError) = LoadError(error.path, error.line, error.kind.translationKey, error.args)
 
 private fun parseProject(
 	project: Project,

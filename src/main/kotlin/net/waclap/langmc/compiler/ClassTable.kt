@@ -1,0 +1,138 @@
+// Copyright 2026 Waclap
+// SPDX-License-Identifier: Apache-2.0
+
+package net.waclap.langmc.compiler
+
+/** [projects] のすべてのクラス。 */
+internal class ClassTable(projects: List<SourceProject>) {
+	/** 検査するファイルと、そのクラス。渡された順に並ぶ。 */
+	val files: Map<ParsedScript, ClassSymbol> = projects.flatMap { project ->
+		project.scripts.map { it to ClassSymbol(it.source.className, project, it.hasErrors) }
+	}.toMap()
+
+	private val classes: Map<String, ClassSymbol>
+
+	private val packages: Set<String>
+
+	init {
+		// 重複したファイルは、複数のプロジェクトにあることもある。どれを使っても、渡された順によらず同じ結果になるようにする。
+		val unknownClasses = projects
+			.sortedWith(compareBy({ !it.isShared }, { it.path }))
+			.flatMap { project -> project.unknownScripts.map { ClassSymbol(it, project, hasUnknownMembers = true) } }
+		classes = (unknownClasses.asReversed() + files.values).associateBy { it.name }
+		packages = classes.values.map { it.packageName }.toSet()
+	}
+
+	/** パッケージから書いた [name] のクラス。無ければ null。 */
+	operator fun get(name: String): ClassSymbol? = classes[name]
+
+	/** [packageName] に、クラスが 1 つ以上あるか。 */
+	fun hasPackage(packageName: String): Boolean = packageName in packages
+}
+
+/** [line] の行で、クラス [symbol] を使っていること。`import` も含む。 */
+internal class ClassUse(val line: Int, val symbol: ClassSymbol)
+
+/**
+ * クラス [file] の、1 つのファイル [script] から見えるクラス名。
+ *
+ * このファイルの検査で見つかった間違いを [errors] に、使ったクラスを [uses] に集める。
+ */
+internal class FileScope(private val table: ClassTable, val script: ParsedScript, val file: ClassSymbol) {
+	val errors = mutableListOf<CompileError>()
+	val uses = mutableListOf<ClassUse>()
+
+	/** 名前を指定した `import` のクラス名。間違いがあって、どのクラスか分からないものは null。 */
+	private val namedImports = mutableMapOf<String, ClassSymbol?>()
+
+	/** `*` で `import` したパッケージ。 */
+	private val importedPackages = mutableSetOf<String>()
+
+	/** 間違いがあって、使えるようになる名前が分からない `import` があるか。 */
+	private var hasUnknownImport = false
+
+	init {
+		for (declaration in script.script.imports) import(declaration)
+	}
+
+	private fun import(declaration: ImportDeclaration) {
+		val line = declaration.line
+		val name = declaration.name
+		if (name == null) {
+			hasUnknownImport = true
+		} else if (!declaration.isPackage) {
+			importClass(line, name)
+		} else if (table.hasPackage(name)) {
+			importedPackages += name
+		} else {
+			report(line, ErrorKind.UNKNOWN_PACKAGE, name)
+			hasUnknownImport = true
+		}
+	}
+
+	private fun importClass(line: Int, name: String) {
+		val shortName = name.substringAfterLast('.')
+		val packageName = name.substringBeforeLast('.', "")
+		val symbol = table[name]
+		if (symbol == null) {
+			if (packageName.isEmpty() || table.hasPackage(packageName)) {
+				report(line, ErrorKind.UNKNOWN_CLASS, name)
+			} else {
+				report(line, ErrorKind.UNKNOWN_PACKAGE, packageName)
+			}
+		}
+		val imported = symbol?.let { use(line, it) }
+		val previous = namedImports.getOrDefault(shortName, imported)
+		if (previous != null && imported != null && previous != imported) report(line, ErrorKind.DUPLICATE_IMPORT, shortName)
+		namedImports[shortName] = imported.takeIf { it == previous }
+	}
+
+	/** [name] が、クラス名として見えるか。間違いのある `import` の名前と、1 つに決まらない名前も含む。報告も記録もしない。 */
+	fun isClassName(name: String): Boolean = name in namedImports || findCandidates(name).isNotEmpty()
+
+	/** 短い名前か、パッケージから書いた [name] のクラスを、[line] の行で使う。間違いがあれば、報告済みの場合を除いて報告し、null を返す。 */
+	fun resolve(line: Int, name: String): ClassSymbol? {
+		if (name in namedImports) return namedImports[name]?.let { use(line, it) }
+		val candidates = findCandidates(name)
+		if (candidates.size == 1) return use(line, candidates.single())
+		if (candidates.isNotEmpty()) {
+			report(line, ErrorKind.AMBIGUOUS_CLASS, name, candidates.joinToString { it.name })
+		} else if (!hasUnknownImport || '.' in name) {
+			report(line, ErrorKind.UNKNOWN_CLASS, name)
+		}
+		return null
+	}
+
+	/** 名前を指定した `import` を除いて探す。当てはまるもののうち、最も優先するクラスを返す。 */
+	private fun findCandidates(name: String): List<ClassSymbol> {
+		if ('.' in name) return listOfNotNull(table[name])
+		return sequenceOf(setOf(file.packageName), importedPackages, setOf("lmc.lang"))
+			.map { packages -> packages.mapNotNull { table[if (it.isEmpty()) name else "$it.$name"] } }
+			.firstOrNull { it.isNotEmpty() }
+			.orEmpty()
+	}
+
+	private fun use(line: Int, symbol: ClassSymbol): ClassSymbol {
+		uses += ClassUse(line, symbol)
+		return symbol
+	}
+
+	/** ソースに書かれた [reference] の型。使えない型なら、エラーを報告する。[reference] が null なら、報告済みとみなす。 */
+	fun resolveType(reference: TypeReference?): Type {
+		if (reference == null) return Type.UNKNOWN
+		val type = findBuiltInType(reference.name)
+		if (type == null) {
+			val symbol = resolve(reference.line, reference.name)
+			// クラスの型には、まだ対応していない。
+			if (symbol != null && !symbol.hasUnknownMembers) report(reference.line, ErrorKind.UNSUPPORTED_SYNTAX, reference.name)
+			return Type.UNKNOWN
+		}
+		if (!reference.isNullable) return type
+		report(reference.line, ErrorKind.UNSUPPORTED_SYNTAX, "?")
+		return Type.UNKNOWN
+	}
+
+	fun report(line: Int, kind: ErrorKind, vararg args: String) {
+		errors += CompileError(script.source.path, line, kind, args.toList())
+	}
+}

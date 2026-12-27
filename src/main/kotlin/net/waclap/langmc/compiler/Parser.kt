@@ -24,18 +24,20 @@ internal class Parser(private val source: SourceFile) {
 
 	private var packageDeclaration: PackageDeclaration? = null
 
+	private val imports = mutableListOf<ImportDeclaration>()
+
 	/** `args` の引数。 */
 	private var parameters = emptyList<Parameter>()
 
 	/** これまでに読んだ `package` と `args`。 */
 	private val readHeaders = mutableSetOf<String>()
 
-	/** `package` と `args` のうち、次の行に書けるもの。 */
-	private var allowedHeaders = setOf("package", "args")
+	/** `package`、`import`、`args` のうち、次の行に書けるもの。 */
+	private var allowedHeaders = setOf("package", "import", "args")
 
 	fun parse(): Script {
 		val statements = parseBlock(owner = null)
-		return Script(packageDeclaration, parameters, statements, functions)
+		return Script(packageDeclaration, imports, parameters, statements, functions)
 	}
 
 	/** [owner] のブロックの中身を読む。[owner] が null なら、ファイルの最後まで読む。 */
@@ -46,7 +48,6 @@ internal class Parser(private val source: SourceFile) {
 		readBlock(owner) { line, isAligned ->
 			val errorCount = errors.size
 			val isAllowed = line.head in allowedHeaders
-			// `import` には対応していないが、`args` より前に書くもの。
 			allowedHeaders = if (line.head == "package" || line.head == "import") allowedHeaders - "package" else emptySet()
 			// インデントがずれた行では、対応する `if` や `when` が無い原因もずれにあるとみなす。
 			val isBranch = line.head in BRANCH_HEADS && isAligned
@@ -61,6 +62,10 @@ internal class Parser(private val source: SourceFile) {
 				}
 				line.head == "package" -> {
 					parsePackage(line, isAllowed)
+					null
+				}
+				line.head == "import" -> {
+					imports += parseImport(line, isAllowed)
 					null
 				}
 				line.head == "args" -> parseArgs(line, isAllowed)
@@ -132,9 +137,9 @@ internal class Parser(private val source: SourceFile) {
 		else -> parseCommand(line, line.indent.length)
 	}
 
-	/** `package` か `args` の [line] が、2 回目か、[isAllowed] ではない位置にあれば報告する。 */
+	/** `package`、`import`、`args` の [line] が、[isAllowed] ではない位置にあるか、`import` 以外で 2 回目なら報告する。 */
 	private fun checkHeaderPosition(line: SourceLine, isAllowed: Boolean) {
-		if (!readHeaders.add(line.head)) {
+		if (line.head != "import" && !readHeaders.add(line.head)) {
 			report(line.number, ErrorKind.DUPLICATE_HEADER, line.head)
 		} else if (!isAllowed) {
 			report(line.number, ErrorKind.MISPLACED_HEADER, line.head)
@@ -147,6 +152,14 @@ internal class Parser(private val source: SourceFile) {
 		val parser = StatementParser(lexer.tokenize(), depth)
 		val name = parseHeader(line, lexer, parser) { parsePackageName() }
 		if (packageDeclaration == null) packageDeclaration = PackageDeclaration(line.number, name)
+	}
+
+	private fun parseImport(line: SourceLine, isAllowed: Boolean): ImportDeclaration {
+		checkHeaderPosition(line, isAllowed)
+		val lexer = createLexer(line)
+		val parser = StatementParser(lexer.tokenize(), depth)
+		return parseHeader(line, lexer, parser) { parseImport(line.number) }
+			?: ImportDeclaration(line.number, name = null, isPackage = false)
 	}
 
 	/** `args` の行を読む。間違いがあれば、引数の名前を使う後の行でエラーを追加しないための宣言を返す。 */

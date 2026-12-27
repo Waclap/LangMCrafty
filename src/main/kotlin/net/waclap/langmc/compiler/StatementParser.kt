@@ -80,6 +80,24 @@ internal class StatementParser(
 		return names.joinToString(".")
 	}
 
+	/** [line] の行の `import` の後の、クラスの名前か、パッケージの名前と `.*`。 */
+	fun parseImport(line: Int): ImportDeclaration {
+		val names = mutableListOf<String>()
+		var isPackage = false
+		do {
+			isPackage = names.isNotEmpty() && accept("*")
+			if (isPackage) {
+				if (current !is Token.End) fail(emptySet())
+				break
+			}
+			val name = current
+			if (name !is Token.Name) fail(emptySet())
+			names += name.text
+			index++
+		} while (accept("."))
+		return ImportDeclaration(line, names.joinToString("."), isPackage)
+	}
+
 	/** `args` の行を、`:` から読む。 */
 	fun parseArgs(): List<Parameter> {
 		expect(":")
@@ -490,9 +508,11 @@ internal class StatementParser(
 	}
 
 	/** [operator] で値を変える対象の [expression] が変数なら、その変数を返す。 */
-	private fun checkTarget(expression: Expression, operator: Token): Expression.Variable =
-		expression as? Expression.Variable
-			?: throw SyntaxException(operator.line, ErrorKind.INVALID_ASSIGNMENT_TARGET, operator.text)
+	private fun checkTarget(expression: Expression, operator: Token): Expression.Variable = when (expression) {
+		is Expression.Variable -> expression
+		is Expression.Member -> throw SyntaxException(expression.line, ErrorKind.UNSUPPORTED_SYNTAX, ".")
+		else -> throw SyntaxException(operator.line, ErrorKind.INVALID_ASSIGNMENT_TARGET, operator.text)
+	}
 
 	/** 前置と後置の演算子とキャストも含めて、二項演算子の片側を読む。 */
 	private fun parseOperand(): Expression {
@@ -511,11 +531,9 @@ internal class StatementParser(
 			if (operator != null) {
 				operand = Expression.Increment(postfix.line, checkTarget(operand, postfix), operator, isPostfix = true)
 				index++
-			} else if (isAtFormat()) {
-				val name = tokens[index + 1]
-				deepen(name)
-				index += 3
-				operand = Expression.Call(name.line, name.text, parseArguments(name.text), receiver = operand)
+			} else if (postfix.text == "." && tokens[index + 1] is Token.Name) {
+				index++
+				operand = parseMember(operand)
 			} else if (postfix.text == "(" && operand is Expression.Call) {
 				// 関数の結果の呼び出し。
 				unsupported(postfix)
@@ -525,9 +543,18 @@ internal class StatementParser(
 		}
 	}
 
-	/** [current] から `.format(` が続くか。`.` の後のほかの関数やフィールドには、まだ対応していない。 */
-	private fun isAtFormat(): Boolean =
-		current.text == "." && tokens[index + 1].text == "format" && tokens[index + 2].text == "("
+	/** [receiver] のメンバーを、`.` の次の名前から読む。 */
+	private fun parseMember(receiver: Expression): Expression {
+		val name = current
+		deepen(name)
+		index++
+		if (current.text == "<" && startsTypeArguments(index)) unsupported(current)
+		return if (accept("(")) {
+			Expression.Call(name.line, name.text, parseArguments(name.text), receiver)
+		} else {
+			Expression.Member(name.line, receiver, name.text)
+		}
+	}
 
 	/** [INCREMENTS] を除く前置の演算子とキャストも含めて、1 つの値を読む。 */
 	private fun parsePrefixed(): Expression {
@@ -572,7 +599,8 @@ internal class StatementParser(
 	/** `(` の次から、`)` か、キャストする値までを読む。 */
 	private fun parseParenthesized(line: Int): Expression {
 		val name = current
-		val next = tokens[index + 1]
+		val nameEnd = if (name is Token.Name) qualifiedNameEnd(index) else index + 1
+		val next = tokens[nameEnd]
 		// 関数型へのキャスト。
 		if (name.text == "(") findClosing(index)?.let { tokens[it + 1] }?.takeIf { it.text == "->" }?.let { unsupported(it) }
 		if (name is Token.Name && next.text == ")") {
@@ -582,15 +610,16 @@ internal class StatementParser(
 				return Expression.Cast(line, type, parseNested(CAST_RANK))
 			}
 			// クラスへのキャスト。`(x) - 1` は計算として読む。
-			if (name.text !in INVALID_NAMES && startsValue(index + 2)) {
-				throw SyntaxException(line, ErrorKind.UNSUPPORTED_SYNTAX, "(${name.text})")
+			if (name.text !in INVALID_NAMES && startsValue(nameEnd + 1)) {
+				val text = tokens.subList(index, nameEnd).joinToString("") { it.text }
+				throw SyntaxException(line, ErrorKind.UNSUPPORTED_SYNTAX, "($text)")
 			}
 		}
 		// 配列型、nullable 型、型引数の付いた型へのキャスト。`(a ? b : c)` は計算として読む。
 		if (findBuiltInType(name.text) != null && next.text in UNSUPPORTED_TYPE_SUFFIXES) unsupported(next)
 		if (name is Token.Name) {
-			if (next.text == "?" && tokens[index + 2].text in setOf(")", "[")) unsupported(next)
-			val end = typeArgumentsEnd(index + 1)
+			if (next.text == "?" && tokens[nameEnd + 1].text in setOf(")", "[")) unsupported(next)
+			val end = typeArgumentsEnd(nameEnd)
 			if (end != null && tokens[end].text in setOf(")", "?", "[")) unsupported(next)
 		}
 		return parseInParentheses(isInList = false) { parseNested() }.also { expect(")") }
