@@ -280,6 +280,8 @@ internal sealed interface Expression {
 
 	class CharLiteral(override val line: Int, val value: Char) : Expression
 
+	class Null(override val line: Int) : Expression
+
 	class Variable(override val line: Int, val name: String) : Expression
 
 	class This(override val line: Int) : Expression
@@ -290,15 +292,16 @@ internal sealed interface Expression {
 	/** `super.f(...)` か `super(...)`。[name] は、親クラスのコンストラクターを呼び出す `super(...)` では null。[line] は、[name] か `super` のある行。 */
 	class SuperCall(override val line: Int, val name: String?, val arguments: List<Argument>) : Expression
 
-	/** `a.b` のような、値かクラスのメンバー。[line] は、[name] のある行。 */
-	class Member(override val line: Int, val receiver: Expression, val name: String) : Expression
+	/** `a.b` のような、値かクラスのメンバー。[isSafe] なら、`a?.b` と書かれている。[line] は、[name] のある行。 */
+	class Member(override val line: Int, val receiver: Expression, val name: String, val isSafe: Boolean) : Expression
 
-	/** [receiver] は、`x.format(2)` の `x` のように `.` の前に書かれた値かクラス。無ければ null。[line] は、[name] のある行。 */
+	/** [receiver] は、`x.format(2)` の `x` のように `.` か `?.` の前に書かれた値かクラス。無ければ null。[isSafe] なら、`?.` の後に書かれている。[line] は、[name] のある行。 */
 	class Call(
 		override val line: Int,
 		val name: String,
 		val arguments: List<Argument>,
 		val receiver: Expression? = null,
+		val isSafe: Boolean = false,
 	) : Expression
 
 	/** [line] は、演算子のある行。 */
@@ -312,6 +315,12 @@ internal sealed interface Expression {
 		val right: Expression,
 	) : Expression
 
+	/** `a??`。[line] は、`??` のある行。 */
+	class IsNull(override val line: Int, val value: Expression) : Expression
+
+	/** `a ?: b`。[line] は、`?:` のある行。 */
+	class Elvis(override val line: Int, val left: Expression, val right: Expression) : Expression
+
 	/** `if (a) b else c` と `a ? b : c`。[line] は、`if` か `?` のある行。 */
 	class Conditional(
 		override val line: Int,
@@ -324,6 +333,12 @@ internal sealed interface Expression {
 	class When(override val line: Int, val subject: Expression?, val cases: List<Case<Expression?>>) : Expression
 
 	class Cast(override val line: Int, val type: TypeReference, val value: Expression) : Expression
+
+	/** `a is C`。`a !is C` は、[UnaryOperator.NOT] で囲む。[line] は、`is` のある行。 */
+	class Is(override val line: Int, val value: Expression, val type: TypeReference) : Expression
+
+	/** `case is C` の `is C`。[Case.values] にだけある。 */
+	class TypePattern(override val line: Int, val type: TypeReference) : Expression
 
 	/** [target] は、[Variable] か [Member]。[operator] は、複合代入で計算に使う演算子。`=` では null。[line] は、`=` や `+=` のある行。 */
 	class Assign(
@@ -350,7 +365,7 @@ internal enum class UnaryOperator(val symbol: String, val rank: Int) {
 	PLUS("+", 4),
 }
 
-/** 二項演算子。[rank] は優先順位で、小さいほど強く結び付く。 */
+/** 二項演算子。[rank] は優先順位で、小さいほど強く結び付く。[OR] と [LESS] の間には、`?:` がある。 */
 internal enum class BinaryOperator(val symbol: String, val rank: Int) {
 	POWER("**", 3),
 	MULTIPLY("*", 5),
@@ -364,21 +379,21 @@ internal enum class BinaryOperator(val symbol: String, val rank: Int) {
 	AND("&", 7),
 	XOR("^", 8),
 	OR("|", 9),
-	LESS("<", 10),
-	LESS_OR_EQUAL("<=", 10),
-	GREATER(">", 10),
-	GREATER_OR_EQUAL(">=", 10),
-	EQUAL("==", 11),
-	NOT_EQUAL("!=", 11),
-	LOGICAL_AND("&&", 12),
-	LOGICAL_OR("||", 13);
+	LESS("<", 11),
+	LESS_OR_EQUAL("<=", 11),
+	GREATER(">", 11),
+	GREATER_OR_EQUAL(">=", 11),
+	EQUAL("==", 12),
+	NOT_EQUAL("!=", 12),
+	LOGICAL_AND("&&", 13),
+	LOGICAL_OR("||", 14);
 
 	val isRightAssociative: Boolean
 		get() = this == POWER
 
 	/** 結果が `bool` になる比較か。同じ順位の比較は、続けて書けない。 */
 	val isComparison: Boolean
-		get() = rank == 10 || rank == 11
+		get() = rank == LESS.rank || rank == EQUAL.rank
 }
 
 /** 標準関数の名前。同じ名前の関数は定義できない。 */

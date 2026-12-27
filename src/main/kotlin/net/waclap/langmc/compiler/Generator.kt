@@ -149,7 +149,7 @@ private val Type.stackType: StackType
 	get() = when (this) {
 		Type.LONG, Type.DOUBLE -> StackType.LONG
 		Type.STRING -> StackType.STRING
-		is Type.Reference -> StackType.OBJECT
+		is Type.Reference, Type.NULL -> StackType.OBJECT
 		else -> StackType.INT
 	}
 
@@ -342,9 +342,15 @@ private fun <T> FrameImage.appendSelection(selection: Selection<T>, output: Outp
 			val content = createAnchor()
 			for (value in case.values) {
 				appendLoad(variable)
-				if (variable.type != value.type) appendConvert(variable.type, value.type)
-				output.stack.holding(value.type) { appendExpression(value, output) }
-				appendComparison(BinaryOperator.EQUAL, value.type)
+				when (value) {
+					is CheckedExpression.Null -> append(I.ISNULL)
+					is CheckedExpression.CaseType -> appendForClass(I.ISINST, value.type)
+					else -> {
+						if (variable.type != value.type) appendConvert(variable.type, value.type)
+						output.stack.holding(value.type) { appendExpression(value, output) }
+						appendComparison(BinaryOperator.EQUAL, value.type)
+					}
+				}
 				append(I.SETF, I.JIF)
 				appendIndex(content)
 			}
@@ -382,6 +388,7 @@ private fun FrameImage.appendDiscarded(expression: CheckedExpression, output: Ou
 			appendDiscarded(expression.value, output)
 		}
 		is CheckedExpression.Variable -> {}
+		is CheckedExpression.SafeAccess -> appendSafeAccess(expression, output, { appendDiscarded(it, output) }) {}
 		else -> {
 			appendExpression(expression, output)
 			for (type in expression.valueTypes.asReversed()) appendDrop(type)
@@ -426,6 +433,7 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 	output.stack.push(expression.valueTypes)
 	when (expression) {
 		is CheckedExpression.Constant -> appendConstant(expression.value)
+		is CheckedExpression.Null -> append(I.NULL_O)
 		is CheckedExpression.Variable -> appendLoad(expression.variable)
 		is CheckedExpression.Convert -> {
 			appendExpression(expression.value, output)
@@ -436,6 +444,26 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 			appendUnary(expression.operator, expression.type)
 		}
 		is CheckedExpression.Binary -> appendBinary(expression, output)
+		is CheckedExpression.IsNull -> {
+			appendExpression(expression.value, output)
+			append(I.ISNULL)
+		}
+		is CheckedExpression.Is -> {
+			appendExpression(expression.value, output)
+			appendForClass(I.ISINST, expression.checkedType)
+		}
+		is CheckedExpression.CaseType -> error("Line ${expression.line} is not a value")
+		is CheckedExpression.Cast -> {
+			appendExpression(expression.value, output)
+			// 確認する命令は、値を取り出す。
+			output.stack.push(listOf(expression.type, expression.type))
+			append(I.DUP_O)
+			appendForClass(I.CHECKCHILD, expression.type)
+		}
+		is CheckedExpression.SafeAccess -> appendSafeAccess(expression, output, { appendExpression(it, output) }) {
+			if (expression.type != Type.NONE) append(I.NULL_O)
+		}
+		is CheckedExpression.Elvis -> appendElvis(expression, output)
 		is CheckedExpression.Conditional -> {
 			appendExpression(expression.condition, output)
 			appendSelect(
@@ -494,15 +522,14 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 				},
 			)
 			appendIndex(expression.field.index ?: error("${expression.field.name} is not stored"))
-			if (expression.type is Type.Reference) appendCall(RUNTIME_CLASS, REQUIRE_ASSIGNED)
+			if (expression.type is Type.Reference && !expression.type.isNullable) appendCall(RUNTIME_CLASS, REQUIRE_ASSIGNED)
 		}
 		is CheckedExpression.AssignField -> appendAssignField(expression, output, isValueUsed = true)
 		is CheckedExpression.New -> {
 			appendOperands(expression.arguments, output)
 			// `init` は、引数のほかに、コンストラクターの `this` と、式の値になるインスタンスを積む。
 			output.stack.push(expression.arguments.map { it.type } + expression.type + expression.type)
-			append(I.INIT)
-			appendIndex(addClassPool("^${expression.constructor.owner.name}"))
+			appendForClass(I.INIT, expression.type)
 			appendIndex(addSignaturePool(expression.constructor.signature))
 		}
 		is CheckedExpression.WithTemporaries -> {
@@ -573,7 +600,7 @@ private fun FrameImage.appendLoad(variable: LocalVariable) {
 		when (variable.type) {
 			Type.LONG, Type.DOUBLE -> I.PUSH_L
 			Type.STRING -> I.PUSH_T
-			is Type.Reference -> I.PUSH_O
+			is Type.Reference, Type.NULL -> I.PUSH_O
 			else -> I.LOAD
 		},
 	)
@@ -595,7 +622,7 @@ private fun FrameImage.appendStore(variable: LocalVariable, stack: StackUsage) {
 	val pop = when (variable.type) {
 		Type.LONG, Type.DOUBLE -> I.POP_L
 		Type.STRING -> I.POP_T
-		is Type.Reference -> I.POP_O
+		is Type.Reference, Type.NULL -> I.POP_O
 		else -> null
 	}
 	if (pop != null) {
@@ -638,6 +665,41 @@ private fun FrameImage.appendBinary(binary: CheckedExpression.Binary, output: Ou
 			appendArithmetic(operator, type)
 		}
 	}
+}
+
+/** [access] の値の持ち主が null なら [whenNull]、そうでなければ [appendAccess] だけを実行する。 */
+private fun FrameImage.appendSafeAccess(
+	access: CheckedExpression.SafeAccess,
+	output: Output,
+	appendAccess: (CheckedExpression) -> Unit,
+	whenNull: () -> Unit,
+) {
+	val variable = access.variable
+	appendExpression(access.receiver, output)
+	appendStore(variable, output.stack)
+	output.stack.push(listOf(Type.BOOL))
+	appendLoad(variable)
+	append(I.ISNULL)
+	appendSelect(whenNull) { appendAccess(access.access) }
+}
+
+private fun FrameImage.appendElvis(elvis: CheckedExpression.Elvis, output: Output) {
+	val left = elvis.left
+	if (left is CheckedExpression.SafeAccess && !left.type.isObject) {
+		appendSafeAccess(left, output, { appendExpression(it, output) }) { appendExpression(elvis.right, output) }
+		return
+	}
+	appendExpression(left, output)
+	output.stack.push(listOf(left.type, left.type, Type.BOOL))
+	appendDuplicate(left.type)
+	append(I.ISNULL)
+	appendSelect(
+		{
+			appendDrop(left.type)
+			appendExpression(elvis.right, output)
+		},
+		{},
+	)
 }
 
 /** スタックの一番上にある `bool` の値を取り出し、true なら [whenTrue]、false なら [whenFalse] だけを実行する。 */
@@ -748,7 +810,7 @@ private fun FrameImage.appendNarrow(type: Type) {
 	}
 }
 
-/** スタックの一番上にある [from] の値を、[to] の値に置き換える。数値型と `char` のほかは、子クラスの値を親クラスの型にする変換だけなので、何もしない。 */
+/** スタックの一番上にある [from] の値を、[to] の値に置き換える。数値型と `char` のほかは、子クラスの値を親クラスか nullable 型にする変換だけなので、何もしない。 */
 private fun FrameImage.appendConvert(from: Type, to: Type) {
 	if (to is Type.Reference) return
 	val instruction = when (from) {
@@ -770,7 +832,7 @@ private fun FrameImage.appendToText(type: Type) {
 		Type.LONG -> append(I.L2T)
 		Type.FLOAT, Type.DOUBLE -> appendCall(RUNTIME_CLASS, "text(${type.signature})T")
 		Type.STRING -> {}
-		is Type.Reference -> error("${type.sourceName} is not supported yet")
+		is Type.Reference, Type.NULL -> error("${type.sourceName} is not supported yet")
 		Type.NONE, Type.MULTIPLE, Type.UNKNOWN -> error("$type is not a single value")
 	}
 }
@@ -781,7 +843,7 @@ private fun FrameImage.appendDuplicate(type: Type) {
 		when (type) {
 			Type.LONG, Type.DOUBLE -> I.DUP_L
 			Type.STRING -> I.DUP_T
-			is Type.Reference -> I.DUP_O
+			is Type.Reference, Type.NULL -> I.DUP_O
 			else -> I.DUP_I
 		},
 	)
@@ -792,9 +854,15 @@ private fun FrameImage.appendDrop(type: Type) {
 		Type.BOOL, Type.CHAR, Type.BYTE, Type.SHORT, Type.INT, Type.FLOAT -> append(I.DROP_I)
 		Type.LONG, Type.DOUBLE -> append(I.DROP_L)
 		Type.STRING -> append(I.DROP_T)
-		is Type.Reference -> append(I.DROP_O)
+		is Type.Reference, Type.NULL -> append(I.DROP_O)
 		Type.NONE, Type.MULTIPLE, Type.UNKNOWN -> error("$type is not a single value")
 	}
+}
+
+/** [type] のクラスを対象にする [instruction] を出力する。 */
+private fun FrameImage.appendForClass(instruction: Int, type: Type.Reference) {
+	append(instruction)
+	appendIndex(addClassPool("^${type.symbol.name}"))
 }
 
 /** [className] のクラスの関数を呼ぶ。 */

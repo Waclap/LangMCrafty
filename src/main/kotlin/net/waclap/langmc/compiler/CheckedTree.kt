@@ -56,7 +56,7 @@ internal class Locals {
 		val holder = when (type) {
 			Type.LONG, Type.DOUBLE -> longCount++
 			Type.STRING -> stringCount++
-			is Type.Reference -> objectCount++
+			is Type.Reference, Type.NULL -> objectCount++
 			else -> 0
 		}
 		return LocalVariable(type, isReadOnly, hasInitialValue, variableCount++, holder)
@@ -139,7 +139,7 @@ internal class Selection<T>(val subject: CheckedExpression, val variable: LocalV
 /**
  * `when` の `case` か `else`。`else` では、[values] が null。
  *
- * 調べる値は、[values] のそれぞれの型に変換してから比べる。
+ * 調べる値は、[values] のそれぞれの型に変換してから比べる。[CheckedExpression.Null] と [CheckedExpression.CaseType] では、変換せずに、null かどうかとクラスだけを調べる。
  */
 internal class CheckedCase<T>(val values: List<CheckedExpression>?, val content: T)
 
@@ -167,9 +167,12 @@ internal sealed interface CheckedExpression {
 	/** [value] は、[type] に対応する Kotlin の型の値。 */
 	class Constant(override val line: Int, override val type: Type, val value: Any) : CheckedExpression
 
-	class Variable(override val line: Int, val variable: LocalVariable) : CheckedExpression {
-		override val type = variable.type
+	class Null(override val line: Int) : CheckedExpression {
+		override val type = Type.NULL
 	}
+
+	/** [variable] の値。[type] は、[variable] の型か、確認によって絞り込んだ型。 */
+	class Variable(override val line: Int, val variable: LocalVariable, override val type: Type = variable.type) : CheckedExpression
 
 	/** [value] の型は [type] と同じ。[operator] は [UnaryOperator.PLUS] にならない。 */
 	class Unary(
@@ -189,6 +192,45 @@ internal sealed interface CheckedExpression {
 	) : CheckedExpression {
 		override val type = if (operator.isComparison) Type.BOOL else left.type
 	}
+
+	/** オブジェクトの [value] が null か。 */
+	class IsNull(override val line: Int, val value: CheckedExpression) : CheckedExpression {
+		override val type = Type.BOOL
+	}
+
+	/** オブジェクトの [value] が、[checkedType] のクラスか、その子クラスのインスタンスか。null なら false。 */
+	class Is(override val line: Int, val value: CheckedExpression, val checkedType: Type.Reference) : CheckedExpression {
+		override val type = Type.BOOL
+	}
+
+	/** [CheckedCase.values] にだけあり、調べる値が、[type] のクラスか、その子クラスのインスタンスのときに合う。 */
+	class CaseType(override val line: Int, override val type: Type.Reference) : CheckedExpression
+
+	/** オブジェクトの [value] を、そのまま [type] の値として返す。null でも [type] のインスタンスでもなければ、例外になる。 */
+	class Cast(override val line: Int, override val type: Type.Reference, val value: CheckedExpression) : CheckedExpression
+
+	/**
+	 * `?.` の後のメンバーの使用。[receiver] の値を [variable] に入れ、null でなければ [access] を計算する。
+	 *
+	 * [access] の値が無いか、オブジェクトなら、どこにでも書ける。ほかの型なら、[Elvis.left] か、結果を捨てる文にだけある。
+	 */
+	class SafeAccess(
+		override val line: Int,
+		val receiver: CheckedExpression,
+		val variable: LocalVariable,
+		val access: CheckedExpression,
+	) : CheckedExpression {
+		override val type = access.type.withNull
+		override val valueTypes = access.valueTypes.map { it.withNull }
+	}
+
+	/** [left] が null なら [right]、そうでなければ [left] の値。プリミティブ型なら、[left] は [SafeAccess] で、両側の型は [type] と同じ。 */
+	class Elvis(
+		override val line: Int,
+		override val type: Type,
+		val left: CheckedExpression,
+		val right: CheckedExpression,
+	) : CheckedExpression
 
 	/** `bool` の [condition] で選んだ側だけを計算する。[whenTrue] と [whenFalse] の型は同じ。値が無いこともある。 */
 	class Conditional(
@@ -245,7 +287,7 @@ internal sealed interface CheckedExpression {
 		override val type = Type.Reference(constructor.owner)
 	}
 
-	/** [value] を [type] に変換する。オブジェクトでは、値を変えずに、親クラスの型として扱う。 */
+	/** [value] を [type] に変換する。オブジェクトでは、値を変えずに、親クラスか nullable 型として扱う。 */
 	class Convert(
 		override val line: Int,
 		override val type: Type,

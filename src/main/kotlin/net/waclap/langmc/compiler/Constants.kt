@@ -55,6 +55,8 @@ internal class ConstantEvaluator {
 			if (null in texts) null else join(expression.line, texts.filterNotNull())
 		}
 		// `findNonConstant` で調べたので、間違いのある式だけが残っている。
+		is CheckedExpression.Null, is CheckedExpression.IsNull, is CheckedExpression.SafeAccess, is CheckedExpression.Elvis,
+		is CheckedExpression.Is, is CheckedExpression.CaseType, is CheckedExpression.Cast,
 		is CheckedExpression.Variable, is CheckedExpression.Assign, is CheckedExpression.Call,
 		is CheckedExpression.Field, is CheckedExpression.AssignField, is CheckedExpression.New,
 		is CheckedExpression.WithTemporaries, is CheckedExpression.Run, is CheckedExpression.RunOrThrow,
@@ -111,6 +113,8 @@ internal class ConstantEvaluator {
 /** [expression] の中で、実行しないと値が決まらない最初の式。型が不明な式は、間違いを報告済みなので除く。 */
 private fun findNonConstant(expression: CheckedExpression): CheckedExpression? = when (expression) {
 	is CheckedExpression.Constant, is CheckedExpression.Invalid -> null
+	is CheckedExpression.Null, is CheckedExpression.IsNull, is CheckedExpression.SafeAccess, is CheckedExpression.Elvis,
+	is CheckedExpression.Is, is CheckedExpression.CaseType, is CheckedExpression.Cast,
 	is CheckedExpression.Variable, is CheckedExpression.Assign, is CheckedExpression.Call,
 	is CheckedExpression.Field, is CheckedExpression.AssignField, is CheckedExpression.New,
 	is CheckedExpression.WithTemporaries, is CheckedExpression.Run, is CheckedExpression.RunOrThrow,

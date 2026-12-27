@@ -271,15 +271,10 @@ class VariableTest {
 			"val (e, _) = f()" to "(",
 			"val g: List<int> = 1" to "<",
 			"val h: a.Box<int>? = 1" to "<",
-			"val i: int? = 1" to "?",
-			"val i2: int? = null" to "null",
 			"val j: int[] = [1]" to "[",
 			"val k: (int): int = 1" to "(",
-			"val l2 = null" to "null",
-			"val n = (Player) 1" to "(Player)",
 			"\$ r === 1" to "===",
 			"\$ r[0]++" to "[",
-			"\$ 1 is y" to "is",
 		)
 
 		assertErrors(
@@ -336,7 +331,7 @@ class VariableTest {
 			"val x" to error(1, ErrorKind.MISSING_TYPE_AND_VALUE, "x"),
 			"val x: Player = 1" to error(1, ErrorKind.UNKNOWN_CLASS, "Player"),
 			"const x: Player = 1" to error(1, ErrorKind.UNKNOWN_CLASS, "Player"),
-			"val x: int? = 1" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "?"),
+			"val x: int? = 1" to error(1, ErrorKind.NULLABLE_PRIMITIVE, "int"),
 			"val _, x = f()" to error(1, ErrorKind.UNKNOWN_FUNCTION, "f"),
 			"val (_, x) = f()" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "("),
 			"const x" to error(1, ErrorKind.MISSING_CONSTANT_VALUE, "x"),

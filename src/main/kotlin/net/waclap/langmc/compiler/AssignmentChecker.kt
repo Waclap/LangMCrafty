@@ -184,15 +184,25 @@ internal class AssignmentChecker(
 
 	private fun checkExpression(expression: CheckedExpression) {
 		when (expression) {
-			is CheckedExpression.Constant -> {}
+			is CheckedExpression.Constant, is CheckedExpression.Null, is CheckedExpression.CaseType -> {}
 			is CheckedExpression.Variable -> checkUse(expression)
 			is CheckedExpression.Unary -> checkExpression(expression.value)
+			is CheckedExpression.IsNull -> checkExpression(expression.value)
+			is CheckedExpression.Is -> checkExpression(expression.value)
+			is CheckedExpression.Cast -> checkExpression(expression.value)
 			is CheckedExpression.Binary -> {
 				checkExpression(expression.left)
-				val skipped = state
-				checkExpression(expression.right)
 				val operator = expression.operator
-				if (operator == BinaryOperator.LOGICAL_AND || operator == BinaryOperator.LOGICAL_OR) state = skipped or state
+				val isOptional = operator == BinaryOperator.LOGICAL_AND || operator == BinaryOperator.LOGICAL_OR
+				if (isOptional) checkOptional(expression.right) else checkExpression(expression.right)
+			}
+			is CheckedExpression.SafeAccess -> {
+				checkExpression(expression.receiver)
+				checkOptional(expression.access)
+			}
+			is CheckedExpression.Elvis -> {
+				checkExpression(expression.left)
+				checkOptional(expression.right)
 			}
 			is CheckedExpression.Conditional -> {
 				checkExpression(expression.condition)
@@ -253,6 +263,13 @@ internal class AssignmentChecker(
 				}
 			}
 		}
+	}
+
+	/** 実行されないことのある [expression] を調べる。 */
+	private fun checkOptional(expression: CheckedExpression) {
+		val skipped = state
+		checkExpression(expression)
+		state = skipped or state
 	}
 
 	private fun checkUse(use: CheckedExpression.Variable) {

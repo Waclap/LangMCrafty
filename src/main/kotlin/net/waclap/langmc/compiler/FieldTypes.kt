@@ -21,7 +21,11 @@ internal fun inferFieldTypes(files: Map<FileScope, Declarations>, createChecker:
 			val field = fields.getValue(symbol)
 			val value = field.declaration.value
 			try {
-				if (symbol.knownType == null) symbol.knownType = if (value == null) Type.UNKNOWN else field.checker().inferType(value)
+				if (symbol.knownType == null) {
+					val type = if (value == null) Type.UNKNOWN else field.checker().inferType(value)
+					if (type == Type.NULL) field.scope.report(field.declaration.line, ErrorKind.UNKNOWN_NULL_TYPE, field.declaration.name)
+					symbol.knownType = type.takeUnless { it == Type.NULL } ?: Type.UNKNOWN
+				}
 				pending.removeLast()
 			} catch (e: UnknownFieldTypeException) {
 				val start = pending.indexOf(e.field)
