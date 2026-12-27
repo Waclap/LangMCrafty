@@ -8,6 +8,7 @@ import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.nameWithoutExtension
 import kotlin.io.path.readText
 import net.minecraft.ChatFormatting
+import net.minecraft.commands.CommandSourceStack
 import net.minecraft.network.chat.Component
 import net.minecraft.server.level.ServerPlayer
 import net.minecraft.server.permissions.Permissions
@@ -41,6 +42,15 @@ fun readLanguages(folder: Path): Languages = Languages(
 		file.nameWithoutExtension to texts.asMap().mapValues { it.value.asString }
 	},
 )
+
+/**
+ * [source] のコマンドを入力した人の言語。プレイヤーでなければ `en_us`。
+ *
+ * `execute as` で実行者が変わっていても、入力した人の言語を返す。
+ */
+fun languageOf(source: CommandSourceStack): String =
+	source.server.playerList.players.find { it.commandSource() === source.source }?.clientInformation()?.language()
+		?: DEFAULT_LANGUAGE
 
 /**
  * [players] のうち、権限レベル 2 以上のプレイヤーのチャットに、[translate] の結果をエラーとして赤い文字で表示する。

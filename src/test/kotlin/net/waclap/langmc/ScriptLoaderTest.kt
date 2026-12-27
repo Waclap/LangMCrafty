@@ -3,9 +3,15 @@
 
 package net.waclap.langmc
 
+import com.mojang.brigadier.CommandDispatcher
+import com.mojang.brigadier.arguments.StringArgumentType
+import com.mojang.brigadier.tree.LiteralCommandNode
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import net.minecraft.commands.CommandSourceStack
+import net.minecraft.commands.Commands
+import net.minecraft.server.permissions.LevelBasedPermissionSet
 import net.waclap.langmc.compiler.CompilerHost
 import net.waclap.mcvm.interpreter.Mcvm
 
@@ -31,8 +37,8 @@ class ScriptLoaderTest {
 		)
 
 		assertEquals(emptyList(), loaded.errors)
-		assertEquals(listOf("Sub", "Main", "a.Main"), loaded.load)
-		assertEquals(listOf("Main", "a.Main"), loaded.tick)
+		assertEquals(listOf("Sub", "Main", "a.Main"), loaded.load.map { it.name })
+		assertEquals(listOf("Main", "a.Main"), loaded.tick.map { it.name })
 	}
 
 	@Test
@@ -64,8 +70,8 @@ class ScriptLoaderTest {
 			),
 			loaded.errors.map { "${it.path}:${it.line} ${it.key}" },
 		)
-		assertEquals(listOf("D"), loaded.load)
-		assertEquals(listOf("D"), loaded.tick)
+		assertEquals(listOf("D"), loaded.load.map { it.name })
+		assertEquals(listOf("D"), loaded.tick.map { it.name })
 	}
 
 	@Test
@@ -82,7 +88,7 @@ class ScriptLoaderTest {
 		val loaded = load(project)
 
 		assertEquals(listOf("langmc.file.not_utf8", "langmc.error.invalid_command"), loaded.errors.map { it.key })
-		assertEquals(emptyList(), loaded.load)
+		assertEquals(emptyList(), loaded.load.map { it.name })
 	}
 
 	@Test
@@ -97,7 +103,7 @@ class ScriptLoaderTest {
 			listOf("lmc/a/Main.lmc", "lmc/b/Main.lmc").map { it to "langmc.file.duplicate_script" },
 			loaded.errors.map { it.path to it.key },
 		)
-		assertEquals(listOf("Third"), loaded.load)
+		assertEquals(listOf("Third"), loaded.load.map { it.name })
 	}
 
 	@Test
@@ -127,7 +133,7 @@ class ScriptLoaderTest {
 			},
 			loaded.errors,
 		)
-		assertEquals(emptyList(), loaded.load)
+		assertEquals(emptyList(), loaded.load.map { it.name })
 	}
 
 	@Test
@@ -141,10 +147,76 @@ class ScriptLoaderTest {
 		assertEquals(listOf("other run"), checkedCommands)
 	}
 
+	@Test
+	fun `互いに lmc で呼び出すファイルを、名前の順番によらずコンパイルする`() {
+		for ((first, second) in listOf("A" to "B", "B" to "A")) {
+			val (loaded, _) = loadWithCommands(
+				project("a", first to "args: (a: int)\nlmc $second text", second to "args: (a: string)\nlmc $first 1"),
+			)
+			assertEquals(emptyList(), loaded.errors)
+		}
+	}
+
+	@Test
+	fun `lmc の引数の型の間違いを、名前の順番によらずエラーにする`() {
+		for ((caller, called) in listOf("A" to "B", "B" to "A")) {
+			val (loaded, _) = loadWithCommands(project("a", caller to "say ok\nlmc $called text", called to "args: (a: int)\nsay ok"))
+			assertEquals(
+				listOf("lmc/a/$caller.lmc:2 langmc.error.invalid_command"),
+				loaded.errors.map { "${it.path}:${it.line} ${it.key}" },
+			)
+		}
+	}
+
+	@Test
+	fun `検査でエラーになるファイルの呼び出しは検査し、構文エラーのファイルの呼び出しは受け付ける`() {
+		val (loaded, _) = loadWithCommands(
+			project("a", "Caller" to "lmc Wrong text\nlmc Broken text"),
+			project("b", "Wrong" to "args: (a: int)\nval b: int = \"\"", "Broken" to "args: (a: int)\nif"),
+		)
+
+		assertEquals(listOf("lmc/a/Caller.lmc:1"), loaded.errors.filter { it.path.startsWith("lmc/a") }.map { "${it.path}:${it.line}" })
+	}
+
+	@Test
+	fun `名前の間違ったファイルがあっても、存在しない名前の呼び出しを受け付ける`() {
+		val (loaded, _) = loadWithCommands(project("a", "Caller" to "lmc None 1"), project("b", "script-name" to "say ok"))
+
+		assertEquals(listOf("lmc/b/script-name.lmc"), loaded.errors.map { it.path })
+	}
+
+	@Test
+	fun `検査の後は、実行できるスクリプトだけの構文にする`() {
+		val (_, names) = loadWithCommands(
+			project("a", "Good" to "say ok", "Other" to "say ok"),
+			project("b", "Stopped" to "say ok", "Wrong" to "val b: int = \"\""),
+		)
+
+		assertEquals(listOf("Good", "Other"), names)
+	}
+
+	/** `say` と `lmc` があるコマンドツリーで検査し、読み込みの結果と、最後に登録されたスクリプトの名前を返す。 */
+	private fun loadWithCommands(vararg projects: Project): Pair<LoadedScripts, List<String>> {
+		startMinecraft()
+		val dispatcher = CommandDispatcher<CommandSourceStack>()
+		dispatcher.register(Commands.literal("say").then(Commands.argument("text", StringArgumentType.greedyString()).executes { 1 }))
+		val source = createSource(permissions = LevelBasedPermissionSet.GAMEMASTER)
+		val command = LmcCommand(Languages(emptyMap()), { "en_us" }) { null }
+		val host = CompilerHost(
+			commandExists = { dispatcher.root.getChild(it) != null },
+			findCommandError = { findCommandError(dispatcher, source, it) },
+			print = {},
+			warn = { _, _, _ -> },
+		)
+		val register = { scripts: Collection<LoadedScript> -> command.register(dispatcher, scripts) }
+		val loaded = compileProjects(projects.toList(), Mcvm.create(), host, RepeatFilter { 0 }, register, {}, {})
+		return loaded to dispatcher.root.getChild("lmc").children.filterIsInstance<LiteralCommandNode<*>>().map { it.name }
+	}
+
 	/** 読み込み、エラーの文言がすべての言語にあることを確かめる。 */
 	private fun load(vararg projects: Project): LoadedScripts {
 		val vm = Mcvm.create()
-		return compileProjects(projects.toList(), vm, host, RepeatFilter { 0 }) {}.also { loaded ->
+		return compileProjects(projects.toList(), vm, host, RepeatFilter { 0 }, {}, {}, {}).also { loaded ->
 			assertTrue(vm.isConfirmed)
 			for (error in loaded.errors) assertTextsUse(error.key, error.args)
 		}

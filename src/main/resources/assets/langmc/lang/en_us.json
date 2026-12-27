@@ -93,6 +93,8 @@
   "langmc.settings.unknown_script": "`%s` has the script name `%s`, but this project has no such script",
   "langmc.settings.required_args": "`%1$s` has the script `%2$s`, which has an argument without a default value. Add a default value, or remove the script from `%1$s`",
   "langmc.settings.invalid_permission_level": "`%s` must be an integer from 0 to 4",
+  "langmc.command.unknown_script": "The script `%s` cannot be run. Check the name, and check that its project has no errors",
+  "langmc.command.no_permission": "`%s` can only be run with permission level %s or higher",
   "langmc.run.exception": "[lmc] %s",
   "langmc.run.instruction_limit": "[lmc] `%s` was stopped because it reached the limit of %s instructions per tick"
 }

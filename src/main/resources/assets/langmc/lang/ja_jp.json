@@ -93,6 +93,8 @@
   "langmc.settings.unknown_script": "`%s` に書かれたスクリプト `%s` は、このプロジェクトにありません",
   "langmc.settings.required_args": "`%1$s` に書かれたスクリプト `%2$s` には、デフォルト値の無い引数があります。デフォルト値を付けるか、`%1$s` から外してください",
   "langmc.settings.invalid_permission_level": "`%s` には、0 から 4 までの整数を書いてください",
+  "langmc.command.unknown_script": "スクリプト `%s` は実行できません。名前と、プロジェクトにエラーが無いことを確認してください",
+  "langmc.command.no_permission": "`%s` を実行するには、権限レベル %s 以上が必要です",
   "langmc.run.exception": "[lmc] %s",
   "langmc.run.instruction_limit": "[lmc] `%s` は、1 ティックに実行できる命令数の上限 (%s) に達したため、打ち切られました"
 }

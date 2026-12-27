@@ -4,6 +4,7 @@
 package net.waclap.langmc
 
 import net.fabricmc.api.ModInitializer
+import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback
 import net.fabricmc.fabric.api.event.Event
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents
@@ -28,7 +29,12 @@ object LangMCrafty : ModInitializer {
 	/** スクリプトの実行中に `/reload` が終わり、次のティックの最初に読み込むなら true。 */
 	private var isReloadPending = false
 
+	private val command = LmcCommand(languages, ::languageOf) { scripts }
+
 	override fun onInitialize() {
+		registerStringArgument()
+		CommandRegistrationCallback.EVENT.register { dispatcher, _, _ -> command.register(dispatcher) }
+
 		ServerLifecycleEvents.SERVER_STARTED.register(::load)
 		// データパックの再読み込みに失敗したときも、スクリプトは読み込み直す。
 		ServerLifecycleEvents.END_DATA_PACK_RELOAD.register { server, _, _ ->
@@ -48,7 +54,7 @@ object LangMCrafty : ModInitializer {
 
 	private fun load(server: MinecraftServer) {
 		isReloadPending = false
-		val loaded = loadScripts(server)
+		val loaded = loadScripts(server, command)
 		scripts = loaded
 		for (error in loaded.errors) logger.error(languages.translate(error))
 		sendLoadErrors(server.playerList.players)

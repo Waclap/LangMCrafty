@@ -3,9 +3,11 @@
 
 package net.waclap.langmc
 
+import com.mojang.brigadier.CommandDispatcher
 import com.mojang.brigadier.context.ContextChain
 import com.mojang.brigadier.exceptions.CommandSyntaxException
 import net.fabricmc.loader.api.FabricLoader
+import net.minecraft.commands.CommandSourceStack
 import net.minecraft.commands.Commands
 import net.minecraft.network.chat.Component
 import net.minecraft.server.MinecraftServer
@@ -20,41 +22,35 @@ import net.waclap.mcvm.interpreter.Mcvm
 import net.waclap.mcvm.minecraft.currentSource
 
 /**
- * すべてのプロジェクトを読み込む。`load` の項目は実行しない。
+ * すべてのプロジェクトを読み込み、`/lmc` の構文を [command] で差し替えて、参加中のプレイヤーに送る。`load` の項目は実行しない。
  *
  * サーバースレッドから、スクリプトの実行中でないときに呼ぶ。間違いは、例外にせずに [LoadedScripts.errors] に入れる。
  */
-fun loadScripts(server: MinecraftServer): LoadedScripts {
+fun loadScripts(server: MinecraftServer, command: LmcCommand): LoadedScripts {
 	val vm = Mcvm.create()
 	val projects = findProjects(FabricLoader.getInstance().gameDir, server.getWorldPath(LevelResource.ROOT))
 	val repeatFilter = RepeatFilter { System.nanoTime() / 1_000_000 }
-	return compileProjects(projects, vm, createHost(server, vm, repeatFilter), repeatFilter) { message ->
-		LangMCrafty.logger.error(LangMCrafty.languages.translate(message))
-		sendErrorToOperators(server.playerList.players) { LangMCrafty.languages.translate(message, it) }
-	}
+	val loaded = compileProjects(
+		projects,
+		vm,
+		createHost(server, vm, repeatFilter),
+		repeatFilter,
+		registerScripts = { command.register(server.commands.dispatcher, it) },
+		log = { LangMCrafty.logger.error(LangMCrafty.languages.translate(it)) },
+		notifyOperators = { message ->
+			sendErrorToOperators(server.playerList.players) { LangMCrafty.languages.translate(message, it) }
+		},
+	)
+	for (player in server.playerList.players) server.commands.sendCommands(player)
+	return loaded
 }
 
 private fun createHost(server: MinecraftServer, vm: Mcvm, repeatFilter: RepeatFilter): CompilerHost {
 	val dispatcher = server.commands.dispatcher
 	val source = server.createCommandSourceStack().withPermission(LevelBasedPermissionSet.GAMEMASTER)
-
-	fun findCommandError(command: String): String? {
-		val parsed = dispatcher.parse(command, source)
-		return try {
-			Commands.validateParseResults(parsed)
-			// `time query` のように、途中で終わっているコマンドと、空のコマンド。
-			if (ContextChain.tryFlatten(parsed.context.build(command)).isEmpty) {
-				throw CommandSyntaxException.BUILT_IN_EXCEPTIONS.dispatcherUnknownCommand().createWithContext(parsed.reader)
-			}
-			null
-		} catch (exception: CommandSyntaxException) {
-			exception.message
-		}
-	}
-
 	return CompilerHost(
 		commandExists = { dispatcher.root.getChild(it) != null },
-		findCommandError = ::findCommandError,
+		findCommandError = { findCommandError(dispatcher, source, it) },
 		print = { text ->
 			val player = vm.currentSource?.player
 			if (player != null) player.sendSystemMessage(Component.literal(text)) else LangMCrafty.logger.info(text)
@@ -65,25 +61,59 @@ private fun createHost(server: MinecraftServer, vm: Mcvm, repeatFilter: RepeatFi
 	)
 }
 
+/** [command] を [source] の権限で調べ、間違いの内容を返す。正しければ null。 */
+internal fun findCommandError(
+	dispatcher: CommandDispatcher<CommandSourceStack>,
+	source: CommandSourceStack,
+	command: String,
+): String? {
+	val parsed = dispatcher.parse(command, source)
+	return try {
+		Commands.validateParseResults(parsed)
+		// `time query` のように、途中で終わっているコマンドと、空のコマンド。
+		if (ContextChain.tryFlatten(parsed.context.build(command)).isEmpty) {
+			throw CommandSyntaxException.BUILT_IN_EXCEPTIONS.dispatcherUnknownCommand().createWithContext(parsed.reader)
+		}
+		null
+	} catch (exception: CommandSyntaxException) {
+		exception.message
+	}
+}
+
+/** `permissions` に指定の無いスクリプトを、`/lmc` で実行するのに必要な権限レベル。 */
+private const val DEFAULT_PERMISSION_LEVEL = 2
+
 /** [errors] が空でなければ、プロジェクトのどのスクリプトも実行しない。 */
-private class ParsedProject(val settings: Settings, val scripts: List<ParsedScript>, val errors: MutableList<LoadError>)
+private class ParsedProject(val settings: Settings, val scripts: List<ParsedScript>, val errors: MutableList<LoadError>) {
+	fun load(script: ParsedScript): LoadedScript {
+		val name = script.source.className
+		return LoadedScript(name, script.parameters, settings.permissions[name] ?: DEFAULT_PERMISSION_LEVEL)
+	}
+}
 
 /**
  * [projects] を、確定前の [vm] にコンパイルして確定する。エラーのあるプロジェクトのスクリプトは、結果に入れない。
  *
- * [repeatFilter] と [report] は、[LoadedScripts] に渡す。
+ * [repeatFilter]、[log]、[notifyOperators] は、[LoadedScripts] に渡す。
+ *
+ * [registerScripts] は、`/lmc` の構文を、渡されたスクリプトのものに差し替える。2 回呼ぶ。
+ * - コマンド行の検査の前: 構文エラーの無いすべてのスクリプト。`lmc` を呼び出すコマンド行の検査の結果が、読み込む順番によって変わらないようにする。
+ * - 検査の後: 実行できるスクリプト。
  */
 internal fun compileProjects(
 	projects: List<Project>,
 	vm: Mcvm,
 	host: CompilerHost,
 	repeatFilter: RepeatFilter,
-	report: (Message) -> Unit,
+	registerScripts: (Collection<LoadedScript>) -> Unit,
+	log: (Message) -> Unit,
+	notifyOperators: (Message) -> Unit,
 ): LoadedScripts {
 	val compiler = Compiler(vm, host)
 	val duplicates = findDuplicates(projects).associateBy { it.path }
 	// どのファイルの `args` も分かっている状態でコマンド行を検査するため、すべての構文解析を先に終える。
 	val parsedProjects = projects.map { parseProject(it, duplicates, vm, compiler) }
+	registerScripts(parsedProjects.flatMap { project -> project.scripts.filterNot { it.hasErrors }.map(project::load) })
 	for (project in parsedProjects) {
 		for (script in project.scripts) {
 			val result = compiler.compile(script)
@@ -95,13 +125,17 @@ internal fun compileProjects(
 	vm.confirm()
 
 	val running = parsedProjects.filter { it.errors.isEmpty() }
+	val scripts = running.flatMap { project -> project.scripts.map(project::load) }.associateBy { it.name }
+	registerScripts(scripts.values)
 	return LoadedScripts(
 		vm,
 		compiler,
 		repeatFilter,
-		report,
-		running.flatMap { it.settings.load },
-		running.flatMap { it.settings.tick },
+		log,
+		notifyOperators,
+		scripts,
+		running.flatMap { it.settings.load }.map(scripts::getValue),
+		running.flatMap { it.settings.tick }.map(scripts::getValue),
 		parsedProjects.flatMap { it.errors },
 	)
 }

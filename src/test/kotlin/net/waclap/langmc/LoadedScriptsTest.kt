@@ -6,12 +6,8 @@ package net.waclap.langmc
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
-import net.minecraft.commands.CommandSource
 import net.minecraft.commands.CommandSourceStack
-import net.minecraft.network.chat.Component
 import net.minecraft.server.permissions.LevelBasedPermissionSet
-import net.minecraft.world.phys.Vec2
-import net.minecraft.world.phys.Vec3
 import net.waclap.langmc.compiler.CompilerHost
 import net.waclap.mcvm.interpreter.Mcvm
 import net.waclap.mcvm.interpreter.McvmTickClock
@@ -25,11 +21,10 @@ class LoadedScriptsTest {
 	private val reported = mutableListOf<Message>()
 	private val printSources = mutableListOf<CommandSourceStack?>()
 
-	/** スクリプトの実行者にする文脈。Kotlin から null を渡せないワールドとサーバーを、無いままにして作る。 */
-	private val source = CommandSourceStack::class.java.constructors.single { it.parameterCount == 9 }.newInstance(
-		CommandSource.NULL, Vec3(1.0, 2.0, 3.0), Vec2(4f, 5f), null, LevelBasedPermissionSet.OWNER, "Test",
-		Component.literal("Test"), null, null,
-	) as CommandSourceStack
+	/** 管理者に知らせた、実行が止まった理由。 */
+	private val notified = mutableListOf<Message>()
+
+	private val source = createSource()
 
 	@Test
 	fun `load の項目を順に実行し、例外と打ち切りの後も残りを実行する`() {
@@ -50,6 +45,7 @@ class LoadedScriptsTest {
 			),
 			reported.map { it.key to it.args },
 		)
+		assertEquals(reported, notified)
 	}
 
 	@Test
@@ -142,10 +138,11 @@ class LoadedScriptsTest {
 			"""{"load": [$names], "tick": [$names]}""",
 			emptyList(),
 		)
-		val loaded = compileProjects(listOf(project), vm, host, RepeatFilter { now }) { message ->
+		val log = { message: Message ->
 			assertTextsUse(message.key, message.args)
 			reported += message
 		}
+		val loaded = compileProjects(listOf(project), vm, host, RepeatFilter { now }, {}, log) { notified += it }
 		assertEquals(emptyList(), loaded.errors)
 		return loaded
 	}
