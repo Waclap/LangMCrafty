@@ -22,6 +22,12 @@ class Languages(private val texts: Map<String, Map<String, String>>) {
 		val text = texts[language]?.get(message.key) ?: texts[DEFAULT_LANGUAGE]?.get(message.key) ?: return message.key
 		return text.format(*message.args.toTypedArray())
 	}
+
+	/** `パス:行番号: 文言` の形にする。行番号が無ければ省く。 */
+	fun translate(error: LoadError, language: String = DEFAULT_LANGUAGE): String {
+		val position = listOfNotNull(error.path, error.line).joinToString(":")
+		return "$position: ${translate(Message(error.key, error.args), language)}"
+	}
 }
 
 /** [folder] の言語ファイルをすべて読む。言語名は、ファイル名から拡張子を除いたものとする。 */

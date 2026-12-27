@@ -83,6 +83,7 @@
   "langmc.file.unreadable": "This file or folder could not be read: %s",
   "langmc.file.not_utf8": "This file is not UTF-8. Save it with UTF-8 encoding",
   "langmc.file.duplicate_script": "The script name `%s` is also used by another file: %s. Move or rename one of them",
+  "langmc.file.reserved_script": "The script name `%s` is reserved by LangMCrafty. Move or rename this file",
   "langmc.settings.invalid_json": "The JSON is not valid at line %s, column %s",
   "langmc.settings.root_not_object": "Write the settings as one JSON object, from `{` to `}`",
   "langmc.settings.unknown_item": "There is no setting named `%s`. The settings are `load`, `tick`, `permissions`, and `externalCommands`",
@@ -90,5 +91,6 @@
   "langmc.settings.not_string_array": "`%s` must be an array of strings, such as `[\"name\"]`",
   "langmc.settings.not_object": "`%s` must be a JSON object, from `{` to `}`",
   "langmc.settings.unknown_script": "`%s` has the script name `%s`, but this project has no such script",
+  "langmc.settings.required_args": "`%1$s` has the script `%2$s`, which has an argument without a default value. Add a default value, or remove the script from `%1$s`",
   "langmc.settings.invalid_permission_level": "`%s` must be an integer from 0 to 4"
 }

@@ -62,6 +62,13 @@ class MessagesTest {
 	}
 
 	@Test
+	fun `読み込みのエラーは、パス、行番号、文言の順に表示する`() {
+		assertEquals("a/Main.lmc:3: English 1", texts.translate(LoadError("a/Main.lmc", 3, "only_english", listOf("1"))))
+		assertEquals("a/settings.json: English 1", texts.translate(LoadError("a/settings.json", null, "only_english", listOf("1"))))
+		assertEquals("a: Steve と Alex、こんにちは", texts.translate(LoadError("a", null, greeting.key, greeting.args), "ja_jp"))
+	}
+
+	@Test
 	fun `mod の言語ファイルを、すべて読む`() {
 		val message = Message("langmc.error.top_level_too_large")
 		val actual = readLanguages(Path.of("src/main/resources/assets/langmc/lang"))
