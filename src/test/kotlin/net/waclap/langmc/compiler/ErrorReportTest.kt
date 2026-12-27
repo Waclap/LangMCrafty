@@ -237,7 +237,7 @@ class ErrorReportTest {
 			SourceFile("First", "a/first.lmc", "\$ 1 / 0"),
 			SourceFile("Second", "second.lmc", "\n\n\$ 2 ** -1"),
 		)
-		for (source in sources) assertEquals(CompileResult.Success, kit.compile(source))
+		assertEquals(emptyList(), kit.compile(*sources.toTypedArray()))
 		kit.vm.confirm()
 
 		val errors = sources.map { source ->
@@ -771,15 +771,13 @@ class ErrorReportTest {
 	/** [source] のコンパイルが例外を投げず、エラーがあれば、行の順に重複なく並ぶことを確かめる。 */
 	private fun assertNoException(source: String) {
 		val kit = ScriptTestKit()
-		val result = try {
+		val errors = try {
 			kit.compile(source)
 		} catch (e: Throwable) {
 			throw AssertionError("コンパイルが例外を投げた:\n$source", e)
 		}
-		if (result is CompileResult.Failure) {
-			val errors = result.errors
+		if (errors.isNotEmpty()) {
 			assertEquals(errors.distinct().sortedBy { it.line }, errors, source)
-			assertTrue(errors.isNotEmpty(), source)
 			assertTrue(errors.all { it.line in 1..source.lines().size }, "$errors\n$source")
 			assertNull(kit.vm.findClass(ScriptTestKit.CLASS_NAME), source)
 		} else {

@@ -333,6 +333,7 @@ class LmcRunTest {
 		val project = Project(
 			"a",
 			"lmc/a",
+			isShared = true,
 			files.map { (name, text) -> ScriptFile(name, "lmc/a/$name.lmc", text.replace('§', '$')) },
 			settings,
 			emptyList(),

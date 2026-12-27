@@ -24,7 +24,8 @@ class ScriptHeaderTest {
 		assertFalse(script.hasErrors)
 		assertEquals(emptyList(), checks)
 		assertNull(kit.vm.findClass(ScriptTestKit.CLASS_NAME))
-		assertEquals(CompileResult.Success, kit.compiler.compile(script))
+		val project = SourceProject("lmc/test", isShared = true, listOf(script))
+		assertEquals(mapOf("lmc/test" to emptyList()), kit.compile(project))
 		assertEquals(listOf("say a", "say"), checks)
 	}
 
@@ -85,9 +86,7 @@ class ScriptHeaderTest {
 		val errors = ScriptTestKit().compile(source, externalCommands = setOf("othermod"))
 
 		assertEquals(
-			CompileResult.Failure(
-				listOf(error(1, ErrorKind.INVALID_OPERANDS, "+", "int", "bool"), error(1, ErrorKind.UNKNOWN_VARIABLE, "x")),
-			),
+			listOf(error(1, ErrorKind.INVALID_OPERANDS, "+", "int", "bool"), error(1, ErrorKind.UNKNOWN_VARIABLE, "x")),
 			errors,
 		)
 	}
@@ -158,7 +157,7 @@ class ScriptHeaderTest {
 
 		for ((source, className) in sources) {
 			val kit = ScriptTestKit()
-			assertEquals(CompileResult.Success, kit.compile(SourceFile(className, "Test.lmc", source)), source)
+			assertEquals(emptyList(), kit.compile(SourceFile(className, "Test.lmc", source)), source)
 			kit.vm.confirm()
 			kit.vm.invokeStatic(className, "main()I")
 			assertEquals(listOf("say a"), kit.commands, source)
@@ -235,7 +234,7 @@ class ScriptHeaderTest {
 	fun `package と import の後に args を書ける`() {
 		val kit = ScriptTestKit()
 		val source = "# a\npackage a\n\n# b\nargs: (x: int)\nsay §x".withDollars()
-		assertEquals(CompileResult.Success, kit.compile(SourceFile("a.Hello", "Test.lmc", source)))
+		assertEquals(emptyList(), kit.compile(SourceFile("a.Hello", "Test.lmc", source)))
 
 		assertErrors("Hello", "import a.B\nargs: (x: int)\n§ x", error(1, ErrorKind.UNSUPPORTED_LINE, "import"))
 		ScriptTestKit().load("args: ()\nsay a")

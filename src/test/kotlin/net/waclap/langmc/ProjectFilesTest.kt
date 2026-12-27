@@ -47,6 +47,7 @@ class ProjectFilesTest {
 
 		assertEquals(listOf("b", "d", "a", "c"), projects.map { it.name })
 		assertEquals(listOf("lmc/b", "lmc/d", "world/lmc/a", "world/lmc/c"), projects.map { it.path })
+		assertEquals(listOf(true, true, false, false), projects.map { it.isShared })
 	}
 
 	@Test
@@ -145,6 +146,7 @@ class ProjectFilesTest {
 		val projects = whileUnreadable(game.resolve("lmc")) { find() }
 
 		assertEquals(listOf("lmc" to "langmc.file.unreadable"), projects.flatMap { it.errors }.map { it.path to it.key })
+		assertEquals(listOf(true, false), projects.map { it.isShared })
 		assertEquals(listOf("B"), projects.flatMap { it.scripts }.map { it.name })
 	}
 

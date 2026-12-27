@@ -32,13 +32,14 @@ internal class LineTable(val path: String) {
 	fun lineAt(position: Int): Int? = records.lastOrNull { it.position <= position }?.line
 }
 
-/** [functions] を持つクラスとして [source] を [vm] に登録し、関数ごとの行番号の対応表を返す。 */
-internal fun generate(vm: Mcvm, source: SourceFile, functions: List<CheckedFunction>): Map<McvmFunction, LineTable> {
-	val scriptClass = vm.createClass(source.className)
-	return functions.associate { function ->
-		val output = Output(source)
-		scriptClass.appendFunction(function, output) to output.lines
-	}
+/** [source] の [functions] を [scriptClass] に登録し、関数ごとの行番号の対応表を返す。 */
+internal fun generate(
+	scriptClass: McvmClass,
+	source: SourceFile,
+	functions: List<CheckedFunction>,
+): Map<McvmFunction, LineTable> = functions.associate { function ->
+	val output = Output(source)
+	scriptClass.appendFunction(function, output) to output.lines
 }
 
 /**

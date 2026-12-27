@@ -135,6 +135,7 @@ class LoadedScriptsTest {
 		val project = Project(
 			"a",
 			"lmc/a",
+			isShared = true,
 			scripts.map { (name, text) -> ScriptFile(name, "lmc/a/$name.lmc", text.replace('§', '$')) },
 			"""{"load": [$names], "tick": [$names]}""",
 			emptyList(),

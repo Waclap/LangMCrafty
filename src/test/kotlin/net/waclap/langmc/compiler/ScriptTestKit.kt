@@ -10,7 +10,7 @@ import java.lang.reflect.Method
 import java.lang.reflect.Proxy
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertIs
+import kotlin.test.assertTrue
 import net.waclap.mcvm.interpreter.BuiltinExceptionKind
 import net.waclap.mcvm.interpreter.Mcvm
 import net.waclap.mcvm.interpreter.McvmCommandException
@@ -135,7 +135,7 @@ class ScriptTestKit(
 
 	/** [source] をコンパイルし、[run] で実行できる状態にする。 */
 	fun load(source: String, externalCommands: Set<String> = emptySet()) {
-		assertEquals(CompileResult.Success, compile(source, externalCommands), source.take(1000))
+		assertEquals(emptyList(), compile(source, externalCommands), source.take(1000))
 		vm.confirm()
 	}
 
@@ -160,19 +160,52 @@ class ScriptTestKit(
 	fun runError(vararg arguments: Any): ScriptError =
 		compiler.describe(assertFailsWith<McvmRuntimeException> { run(*arguments) })
 
-	/** [source] のコンパイルが失敗し、すべての言語の文言がエラーの値を過不足なく使うことを確かめ、エラーを返す。 */
+	/** [source] のコンパイルが失敗することを確かめ、エラーを返す。 */
 	fun compileErrors(source: String, className: String = CLASS_NAME): List<CompileError> =
-		assertIs<CompileResult.Failure>(compile(SourceFile(className, "Test.lmc", source))).errors.onEach { error ->
+		compile(SourceFile(className, "Test.lmc", source)).also { assertTrue(it.isNotEmpty(), source.take(1000)) }
+
+	fun compile(source: String, externalCommands: Set<String> = emptySet()): List<CompileError> =
+		compile(SourceFile(CLASS_NAME, "Test.lmc", source, externalCommands))
+
+	/** [sources] を 1 つのプロジェクトとしてコンパイルし、エラーを返す。空なら、登録されている。1 つの [ScriptTestKit] で 1 回だけ使える。 */
+	fun compile(vararg sources: SourceFile): List<CompileError> =
+		compile(SourceProject("lmc/test", isShared = true, sources.map(compiler::parse))).values.single()
+
+	/**
+	 * [projects] をまとめてコンパイルし、プロジェクトのパスごとのエラーを返す。1 つの [ScriptTestKit] で 1 回だけ使える。
+	 *
+	 * すべての言語の文言が、エラーの値を過不足なく使うことも確かめる。
+	 */
+	fun compile(vararg projects: SourceProject): Map<String, List<CompileError>> {
+		val errors = compiler.compile(projects.asList()).errors.mapKeys { it.key.path }
+		for (error in errors.values.flatten()) {
 			for ((file, texts) in languages) {
 				val text = texts.getValue(error.kind.translationKey)
 				assertEquals((1..error.args.size).toSet(), placeholderNumbers(text), "$file の ${error.kind}")
 			}
 		}
+		return errors
+	}
 
-	fun compile(source: String, externalCommands: Set<String> = emptySet()): CompileResult =
-		compile(SourceFile(CLASS_NAME, "Test.lmc", source, externalCommands))
-
-	fun compile(source: SourceFile): CompileResult = compiler.compile(compiler.parse(source))
+	/**
+	 * クラス名とソースの組 [scripts] を持つプロジェクト。ソースの `§` は `$` に置き換える。
+	 *
+	 * [name] が `world/` で始まれば、ワールド側のプロジェクトにする。ファイルのパスは、`<name>/<フォルダ>/<ファイル名>.lmc`。
+	 */
+	fun project(
+		name: String,
+		vararg scripts: Pair<String, String>,
+		unknownScripts: Set<String> = emptySet(),
+		hasErrors: Boolean = unknownScripts.isNotEmpty(),
+	) = SourceProject(
+		name,
+		isShared = !name.startsWith("world/"),
+		scripts.map { (className, text) ->
+			compiler.parse(SourceFile(className, "$name/${className.replace('.', '/')}.lmc", text.withDollars()))
+		},
+		unknownScripts,
+		hasErrors,
+	)
 
 	/** 修飾を展開した結果。 */
 	sealed interface Expansion {

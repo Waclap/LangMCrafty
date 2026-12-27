@@ -88,6 +88,7 @@ class ScriptLoaderTest {
 		val project = Project(
 			"a",
 			"lmc/a",
+			isShared = true,
 			listOf(ScriptFile("A", "lmc/a/A.lmc", null), ScriptFile("B", "lmc/a/B.lmc", "unknown")),
 			"""{"load": ["A", "B"]}""",
 			listOf(unreadable),
@@ -310,6 +311,7 @@ class ScriptLoaderTest {
 	private fun project(name: String, vararg scripts: Pair<String, String>, settings: String? = null) = Project(
 		name,
 		"lmc/$name",
+		isShared = true,
 		scripts.map { (script, text) -> ScriptFile(script, "lmc/$name/${script.replace('.', '/')}.lmc", text.replace('§', '$')) },
 		settings,
 		emptyList(),

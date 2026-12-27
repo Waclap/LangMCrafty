@@ -38,6 +38,22 @@ class ParsedScript internal constructor(
 		get() = errors.isNotEmpty()
 }
 
+/**
+ * まとめて止めるかどうかを決める、ファイルの集まり。
+ *
+ * @property path エラーに表示するパス。
+ * @property isShared 共通側のプロジェクトなら true。
+ * @property unknownScripts ファイルはあるが、読み取れないか重複していて、内容の分からないスクリプト名。空でなければ、[hasErrors] を true にする。
+ * @property hasErrors コンパイルの前に見つかった間違いがあり、止めることが決まっているか。
+ */
+class SourceProject(
+	val path: String,
+	val isShared: Boolean,
+	val scripts: List<ParsedScript>,
+	val unknownScripts: Set<String> = emptySet(),
+	val hasErrors: Boolean = false,
+)
+
 /** スクリプトを実行するときに値を渡す引数。 */
 class ScriptParameter(val name: String, val type: Type, val hasDefault: Boolean)
 
@@ -150,12 +166,8 @@ enum class ErrorKind {
 /** [args] は、文言の `%s` に順に入れる値。 */
 data class CompileError(val path: String, val line: Int, val kind: ErrorKind, val args: List<String> = emptyList())
 
-sealed interface CompileResult {
-	data object Success : CompileResult
-
-	/** [errors] は 1 件以上で、行番号の順に並ぶ。 */
-	data class Failure(val errors: List<CompileError>) : CompileResult
-}
+/** [errors] は、渡したすべてのプロジェクトのエラー。プロジェクトごとに、ファイルの順、行番号の順に並ぶ。 */
+class CompileResult(val errors: Map<SourceProject, List<CompileError>>)
 
 /**
  * 実行時の例外。位置が分からないときは、[path] と [line] が null になる。
@@ -180,29 +192,43 @@ class Compiler(private val vm: Mcvm, private val host: CompilerHost) {
 	}
 
 	/**
-	 * [script] を、トップレベルのコードを `main(<args の型>)I` に持つクラスとして登録する。
+	 * [projects] のすべてのファイルを調べ、構文エラーも含めて、見つかったエラーを返す。
 	 *
-	 * デフォルト値のある引数があれば、後ろから省略できる数ごとに、短い引数の `main` も登録する。
-	 * ソースに間違いがあるときは、何も登録せず、構文エラーも含めて返す。
+	 * [SourceProject.hasErrors] が false で、エラーが 1 件も無いプロジェクトのファイルだけを、VM に登録する。ファイルごとに、
+	 * トップレベルのコードを `main(<args の型>)I` に持つクラスになる。デフォルト値のある引数があれば、後ろから省略できる数ごとに、
+	 * 短い引数の `main` も登録する。
+	 *
+	 * 登録は取り消せないので、1 回だけ呼ぶ。スクリプト名は、すべてのプロジェクトを通して重複しないようにする。
 	 */
-	fun compile(script: ParsedScript): CompileResult {
+	fun compile(projects: List<SourceProject>): CompileResult {
+		val checked = projects.associateWith { project -> project.scripts.map(::check) }
+		val running = checked.filter { (project, files) -> !project.hasErrors && files.all { it.errors.isEmpty() } }.values.flatten()
+		val classes = running.map { vm.createClass(it.source.className) }
+		for ((file, scriptClass) in running.zip(classes)) lineTables += generate(scriptClass, file.source, file.functions)
+		return CompileResult(checked.mapValues { (_, files) -> files.flatMap { it.errors } })
+	}
+
+	/** 検査を終えたファイル。[errors] が空でなければ、[functions] は出力できない。 */
+	private class CheckedFile(val source: SourceFile, val functions: List<CheckedFunction>, val errors: List<CompileError>)
+
+	private fun check(script: ParsedScript): CheckedFile {
 		val source = script.source
 		val checker = Checker(source, host)
 		val functions = checker.check(script.script)
 		// 1 つの行の複数の場所で同じ間違いが見つかったときは、1 件にまとめる。
 		val errors = (script.errors + checker.errors).distinct().sortedBy { it.line }
-		if (errors.isNotEmpty()) return CompileResult.Failure(errors)
+		return CheckedFile(source, functions, errors.ifEmpty { findSizeErrors(source, functions) })
+	}
 
+	/** [functions] のうち、大きすぎて実行できない関数のエラー。 */
+	private fun findSizeErrors(source: SourceFile, functions: List<CheckedFunction>): List<CompileError> {
 		// デフォルト値を計算する関数の名前は、`関数名:引数名`。これだけが大きすぎるときも、元の関数の行のエラーにする。
 		val largeNames = findTooLarge(vm.config, source, functions).map { it.function.name.substringBefore(':') }.toSet()
 		// 省略できる引数の数ごとの `main` も、1 件にまとめる。
-		val sizeErrors = functions.filter { it.function.name in largeNames }
+		return functions.filter { it.function.name in largeNames }
 			.distinctBy { it.function.name }
 			.map { sizeError(source, it) }
-		if (sizeErrors.isNotEmpty()) return CompileResult.Failure(sizeErrors.sortedBy { it.line })
-
-		lineTables += generate(vm, source, functions)
-		return CompileResult.Success
+			.sortedBy { it.line }
 	}
 
 	private fun sizeError(source: SourceFile, large: CheckedFunction): CompileError {
