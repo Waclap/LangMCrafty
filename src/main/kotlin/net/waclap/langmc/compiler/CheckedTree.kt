@@ -13,6 +13,13 @@ internal class CheckedFunction(
 )
 
 /**
+ * 上書きか実装をした元の関数の [signature] で呼び出されたときに、戻り値の型が違う [target] を呼び出す関数。
+ *
+ * VM は、戻り値の型も含むシグネチャで関数を探すので、[target] と同じクラスか、その子クラスに登録する。[line] は、エラーに表示する行。
+ */
+internal class BridgeFunction(val line: Int, val signature: String, val target: Function)
+
+/**
  * ローカル変数。
  *
  * @property hasInitialValue 宣言で値が入るか。false なら、`val` でも後から 1 回だけ代入できる。

@@ -259,20 +259,25 @@ class Compiler internal constructor(
 		val parentsFirst = resolveParents(scopes)
 		val declarations = parentsFirst.associateWith { ClassChecker(it).check() }
 		inferFieldTypes(declarations) { scope, declared -> Checker(FileScope(table, scope.script, scope.file), declared, host) }
-		for ((scope, declared) in declarations) ImplementationChecker(scope, declared).check()
+		val implementationCheckers = declarations.mapValues { (scope, declared) -> ImplementationChecker(scope, declared) }
+		for (checker in implementationCheckers.values) checker.check()
 		val checkedFiles = scopes.map { check(it, declarations.getValue(it)) }
 		for (scope in parentsFirst) scope.file.indexFields()
 		val files = checkSizes(checkedFiles).associateBy { it.symbol }
 		val filesByProject = files.values.groupBy { it.project }
 		val checked = (listOf(libraryProject) + projects).associateWith { filesByProject[it].orEmpty() }
 
+		val scopeOf = scopes.associateBy { it.file }
 		val causes = findStopCauses(checked)
 		val running = parentsFirst.map { files.getValue(it.file) }.filter { it.project !in causes }
 		val classes = running.map { file ->
 			val symbol = file.symbol
 			vm.createClass(symbol.name, symbol.parent?.let { vm.findClass(it.name) }, fieldSize = symbol.storedFields.size)
 		}
-		for ((file, scriptClass) in running.zip(classes)) lineTables += generate(scriptClass, file.source, file.functions)
+		for ((file, scriptClass) in running.zip(classes)) {
+			val bridges = implementationCheckers.getValue(scopeOf.getValue(file.symbol)).createBridges()
+			lineTables += generate(scriptClass, file.source, file.functions, bridges)
+		}
 		val errors = checked.mapValues { (project, files) ->
 			val isStoppedByOther = causes.getOrDefault(project, project) != project
 			files.flatMap { file -> if (isStoppedByOther) findStoppedUse(file, causes) else file.errors }

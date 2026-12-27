@@ -180,12 +180,12 @@ internal class Function(
 			return "$sourceName($parameters)$returnType"
 		}
 
-	/** 引数と戻り値の型が、[original] を上書きできるものか。間違いのある型は調べない。 */
+	/** 引数と戻り値の型が、[original] を上書きできるものか。戻り値の型は、子クラスにもできる。間違いのある型は調べない。 */
 	infix fun matches(original: Function): Boolean {
 		fun isSame(type: Type?, other: Type?) = type == other || type == Type.UNKNOWN || other == Type.UNKNOWN
 		return parameters.size == original.parameters.size && returnTypes.size == original.returnTypes.size &&
 			parameters.zip(original.parameters).all { (parameter, other) -> isSame(parameter.type, other.type) } &&
-			returnTypes.zip(original.returnTypes).all { (type, other) -> isSame(type, other) }
+			returnTypes.zip(original.returnTypes).all { (type, other) -> isSame(type, other) || type is Type.Reference && type widensTo other }
 	}
 }
 

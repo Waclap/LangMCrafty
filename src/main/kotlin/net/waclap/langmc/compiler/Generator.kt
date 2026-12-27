@@ -32,15 +32,16 @@ internal class LineTable(val path: String) {
 	fun lineAt(position: Int): Int? = records.lastOrNull { it.position <= position }?.line
 }
 
-/** [source] の [functions] を [scriptClass] に登録し、関数ごとの行番号の対応表を返す。 */
+/** [source] の [functions] と [bridges] を [scriptClass] に登録し、関数ごとの行番号の対応表を返す。 */
 internal fun generate(
 	scriptClass: McvmClass,
 	source: SourceFile,
 	functions: List<CheckedFunction>,
+	bridges: List<BridgeFunction>,
 ): Map<McvmFunction, LineTable> = functions.associate { function ->
 	val output = Output(source)
 	scriptClass.appendFunction(function, output) to output.lines
-}
+} + bridges.associate { scriptClass.appendBridge(it) to LineTable(source.path).apply { mark(position = 0, it.line) } }
 
 /**
  * [functions] のうち、[config] の VM の上限を超えるため、登録できないか、必ず実行に失敗するものを返す。
@@ -80,6 +81,14 @@ private fun McvmClass.appendFunction(function: CheckedFunction, output: Output):
 		for (handler in output.failureHandlers) appendFailureHandler(handler, output.lines)
 	}
 }
+
+/** 引数も戻り値もスタックに置いたまま、[bridge] の関数を呼び出す。 */
+private fun McvmClass.appendBridge(bridge: BridgeFunction): FrameImage =
+	createNormalFun(bridge.signature, varSize = 0, longHolderSize = 0, stringHolderSize = 0, objectHolderSize = 0).apply {
+		append(I.METHOD)
+		appendIndex(addSignaturePool(bridge.target.signature))
+		append(I.RET)
+	}
 
 /** 1 つの関数の出力中に集める情報。 */
 private class Output(source: SourceFile) {

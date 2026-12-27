@@ -19,6 +19,27 @@ internal class ImplementationChecker(private val scope: FileScope, private val d
 		if (!file.isAbstract && !file.hasUnknownMembers) checkImplemented(definition.line)
 	}
 
+	/** このクラスに登録するブリッジ関数。このファイルに間違いが無いときだけ使う。 */
+	fun createBridges(): List<BridgeFunction> {
+		val definition = scope.script.script.classDeclaration ?: return emptyList()
+		if (file.kind != ClassKind.CLASS) return emptyList()
+		val own = declarations.functions.filter { (_, function) -> function.kind == FunctionKind.VIRTUAL && !function.isAbstract }
+			.flatMap { (declaration, function) ->
+				val originals = file.lineage.drop(1).mapNotNull { it.functions[function.name] }.filter { it.access != Access.PRIVATE }
+				createBridges(declaration.line, function, originals)
+			}
+		// 継承した関数がインターフェースを実装していることは、継承した関数のクラスでは分からない。
+		val inherited = file.interfaces.flatMap { it.functions.values }.filterNotNull().groupBy { it.name }.flatMap { (name, originals) ->
+			val function = file.findFunctionOwner(name)?.functions?.get(name)?.takeIf { it.owner != file }
+			if (function == null) emptyList() else createBridges(definition.line, function, originals.filter { function implements it }.asSequence())
+		}
+		return own + inherited
+	}
+
+	/** [originals] のうち、[target] とシグネチャが違うもののブリッジ関数。 */
+	private fun createBridges(line: Int, target: Function, originals: Sequence<Function>): List<BridgeFunction> =
+		originals.map { it.signature }.distinct().filter { it != target.signature }.map { BridgeFunction(line, it, target) }.toList()
+
 	/** [field] が、インターフェースのプロパティを正しく実装していることを確かめる。 */
 	private fun checkProperty(field: DeclaredField) {
 		val (declaration, symbol, getter) = field
