@@ -189,6 +189,30 @@ class ImportTest {
 	}
 
 	@Test
+	fun `デフォルト値、関数の中、自分自身からも main を呼び出せる`() {
+		val user = "User" to """
+			args: (count: int = Foo.main() + Foo.main(2))
+			fun next(value: int = Foo.main(3)) -> int:
+			    return value + Foo.main()
+			say count §count
+			if count > 0:
+			    return User.main(0)
+			return next()
+		""".trimIndent()
+
+		assertEquals(
+			listOf("say foo 1", "say foo 2", "say count 3", "say count 0", "say foo 3", "say foo 1"),
+			run(user, "Foo" to "args: (a: int = 1)\nsay foo §a\nreturn a", expectedResult = 4),
+		)
+	}
+
+	@Test
+	fun `main の戻り値は定数にならない`() {
+		val errors = compileErrors("User" to "const X = Foo.main()", "Foo" to "return 1")
+		assertEquals(listOf("lmc/p/User.lmc" to 1), errors.map { it.path to it.line })
+	}
+
+	@Test
 	fun `main の引数の間違いを、呼び出した場所のエラーにする`() = assertEquals(
 		listOf(
 			error("User", 1, ErrorKind.MISSING_ARGUMENT, "main", "a"),
