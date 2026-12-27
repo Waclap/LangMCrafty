@@ -62,7 +62,7 @@ internal class Parser(private val source: SourceFile) {
 					functions += parseFunction(line, isTopLevel = owner == null)
 					null
 				}
-				line.head == "class" -> {
+				line.head == "class" || line.head == "interface" -> {
 					parseClass(line, isTopLevel = owner == null)
 					null
 				}
@@ -193,7 +193,7 @@ internal class Parser(private val source: SourceFile) {
 		null
 	}
 
-	/** `class` と、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。 */
+	/** `class` か `interface` と、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。 */
 	private fun parseClass(line: SourceLine, isTopLevel: Boolean) {
 		if (!isTopLevel || classDeclaration != null) {
 			if (isTopLevel) report(line.number, ErrorKind.MULTIPLE_CLASSES) else report(line.number, ErrorKind.UNEXPECTED_TOKEN, line.head)
@@ -201,6 +201,7 @@ internal class Parser(private val source: SourceFile) {
 			return
 		}
 		val errorCount = errors.size
+		val isInterface = line.head == "interface"
 		val lexer = createLexer(line)
 		val parser = StatementParser(lexer.tokenize(), depth)
 		val modifiers = parseBlockStart(line, lexer, parser) { parseClassStart() }
@@ -214,16 +215,17 @@ internal class Parser(private val source: SourceFile) {
 		val topLevelFunctions = functions
 		functions = mutableListOf()
 		nest(line, line.number) {
-			parseMembers(line, parents, fields, constructors)
+			parseMembers(line, isInterface, parents, fields, constructors)
 			emptyList<Nothing>()
 		}
-		classDeclaration = ClassDeclaration(line.number, modifiers, parents, fields, constructors, functions)
+		classDeclaration = ClassDeclaration(line.number, isInterface, modifiers, parents, fields, constructors, functions)
 		functions = topLevelFunctions
 	}
 
-	/** [owner] のクラスのブロックを読み、`L` の行のクラスを [parents]、フィールドを [fields]、コンストラクターを [constructors]、関数を [functions] に加える。 */
+	/** [owner] のクラスかインターフェースのブロックを読み、`L` の行のクラスを [parents]、フィールドを [fields]、コンストラクターを [constructors]、関数を [functions] に加える。 */
 	private fun parseMembers(
 		owner: SourceLine,
+		isInterface: Boolean,
 		parents: MutableList<ParentReference?>,
 		fields: MutableList<FieldDeclaration>,
 		constructors: MutableList<ConstructorDeclaration>,
@@ -232,10 +234,10 @@ internal class Parser(private val source: SourceFile) {
 		readBlock(owner) { line, _ ->
 			// `if` に続く `elif` と `else` は、同じ間違いとみなす。
 			val isContinued = isAfterBranch && line.head in BRANCH_HEADS
-			when (line.head) {
-				"val", "var" -> fields += parseField(line)
+			when (line.head.takeUnless { isInterface && it in CLASS_ONLY_HEADS }) {
+				"val", "var" -> fields += if (isInterface) parseProperty(line) else parseField(line)
 				"constructor" -> constructors += parseConstructor(line)
-				"fun" -> functions += parseFunction(line, isTopLevel = true, isMember = true)
+				"fun" -> functions += parseFunction(line, isTopLevel = true, isMember = true, isInterface)
 				"pass" -> parseLine(line)
 				"L" -> parents += parseParents(line)
 				"const" -> {
@@ -277,9 +279,19 @@ internal class Parser(private val source: SourceFile) {
 		)
 	}
 
-	private fun unreadableFields(line: SourceLine, parser: StatementParser): List<FieldDeclaration> = parser.declaredNames().map {
-		FieldDeclaration(line.number, it, DeclarationKind.VAR, emptySet(), type = null, value = null, emptyList(), isValid = false)
+	/** インターフェースのプロパティの宣言を読む。値か処理が書かれていれば、報告して、読み取れなかった宣言にする。 */
+	private fun parseProperty(line: SourceLine): List<FieldDeclaration> = parseField(line).map { field ->
+		val invalidLine = if (field.value != null) field.line else field.accessors.firstOrNull()?.line
+		if (invalidLine == null) return@map field
+		report(invalidLine, ErrorKind.INVALID_CLASS_LINE)
+		unreadableField(line, field.name)
 	}
+
+	private fun unreadableFields(line: SourceLine, parser: StatementParser): List<FieldDeclaration> =
+		parser.declaredNames().map { unreadableField(line, it) }
+
+	private fun unreadableField(line: SourceLine, name: String) =
+		FieldDeclaration(line.number, name, DeclarationKind.VAR, emptySet(), type = null, value = null, emptyList(), isValid = false)
 
 	/** フィールドの宣言 [owner] のブロックにある `get` と `set` を読む。 */
 	private fun parseAccessors(owner: SourceLine): List<AccessorDeclaration> {
@@ -326,20 +338,25 @@ internal class Parser(private val source: SourceFile) {
 		)
 	}
 
-	/** `fun` と、あればそのブロックを読む。[line] に間違いがあっても、ブロックは読む。[isMember] は、クラスの関数なら true。 */
-	private fun parseFunction(line: SourceLine, isTopLevel: Boolean, isMember: Boolean = false): FunctionDeclaration {
+	/** `fun` と、あればそのブロックを読む。[line] に間違いがあっても、ブロックは読む。[isMember] は、クラスかインターフェースの関数なら true。 */
+	private fun parseFunction(
+		line: SourceLine,
+		isTopLevel: Boolean,
+		isMember: Boolean = false,
+		isInterface: Boolean = false,
+	): FunctionDeclaration {
 		val errorCount = errors.size
 		val lexer = createLexer(line)
 		val parser = StatementParser(lexer.tokenize(), depth)
 		val hasContent = hasContent(line)
 		val header = parseBlockStart(line, lexer, parser, { checkFunctionStart(isMember) }) {
 			// 本体を書けない関数なら、`:` ではなく本体の間違いとみなす。
-			parseFunctionStart(canOmitBody = isMember && (!hasContent || Modifier.ABSTRACT in modifiers))
+			parseFunctionStart(canOmitBody = isMember && (isInterface || !hasContent || Modifier.ABSTRACT in modifiers))
 		}
 		// 対応していない書き方の関数の中身は、書かれたとおりには調べられない。
 		if (header == null && errors.last().kind == ErrorKind.UNSUPPORTED_SYNTAX) skipBlock(line)
 		// 書けない本体なら、中身を書くように求めない。
-		val emptyCheck = if (Modifier.ABSTRACT in parser.modifiers) NO_EMPTY_CHECK else errorCount
+		val emptyCheck = if (isInterface || Modifier.ABSTRACT in parser.modifiers) NO_EMPTY_CHECK else errorCount
 		val body = if (header?.hasBlock == false && !hasContent) null else parseContent(line, emptyCheck)
 		val hasSyntaxError = errors.size > errorCount
 		if (header != null && !isTopLevel) report(line.number, ErrorKind.NESTED_FUNCTION, header.name.orEmpty())
@@ -635,7 +652,10 @@ internal class Parser(private val source: SourceFile) {
 		val CLOSING_BRACKETS = setOf(")", "]", "}")
 		val BRANCH_HEADS = setOf("elif", "else")
 		val CASE_HEADS = setOf("case", "else")
-		val DEFINITION_HEADS = setOf("fun", "class")
+		val DEFINITION_HEADS = setOf("fun", "class", "interface")
+
+		/** クラスには書けて、インターフェースには書けない行の、行頭の語。 */
+		val CLASS_ONLY_HEADS = setOf("L", "var", "constructor")
 
 		/** [parseContent] で、中身が無いことを報告しないときに渡す間違いの数。 */
 		const val NO_EMPTY_CHECK = -1

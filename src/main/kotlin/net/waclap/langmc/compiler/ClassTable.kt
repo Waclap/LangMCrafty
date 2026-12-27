@@ -32,11 +32,15 @@ internal class ClassTable(projects: List<SourceProject>) {
 		return ClassSymbol(
 			script.source.className,
 			project,
-			if (declaration == null) ClassKind.NONE else ClassKind.CLASS,
+			when (declaration?.isInterface) {
+				null -> ClassKind.NONE
+				true -> ClassKind.INTERFACE
+				false -> ClassKind.CLASS
+			},
 			// クラスの `protected` は書けない。
 			if (modifiers.access == Access.PRIVATE) Access.PRIVATE else Access.PUBLIC,
 			isOpen = Modifier.OPEN in modifiers || Modifier.ABSTRACT in modifiers,
-			isAbstract = Modifier.ABSTRACT in modifiers,
+			isAbstract = Modifier.ABSTRACT in modifiers || declaration?.isInterface == true,
 			script.hasErrors,
 		)
 	}
@@ -156,7 +160,7 @@ internal class FileScope(private val table: ClassTable, val script: ParsedScript
 	fun resolveDefinition(line: Int, name: String): ClassSymbol? {
 		val symbol = resolve(line, name)
 		if (symbol == null || symbol.isUnreadable) return null
-		if (symbol.kind == ClassKind.CLASS) return symbol
+		if (symbol.kind != ClassKind.NONE) return symbol
 		report(line, ErrorKind.MISSING_CLASS_DEFINITION, name)
 		return null
 	}

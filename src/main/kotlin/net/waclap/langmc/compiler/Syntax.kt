@@ -28,12 +28,13 @@ internal class PackageDeclaration(val line: Int, val name: String?)
 internal class ImportDeclaration(val line: Int, val name: String?, val isPackage: Boolean)
 
 /**
- * `class` の定義。[parents]、[fields]、[constructors]、[functions] は、それぞれ書かれた順に並ぶ。
+ * `class` か `interface` の定義。[parents]、[fields]、[constructors]、[functions] は、それぞれ書かれた順に並ぶ。
  *
  * [modifiers] と、[parents] の要素は、間違いがあって読み取れなければ null。
  */
 internal class ClassDeclaration(
 	val line: Int,
+	val isInterface: Boolean,
 	val modifiers: Set<Modifier>?,
 	val parents: List<ParentReference?>,
 	val fields: List<FieldDeclaration>,

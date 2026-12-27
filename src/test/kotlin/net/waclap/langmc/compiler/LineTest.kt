@@ -46,7 +46,6 @@ class LineTest {
 			"command public log:" to "command",
 			"struct Message" to "struct",
 			"enum Type" to "enum",
-			"interface Vector3" to "interface",
 			"^ x" to "^",
 			"data(message: string)" to "data",
 			"data<T>(value: T)" to "data",

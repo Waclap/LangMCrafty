@@ -27,7 +27,7 @@ internal data class DeclaredField(
 	val setter: AccessorDeclaration?,
 )
 
-/** [scopes] のすべてのファイルの親クラスを決め、親クラスが子クラスより前になるように並べ直す。 */
+/** [scopes] のすべてのファイルの親クラスとインターフェースを決め、それらを使うクラスより前になるように並べ直す。 */
 internal fun resolveParents(scopes: List<FileScope>): List<FileScope> {
 	for (scope in scopes) resolveParent(scope)
 	val circular = findCircularClasses(scopes.map { it.file })
@@ -40,7 +40,7 @@ internal fun resolveParents(scopes: List<FileScope>): List<FileScope> {
 	}
 	val scopeOf = scopes.associateBy { it.file }
 	val ordered = linkedSetOf<ClassSymbol>()
-	for (scope in scopes) ordered += scope.file.lineage.takeWhile { it !in ordered }.toList().asReversed()
+	for (scope in scopes) ordered += scope.file.lineage.filter { it !in ordered }.toList().asReversed()
 	return ordered.map(scopeOf::getValue)
 }
 
@@ -52,9 +52,11 @@ private fun resolveParent(scope: FileScope) {
 		val symbol = reference?.let { scope.resolveDefinition(it.line, it.name) }
 		if (reference == null || symbol == null) {
 			scope.file.hasUnknownParent = true
-		} else if (!reference.isExtended) {
-			scope.report(reference.line, ErrorKind.INVALID_PARENT, symbol.name, "interface")
+		} else if (reference.isExtended != (symbol.kind == ClassKind.CLASS)) {
+			scope.report(reference.line, ErrorKind.INVALID_PARENT, symbol.name, if (reference.isExtended) "class" else "interface")
 			scope.file.hasUnknownParent = true
+		} else if (!reference.isExtended) {
+			if (symbol !in scope.file.interfaces) scope.file.interfaces += symbol
 		} else if (extended.size > 1) {
 			// どちらを継承するつもりか分からない。
 			scope.file.hasUnknownParent = true
@@ -82,6 +84,7 @@ private fun findCircularClasses(files: List<ClassSymbol>): Set<ClassSymbol> {
 /** [scope] のファイルの宣言を調べ、ほかのファイルからも使えるようにする。親クラスから順に調べる。関数の中身は [Checker] が調べる。 */
 internal class ClassChecker(private val scope: FileScope) {
 	private val functions = mutableMapOf<String, Function?>()
+	private val isInterface = scope.file.kind == ClassKind.INTERFACE
 
 	fun check(): Declarations {
 		val script = scope.script.script
@@ -100,11 +103,12 @@ internal class ClassChecker(private val scope: FileScope) {
 		val methodNames = methods.flatMap { it.header.otherNames + it.header.name }.toSet()
 		scope.file.functions = functions.filterKeys { it in methodNames }
 		val fields = declareFields(definition?.fields.orEmpty())
-		return Declarations(main, declared, functions, fields, definition?.let(::declareConstructors).orEmpty())
+		return Declarations(main, declared, functions, fields, definition?.takeUnless { isInterface }?.let(::declareConstructors).orEmpty())
 	}
 
 	private fun checkClassModifiers(definition: ClassDeclaration) {
 		val modifiers = definition.modifiers.orEmpty()
+		if (isInterface) return reportMisplaced(definition.line, modifiers - setOf(Modifier.PUBLIC, Modifier.PRIVATE), "interface")
 		val kind = if (Modifier.ABSTRACT in modifiers) Modifier.ABSTRACT else Modifier.OPEN
 		reportMisplaced(definition.line, modifiers - setOf(Modifier.PUBLIC, Modifier.PRIVATE, kind), "class")
 	}
@@ -114,6 +118,14 @@ internal class ClassChecker(private val scope: FileScope) {
 		val modifiers = declaration.modifiers
 		if (definition == null) return reportMisplaced(declaration.line, modifiers, "fun")
 
+		val name = declaration.header.name.orEmpty()
+		// 読み取れなかった行では、本体の有無も分からない。
+		val hasBody = if (declaration.header.returnTypes == null) null else declaration.body != null
+		if (isInterface) {
+			reportMisplaced(declaration.line, modifiers - Modifier.PUBLIC, "fun")
+			if (hasBody == true) scope.report(declaration.line, ErrorKind.UNEXPECTED_BODY, name)
+			return
+		}
 		val isAbstract = Modifier.ABSTRACT in modifiers
 		val isPrivate = modifiers.access == Access.PRIVATE
 		// クラスの修飾子を読み取れなければ、どの種類のクラスか分からない。
@@ -125,12 +137,9 @@ internal class ClassChecker(private val scope: FileScope) {
 		if (isAbstract && isPrivate && canBeAbstract) misplaced += Modifier.ABSTRACT
 		reportMisplaced(declaration.line, misplaced, "fun")
 
-		val name = declaration.header.name.orEmpty()
 		if (isAbstract && !canBeAbstract) scope.report(declaration.line, ErrorKind.ABSTRACT_IN_CONCRETE_CLASS, name)
-		// 読み取れなかった行では、本体の有無も分からない。
-		if (declaration.header.returnTypes == null) return
-		if (isAbstract && declaration.body != null) scope.report(declaration.line, ErrorKind.UNEXPECTED_BODY, name)
-		if (!isAbstract && declaration.body == null) scope.report(declaration.line, ErrorKind.MISSING_BODY, name)
+		if (isAbstract && hasBody == true) scope.report(declaration.line, ErrorKind.UNEXPECTED_BODY, name)
+		if (!isAbstract && hasBody == false) scope.report(declaration.line, ErrorKind.MISSING_BODY, name)
 	}
 
 	private fun reportMisplaced(line: Int, modifiers: Collection<Modifier>, target: String) {
@@ -147,16 +156,18 @@ internal class ClassChecker(private val scope: FileScope) {
 				fields.putIfAbsent(name, createUnknownField(name))
 				continue
 			}
-			val field = declareField(declaration)
+			val field = if (isInterface) declareProperty(declaration) else declareField(declaration)
 			declared += field
-			val inherited = scope.file.parent?.findField(name)
+			val inherited = scope.file.superclasses.drop(1).firstNotNullOfOrNull { it.fields[name] }
 			if (name in fields) {
 				scope.report(declaration.line, ErrorKind.DUPLICATE_MEMBER, name)
 			} else if (inherited != null) {
 				scope.report(declaration.line, ErrorKind.INHERITED_NAME, name, inherited.owner.name)
 			}
+			// `get` の無い `override` は、[ImplementationChecker] が報告する。
+			val isIncomplete = Modifier.OVERRIDE in declaration.modifiers && field.getter == null
 			// どの宣言のつもりか分からないので、使う場所の間違いを報告しない。
-			fields[name] = if (name in fields) createUnknownField(name) else field.symbol
+			fields[name] = if (name in fields || isIncomplete) createUnknownField(name) else field.symbol
 		}
 		scope.file.fields = fields
 		return declared
@@ -165,9 +176,20 @@ internal class ClassChecker(private val scope: FileScope) {
 	private fun createUnknownField(name: String) =
 		FieldSymbol(scope.file, name, Access.PUBLIC, Access.PUBLIC, isReadOnly = false).apply { knownType = Type.UNKNOWN }
 
+	/** インターフェースのプロパティ。実装するクラスの `get` で読み取る。 */
+	private fun declareProperty(declaration: FieldDeclaration): DeclaredField {
+		reportMisplaced(declaration.line, declaration.modifiers - Modifier.PUBLIC, declaration.kind.keyword)
+		val access = Access.PUBLIC
+		val symbol = FieldSymbol(scope.file, declaration.name, access, access, isReadOnly = true, access.methodKind)
+		symbol.knownType = scope.resolveType(declaration.type)
+		return DeclaredField(declaration, symbol, getter = null, setter = null)
+	}
+
 	private fun declareField(declaration: FieldDeclaration): DeclaredField {
 		val isReadOnly = declaration.kind == DeclarationKind.VAL
-		reportMisplaced(declaration.line, declaration.modifiers.filter { it.access == null }, declaration.kind.keyword)
+		// インターフェースのプロパティを実装できるのは、`val` だけ。
+		val misplacedModifiers = declaration.modifiers.filter { it.access == null && !(it == Modifier.OVERRIDE && isReadOnly) }
+		reportMisplaced(declaration.line, misplacedModifiers, declaration.kind.keyword)
 
 		val accessors = mutableMapOf<AccessorKind, AccessorDeclaration>()
 		for (accessor in declaration.accessors) {
@@ -240,10 +262,12 @@ internal class ClassChecker(private val scope: FileScope) {
 	private fun declareFunction(declaration: FunctionDeclaration, isMethod: Boolean): Function {
 		val header = declaration.header
 		val returnTypes = header.returnTypes?.map(scope::resolveType) ?: listOf(Type.UNKNOWN)
-		val access = declaration.modifiers.access ?: Access.PUBLIC
+		// インターフェースの関数は、修飾子が無くても `public` の抽象メソッドになる。
+		val modifiers = if (isMethod && isInterface) setOf(Modifier.ABSTRACT) else declaration.modifiers
+		val access = modifiers.access ?: Access.PUBLIC
 		val kind = if (isMethod) access.methodKind else FunctionKind.STATIC
 		val overridden = if (isMethod) findOverridden(header.name.orEmpty()) else emptyList()
-		val function = createFunction(header.name.orEmpty(), header.parameters, returnTypes, kind, declaration.modifiers, overridden)
+		val function = createFunction(header.name.orEmpty(), header.parameters, returnTypes, kind, modifiers, overridden)
 		// どの名前のつもりか分からないので、どれを呼び出してもエラーを追加しない。
 		for (name in header.otherNames) functions.putIfAbsent(name, null)
 		val name = header.name ?: return function
@@ -254,7 +278,7 @@ internal class ClassChecker(private val scope: FileScope) {
 			scope.report(declaration.line, ErrorKind.RESERVED_FUNCTION_NAME, name)
 		} else if (isDuplicate) {
 			scope.report(declaration.line, ErrorKind.DUPLICATE_FUNCTION, name)
-		} else if (isMethod && header.returnTypes != null) {
+		} else if (isMethod && !isInterface && header.returnTypes != null) {
 			checkOverride(declaration, function, overridden)
 		}
 		val hasValidParameters = checkParameters(header.parameters, isOverride = Modifier.OVERRIDE in declaration.modifiers)
@@ -264,12 +288,17 @@ internal class ClassChecker(private val scope: FileScope) {
 		return function
 	}
 
-	/** 親クラスの、このクラスで使える関数 [name]。無いか、間違いがあって呼び出し方が分からなければ null。 */
+	/** 親クラスかインターフェースの、このクラスで使える関数 [name]。無いか、間違いがあって呼び出し方が分からなければ null。 */
 	private fun findInherited(name: String): Function? =
 		scope.file.findParentFunctionOwner(name)?.functions?.get(name)?.takeIf { it.access != Access.PRIVATE }
 
 	/** このクラスの関数 [name] が上書きする関数。間違いがあって呼び出し方が分からないものは含まない。 */
-	private fun findOverridden(name: String): List<Function> = listOfNotNull(findInherited(name))
+	private fun findOverridden(name: String): List<Function> {
+		// 親クラスの関数が実装しているインターフェースとの違いは、そのクラスで報告する。
+		val checked = scope.file.findParentFunctionOwner(name)?.lineage?.toSet().orEmpty()
+		val interfaces = scope.file.allInterfaces.filter { it !in checked }
+		return listOfNotNull(findInherited(name)) + interfaces.mapNotNull { it.functions[name] }
+	}
 
 	/** [declaration] の [function] が、[overridden] を正しく上書きしていることを確かめる。 */
 	private fun checkOverride(declaration: FunctionDeclaration, function: Function, overridden: List<Function>) {

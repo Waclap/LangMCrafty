@@ -197,7 +197,6 @@ class ClassTest : ClassTestKit() {
 			val use = if (line.startsWith("fun")) "x()" else "x"
 			assertErrors("class:\n    $line\n    fun f():\n        § $use\n§ new Test().$use\n§ Test.$use", expected)
 		}
-		assertErrors("interface:\n    fun f()", error(1, ErrorKind.UNSUPPORTED_LINE, "interface"))
 	}
 
 	@Test

@@ -259,7 +259,7 @@ class Compiler internal constructor(
 		val parentsFirst = resolveParents(scopes)
 		val declarations = parentsFirst.associateWith { ClassChecker(it).check() }
 		inferFieldTypes(declarations) { scope, declared -> Checker(FileScope(table, scope.script, scope.file), declared, host) }
-		for (scope in scopes) checkImplemented(scope)
+		for ((scope, declared) in declarations) ImplementationChecker(scope, declared).check()
 		val checkedFiles = scopes.map { check(it, declarations.getValue(it)) }
 		for (scope in parentsFirst) scope.file.indexFields()
 		val files = checkSizes(checkedFiles).associateBy { it.symbol }

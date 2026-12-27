@@ -256,7 +256,7 @@ internal class StatementParser(
 		}
 	}
 
-	/** `class` の行を、行末の `:` まで読み、修飾子を返す。 */
+	/** `class` か `interface` の行を、行末の `:` まで読み、修飾子を返す。 */
 	fun parseClassStart(): Set<Modifier> {
 		parseModifiers(unsupported = emptySet()) { true }
 		if (current is Token.End) throw missingBlockColon()
@@ -966,7 +966,7 @@ internal class StatementParser(
 			UNSUPPORTED_FUNCTION_MODIFIERS + Modifier.STATIC
 
 		/** フィールドに書ける修飾子のうち、まだ対応していないもの。 */
-		val UNSUPPORTED_FIELD_MODIFIERS = setOf(Modifier.STATIC, Modifier.OVERRIDE)
+		val UNSUPPORTED_FIELD_MODIFIERS = setOf(Modifier.STATIC)
 
 		/** クラスへキャストする値を始める記号。ほかの記号は、括弧で囲んだ変数の後にも続くことがある。 */
 		val CAST_VALUE_START = setOf("(", "~", "!", "#")

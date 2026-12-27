@@ -3,8 +3,8 @@
 
 package net.waclap.langmc.compiler
 
-/** ファイルに書かれた定義の種類。[NONE] は、クラスの定義の無いファイル。 */
-internal enum class ClassKind { CLASS, NONE }
+/** ファイルに書かれた定義の種類。[NONE] は、定義の無いファイル。 */
+internal enum class ClassKind { CLASS, INTERFACE, NONE }
 
 /**
  * 1 つのファイルが表すクラス。
@@ -12,7 +12,7 @@ internal enum class ClassKind { CLASS, NONE }
  * @property name パッケージから書いた名前。
  * @property access `private` なら、同じパッケージの中だけで使える。
  * @property isOpen 継承できるか。`abstract` でも true。
- * @property isAbstract `new` で作れないか。
+ * @property isAbstract 抽象クラスかインターフェースで、`new` で作れないか。
  * @property isUnreadable 構文エラーがあるか、内容が分からず、このファイルに書かれているメンバーがすべて分かるとは限らないか。
  */
 internal class ClassSymbol(
@@ -30,12 +30,23 @@ internal class ClassSymbol(
 	/** 親クラス。[resolveParents] が決める。書かれていないか、間違いがあって分からなければ null。 */
 	var parent: ClassSymbol? = null
 
-	/** 書かれている親クラスのうち、間違いがあって [parent] に入れられなかったものがあるか。 */
+	/** 直接実装するインターフェース。[resolveParents] が決め、書かれた順に並べる。 */
+	var interfaces = emptyList<ClassSymbol>()
+
+	/** `L` の行に書かれているもののうち、間違いがあって [parent] にも [interfaces] にも入れられなかったものがあるか。 */
 	var hasUnknownParent = false
 
-	/** このクラスから、親クラスを近い順に並べたもの。同じ名前のメンバーは、先のクラスのものを優先する。 */
-	val lineage: Sequence<ClassSymbol>
+	/** このクラスから、親クラスを近い順に並べたもの。 */
+	val superclasses: Sequence<ClassSymbol>
 		get() = generateSequence(this) { it.parent }
+
+	/** 親クラスが実装するものも含むインターフェース。 */
+	val allInterfaces: Sequence<ClassSymbol>
+		get() = superclasses.flatMap { it.interfaces }.distinct()
+
+	/** [superclasses] の後に、[allInterfaces] を並べたもの。同じ名前のメンバーは、先のものを優先する。 */
+	val lineage: Sequence<ClassSymbol>
+		get() = superclasses + allInterfaces
 
 	/** 継承したメンバーが、すべて分かるとは限らないか。 */
 	val hasUnknownInheritance: Boolean
@@ -63,7 +74,7 @@ internal class ClassSymbol(
 	/** クラスの中で定義された関数。間違いがあって呼び出し方が分からないものは null。 */
 	var functions = emptyMap<String, Function?>()
 
-	/** [other] か、その子クラスか。親クラスに分からないものがあれば、[other] かもしれないので true にする。 */
+	/** [other] か、その子クラスか、[other] を実装するクラスか。親クラスに分からないものがあれば、[other] かもしれないので true にする。 */
 	infix fun isChildOf(other: ClassSymbol): Boolean = hasUnknownInheritance || lineage.any { it === other }
 
 	/** 継承したものも含むフィールド [name]。ほかのファイルからは使えないものも返す。無ければ null。 */

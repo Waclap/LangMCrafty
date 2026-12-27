@@ -3,16 +3,79 @@
 
 package net.waclap.langmc.compiler
 
-/** [scope] の抽象クラスではないクラスに、上書きしていない抽象メソッドがあれば報告する。すべてのファイルの宣言を調べた後に呼び出す。 */
-internal fun checkImplemented(scope: FileScope) {
-	val definition = scope.script.script.classDeclaration ?: return
-	val file = scope.file
-	if (file.isAbstract || file.hasUnknownMembers) return
-	// 抽象クラスではない親クラスに不足しているものは、そのクラスで報告する。
-	val functions = file.lineage.drop(1).takeWhile { it.isAbstract }.flatMap { it.functions.values }.filterNotNull()
-	for (function in functions.distinctBy { it.name }) {
-		// 子クラスに近いクラスにも同じ名前の関数があれば、間違いもそのクラスで報告済み。
-		if (!function.isAbstract || function.access == Access.PRIVATE || function.name in file.functions) continue
-		scope.report(definition.line, ErrorKind.NOT_IMPLEMENTED, function.name, function.owner.name)
+/**
+ * [scope] のクラスに、抽象メソッドとインターフェースの実装がそろっていることを確かめる。
+ *
+ * すべてのファイルの宣言を調べ、フィールドの型を決めた後に使う。メソッドの上書きの間違いは、[ClassChecker] が調べる。
+ */
+internal class ImplementationChecker(private val scope: FileScope, private val declarations: Declarations) {
+	private val file = scope.file
+
+	fun check() {
+		val definition = scope.script.script.classDeclaration ?: return
+		if (file.kind != ClassKind.CLASS) return
+		// 名前の重複は報告済みなので、最初の宣言だけを調べる。
+		declarations.fields.distinctBy { it.symbol.name }.forEach(::checkProperty)
+		if (!file.isAbstract && !file.hasUnknownMembers) checkImplemented(definition.line)
 	}
+
+	/** [field] が、インターフェースのプロパティを正しく実装していることを確かめる。 */
+	private fun checkProperty(field: DeclaredField) {
+		val (declaration, symbol, getter) = field
+		val line = declaration.line
+		val name = symbol.name
+		val isOverride = Modifier.OVERRIDE in declaration.modifiers
+		// `override` の付いた `var` は、報告済み。
+		if (isOverride && !symbol.isReadOnly) return
+		// 親クラスのフィールドと同じ名前は、`override` を付けても使えないので、報告済み。
+		if (file.superclasses.drop(1).any { name in it.fields }) return
+		val originals = file.allInterfaces.mapNotNull { it.fields[name] }.toList()
+		val original = originals.firstOrNull()
+		if (original == null) {
+			if (isOverride && !file.hasUnknownInheritance) scope.report(line, ErrorKind.NOTHING_TO_OVERRIDE, name)
+			return
+		}
+		if (!isOverride) return scope.report(line, ErrorKind.MISSING_OVERRIDE, name, original.owner.name)
+		if (getter == null) return scope.report(line, ErrorKind.NOT_IMPLEMENTED, name, original.owner.name)
+		if (symbol.access != Access.PUBLIC) scope.report(line, ErrorKind.NARROWER_ACCESS, name, Access.PUBLIC.name.lowercase())
+		originals.find { it.type != symbol.type && it.type != Type.UNKNOWN && symbol.type != Type.UNKNOWN }
+			?.let { scope.report(line, ErrorKind.OVERRIDE_MISMATCH, name, it.owner.name, "$name: ${it.type.sourceName}") }
+	}
+
+	/** 実装していないものを、クラスの定義の [line] の行で報告する。 */
+	private fun checkImplemented(line: Int) {
+		val abstractParents = file.superclasses.drop(1).takeWhile { it.isAbstract }
+		// 抽象クラスではない親クラスに不足しているものは、そのクラスで報告する。
+		val checked = file.superclasses.drop(1).find { !it.isAbstract }?.allInterfaces?.toSet().orEmpty()
+		val interfaces = file.allInterfaces.filter { it !in checked }
+		val functions = (abstractParents + interfaces).flatMap { it.functions.values }.filterNotNull()
+			.filter { it.isAbstract && it.access != Access.PRIVATE && !isImplemented(it) }.map { it.name to it.owner }
+		val properties = interfaces.flatMap { it.fields.values }.filterNot(::isImplemented).map { it.name to it.owner }
+		for ((name, owner) in functions.distinctBy { it.first } + properties.distinctBy { it.first }) {
+			scope.report(line, ErrorKind.NOT_IMPLEMENTED, name, owner.name)
+		}
+	}
+
+	/** [original] の実装があるか。このクラスか親クラスの定義に間違いがあって、報告済みの場合も true。 */
+	private fun isImplemented(original: Function): Boolean {
+		val name = original.name
+		// 上書きか実装に間違いがあれば、そのクラスで報告済み。
+		val isChecked = file.superclasses.filter { name in it.functions && original.owner in it.lineage.drop(1) }
+			.any { it == file || it.functions[name]?.isAbstract != true }
+		if (isChecked) return true
+		val owner = file.findFunctionOwner(name) ?: return false
+		val function = owner.functions[name] ?: return true
+		return !function.isAbstract && function implements original
+	}
+
+	private fun isImplemented(original: FieldSymbol): Boolean {
+		val field = file.superclasses.mapNotNull { it.fields[original.name] }
+			.find { it.owner == file || it.access != Access.PRIVATE } ?: return false
+		if (field.owner == file || original.owner in field.owner.lineage) return true
+		if (field.type == Type.UNKNOWN || original.type == Type.UNKNOWN) return true
+		return field.getter != null && field.access == Access.PUBLIC && field.type == original.type
+	}
+
+	/** 親クラスから継承した関数を、インターフェースの [original] の実装に使えるか。 */
+	private infix fun Function.implements(original: Function): Boolean = access == Access.PUBLIC && this matches original
 }
