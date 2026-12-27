@@ -3,8 +3,20 @@
 
 package net.waclap.langmc.compiler
 
-/** 1 つのファイル。[statements] は、トップレベルのコード。 */
-internal class Script(val statements: List<Statement>, val functions: List<FunctionDeclaration>)
+/**
+ * 1 つのファイル。[statements] は、トップレベルのコード。
+ *
+ * [packageDeclaration] は、書かれていなければ null。[parameters] は `args` の引数で、`args` が無いか、間違いがあれば空。
+ */
+internal class Script(
+	val packageDeclaration: PackageDeclaration?,
+	val parameters: List<Parameter>,
+	val statements: List<Statement>,
+	val functions: List<FunctionDeclaration>,
+)
+
+/** ファイルの `package`。[name] は、間違いがあって読み取れなければ null。 */
+internal class PackageDeclaration(val line: Int, val name: String?)
 
 /** `fun` で定義した関数。[hasSyntaxError] なら、[body] に書かれていた `return` が、構文木に残っているとは限らない。 */
 internal class FunctionDeclaration(
@@ -27,7 +39,7 @@ internal class FunctionHeader(
 	val otherNames: List<String> = emptyList(),
 )
 
-/** 関数の引数。[default] は、デフォルト値が無ければ null。間違いがあって型を読み取れなければ、[type] は [Type.UNKNOWN]。 */
+/** 関数か `args` の引数。[default] は、デフォルト値が無ければ null。間違いがあって型を読み取れなければ、[type] は [Type.UNKNOWN]。 */
 internal class Parameter(val line: Int, val name: String, val type: Type, val default: Expression?)
 
 /** 呼び出しに書かれた引数。[name] は、名前の指定が無ければ null。[line] は、引数の最初の行。 */
@@ -237,3 +249,15 @@ internal enum class BinaryOperator(val symbol: String, val rank: Int) {
 /** 標準関数の名前。同じ名前の関数は定義できない。 */
 internal val STANDARD_FUNCTIONS =
 	setOf("run", "runOrThrow", "test", "print", "max", "min", "floorDiv", "floorMod", "format")
+
+/** 変数と関数の名前に使えない語。 */
+internal val INVALID_NAMES = setOf(
+	"_", "if", "else", "elif", "when", "case", "while", "for", "continue", "break", "return", "try", "catch",
+	"finally", "throw", "pass", "package", "import", "const", "val", "var", "fun", "class", "struct", "enum",
+	"interface", "constructor", "new", "this", "super", "instance", "is", "in", "true", "false", "null", "bool",
+	"char", "byte", "short", "int", "long", "float", "double", "string",
+)
+
+/** [name] を、変数や関数の名前に使えるか。 */
+internal fun isValidName(name: String): Boolean =
+	name.isNotEmpty() && name.all { it.isNameChar } && !name.first().isDigit() && name !in INVALID_NAMES

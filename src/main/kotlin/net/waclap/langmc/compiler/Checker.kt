@@ -41,21 +41,61 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	/** 今の行を囲むループ。内側のものほど後に並ぶ。 */
 	private val loops = mutableListOf<Loop>()
 
-	/** 最初の要素は、トップレベルのコードを持つ `main()`。 */
+	/** 最初の要素は、トップレベルのコードを持つ `main`。 */
 	fun check(script: Script): List<CheckedFunction> {
+		checkPackage(script.packageDeclaration)
 		for (declaration in script.functions) addFunction(declaration)
 
+		val header = FunctionHeader("main", script.parameters, listOf(Type.INT))
+		checkDefaultOrder(header)
+		val function = createFunction(header)
+		parameters = addParameters(header)
 		val statements = script.statements.mapNotNull { checkStatement(it) }
 		AssignmentChecker(::report).checkBlock(statements)
-		val main = CheckedFunction(1, Function("main", emptyList(), emptyList()), emptyList(), statements, locals)
+		// 最後まで進んだときは、値の無い `return` と同じ値を返す。
+		val main = CheckedFunction(1, function, parameters, statements + returnDefault(1), locals)
 
 		// トップレベルの定数は、宣言の位置によらず、すべての関数で使える。
 		topLevelVariables = variables
 		val topLevelConstants = constants
-		return listOf(main) + script.functions.flatMap { declaration ->
+		variables = mutableMapOf()
+		return listOf(main) + createShortMains(header, function) + checkDefaults(header, function) + script.functions.flatMap { declaration ->
 			variables = mutableMapOf()
 			constants = topLevelConstants.toMutableMap()
 			checkFunction(declaration)
+		}
+	}
+
+	/** スクリプト名が名前の規則に合い、[declaration] がフォルダの構成と一致することを確かめる。 */
+	private fun checkPackage(declaration: PackageDeclaration?) {
+		val names = source.className.split('.')
+		for (name in names) {
+			if (!isValidName(name)) report(1, ErrorKind.INVALID_SCRIPT_NAME, name)
+		}
+		val folders = names.dropLast(1)
+		val expected = folders.joinToString(".")
+		when {
+			folders.isEmpty() -> if (declaration != null) report(declaration.line, ErrorKind.UNEXPECTED_PACKAGE)
+			// フォルダの名前を直すと、正しい `package` も変わる。
+			!folders.all(::isValidName) -> {}
+			declaration == null -> report(1, ErrorKind.MISSING_PACKAGE, expected)
+			declaration.name != null && declaration.name != expected ->
+				report(declaration.line, ErrorKind.PACKAGE_MISMATCH, expected)
+		}
+	}
+
+	/** [header] の引数を後ろから省略できる数ごとに、残りをデフォルト値にして [main] を呼ぶ、短い引数の `main` を作る。 */
+	private fun createShortMains(header: FunctionHeader, main: Function): List<CheckedFunction> {
+		val optionalCount = header.parameters.takeLastWhile { it.default != null }.size
+		return (1..optionalCount).map { omittedCount ->
+			val locals = Locals()
+			val variables = header.parameters.dropLast(omittedCount).map { locals.add(it.type, isReadOnly = true) }
+			val defaults = main.parameters.takeLast(omittedCount).mapNotNull { it.default }
+			val arguments = variables.map { CheckedExpression.Variable(1, it) } +
+				defaults.map { CheckedExpression.Call(1, it, emptyList()) }
+			val call = CheckedStatement.Return(1, listOf(CheckedExpression.Call(1, main, arguments)))
+			val function = Function("main", main.parameters.dropLast(omittedCount), main.returnTypes)
+			CheckedFunction(1, function, variables, listOf(call), locals)
 		}
 	}
 
@@ -71,13 +111,19 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		} else if (isDuplicate) {
 			report(declaration.line, ErrorKind.DUPLICATE_FUNCTION, name)
 		}
-		val required = header.parameters.dropWhile { it.default == null }.find { it.default == null }
-		if (required != null) report(required.line, ErrorKind.MISSING_DEFAULT_VALUE, required.name)
+		val isOrdered = checkDefaultOrder(header)
 		val hasDuplicateParameter = header.parameters.distinctBy { it.name }.size < header.parameters.size
 		// どの定義や引数のつもりか分からないときは、呼び出しの間違いを報告しない。
 		val isUnknown = isReserved || isDuplicate || Type.UNKNOWN in header.returnTypes ||
-			required != null || hasDuplicateParameter
+			!isOrdered || hasDuplicateParameter
 		functions[name] = if (isUnknown) null else createFunction(header)
+	}
+
+	/** デフォルト値の無い引数が、デフォルト値のある引数より後にあれば、報告して false を返す。 */
+	private fun checkDefaultOrder(header: FunctionHeader): Boolean {
+		val required = header.parameters.dropWhile { it.default == null }.find { it.default == null } ?: return true
+		report(required.line, ErrorKind.MISSING_DEFAULT_VALUE, required.name)
+		return false
 	}
 
 	private fun createFunction(header: FunctionHeader): Function {
@@ -98,14 +144,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		val defaults = checkDefaults(header, checked)
 		function = checked
 		locals = Locals()
-		parameters = header.parameters.map { parameter ->
-			val isDuplicate = parameter.name in variables || parameter.name in constants
-			if (isDuplicate) report(parameter.line, ErrorKind.DUPLICATE_VARIABLE, parameter.name)
-			constants -= parameter.name
-			val variable = locals.add(if (isDuplicate) Type.UNKNOWN else parameter.type, isReadOnly = true)
-			variables[parameter.name] = variable
-			variable
-		}
+		parameters = addParameters(header)
 		val statements = checkBlock(declaration.body)
 		val assignmentChecker = AssignmentChecker(::report)
 		assignmentChecker.checkBlock(statements)
@@ -114,6 +153,16 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 			report(declaration.line, ErrorKind.MISSING_RETURN, name)
 		}
 		return defaults + CheckedFunction(declaration.line, checked, parameters, statements, locals)
+	}
+
+	/** [header] の引数を、読み取り専用の変数として使えるようにする。 */
+	private fun addParameters(header: FunctionHeader): List<LocalVariable> = header.parameters.map { parameter ->
+		val isDuplicate = parameter.name in variables || parameter.name in constants
+		if (isDuplicate) report(parameter.line, ErrorKind.DUPLICATE_VARIABLE, parameter.name)
+		constants -= parameter.name
+		val variable = locals.add(if (isDuplicate) Type.UNKNOWN else parameter.type, isReadOnly = true)
+		variables[parameter.name] = variable
+		variable
 	}
 
 	/**
@@ -200,14 +249,16 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 
 	private fun checkReturn(statement: Statement.Return): CheckedStatement {
 		val line = statement.line
+		val expressions = statement.values
 		val function = function
 		if (function == null) {
-			report(line, ErrorKind.UNSUPPORTED_LINE, "return")
-			return CheckedStatement.Return(line, emptyList())
+			val value = expressions.firstOrNull() ?: return returnDefault(line)
+			if (expressions.size == 1) return CheckedStatement.Return(line, listOf(checkValue(value, Type.INT)))
+			report(line, ErrorKind.TOO_MANY_SCRIPT_RESULTS, "${expressions.size}")
+			return CheckedStatement.Return(line, expressions.map { checkValue(it, Type.UNKNOWN) })
 		}
 
 		val types = function.returnTypes
-		val expressions = statement.values
 		if (Type.UNKNOWN in types) return CheckedStatement.Return(line, expressions.map { checkValue(it, Type.UNKNOWN) })
 		if (expressions.size == types.size) {
 			return CheckedStatement.Return(line, expressions.zip(types) { value, type -> checkValue(value, type) })
@@ -226,17 +277,24 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		return CheckedStatement.Return(line, values)
 	}
 
+	/** 値の無い、トップレベルの `return`。 */
+	private fun returnDefault(line: Int) =
+		CheckedStatement.Return(line, listOf(CheckedExpression.Constant(line, Type.INT, DEFAULT_RESULT)))
+
 	private fun checkCommand(statement: Statement.Command): CheckedStatement {
 		val line = statement.line
 		val command = foldConstants(checkExpression(statement.command))
 		if (command is CheckedExpression.Constant) {
-			host.findCommandError(toText(command.value))?.let { report(line, ErrorKind.INVALID_COMMAND, it) }
+			val text = toText(command.value)
+			if (text.substringBefore(' ') !in source.externalCommands) {
+				host.findCommandError(text)?.let { report(line, ErrorKind.INVALID_COMMAND, it) }
+			}
 		} else if (command is CheckedExpression.Template) {
 			val leading = command.parts.takeWhile { it is CheckedExpression.Constant }
 			val start = leading.filterIsInstance<CheckedExpression.Constant>().joinToString("") { toText(it.value) }
 			val head = start.substringBefore(' ')
 			// 直後に値が埋め込まれていれば、語の一部しか分からない。コマンドの名前に使わない文字があるときだけ調べる。
-			val isChecked = head.length < start.length || !COMMAND_NAME.matches(head)
+			val isChecked = head !in source.externalCommands && (head.length < start.length || !COMMAND_NAME.matches(head))
 			if (isChecked && !host.commandExists(head)) report(line, ErrorKind.UNKNOWN_COMMAND, head)
 		}
 		return CheckedStatement.Command(line, command, locals.commandText)
@@ -1103,6 +1161,9 @@ private fun toDecimalNotation(text: String): String {
 	}
 	return "${sign}0x${hexDigits}p${unsigned.substringAfter('p', "0")}"
 }
+
+/** 値を返さずに終わったスクリプトの戻り値。 */
+private const val DEFAULT_RESULT = 1
 
 /** 行頭の語が、これに一致する文字だけなら、直後に埋め込んだ値と合わせて 1 つのコマンドの名前になりうる。 */
 private val COMMAND_NAME = Regex("[A-Za-z0-9_.:-]*")

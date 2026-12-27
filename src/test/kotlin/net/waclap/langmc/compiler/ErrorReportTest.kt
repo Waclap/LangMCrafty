@@ -237,11 +237,11 @@ class ErrorReportTest {
 			SourceFile("First", "a/first.lmc", "\$ 1 / 0"),
 			SourceFile("Second", "second.lmc", "\n\n\$ 2 ** -1"),
 		)
-		for (source in sources) assertEquals(CompileResult.Success, kit.compiler.compile(source))
+		for (source in sources) assertEquals(CompileResult.Success, kit.compile(source))
 		kit.vm.confirm()
 
 		val errors = sources.map { source ->
-			kit.compiler.describe(assertFailsWith<McvmRuntimeException> { kit.vm.invokeStatic(source.className, "main()") })
+			kit.compiler.describe(assertFailsWith<McvmRuntimeException> { kit.vm.invokeStatic(source.className, "main()I") })
 		}
 
 		val expected = listOf(
@@ -696,8 +696,7 @@ class ErrorReportTest {
 				val name = "$int, $long, $string: $source"
 				val kit = ScriptTestKit(vm = Mcvm.create(intStackSize = int, longStackSize = long, stringStackSize = string))
 				if (short < 0) {
-					assertEquals(CompileResult.Success, kit.compiler.compile(SourceFile(ScriptTestKit.CLASS_NAME, "Test.lmc", source.withDollars())), name)
-					kit.vm.confirm()
+					kit.load(source.withDollars())
 					kit.run()
 				} else {
 					assertEquals(setOf(true), compileErrors(kit, source).map { it.kind.name.endsWith("_TOO_LARGE") }.toSet(), name)
@@ -774,7 +773,7 @@ class ErrorReportTest {
 	private fun assertNoException(source: String) {
 		val kit = ScriptTestKit()
 		val result = try {
-			kit.compiler.compile(SourceFile(ScriptTestKit.CLASS_NAME, "Test.lmc", source))
+			kit.compile(source)
 		} catch (e: Throwable) {
 			throw AssertionError("コンパイルが例外を投げた:\n$source", e)
 		}
@@ -819,6 +818,7 @@ class ErrorReportTest {
 		/** 対応している構文を一通り含み、間違いの無いソース。 */
 		val EVERY_SYNTAX = """
 			# コメント
+			args: (id: string, size: int = 1 + 2) // 引数
 			const NAME = "a§{1 + 2}" /* b
 			*/ + "\u0041\n"
 			val text = ${QUOTES}

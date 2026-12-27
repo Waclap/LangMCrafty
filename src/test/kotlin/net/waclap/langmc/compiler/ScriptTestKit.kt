@@ -14,6 +14,8 @@ import net.waclap.mcvm.interpreter.McvmCommandException
 import net.waclap.mcvm.interpreter.McvmCommandExecutor
 import net.waclap.mcvm.interpreter.McvmRuntimeException
 import net.waclap.mcvm.interpreter.throwException
+import net.waclap.mcvm.memory.pushDouble
+import net.waclap.mcvm.memory.pushFloat
 
 /** 実行時の警告。 */
 data class Warning(val path: String, val line: Int, val message: String)
@@ -99,27 +101,45 @@ class ScriptTestKit(
 	)
 
 	/** [source] をコンパイルし、[run] で実行できる状態にする。 */
-	fun load(source: String) {
-		assertEquals(CompileResult.Success, compile(source))
+	fun load(source: String, externalCommands: Set<String> = emptySet()) {
+		assertEquals(CompileResult.Success, compile(source, externalCommands), source.take(1000))
 		vm.confirm()
 	}
 
-	fun run() = vm.invokeStatic(CLASS_NAME, "main()")
+	/** `args` に [arguments] を渡して実行し、戻り値を返す。 */
+	fun run(vararg arguments: Any): Int {
+		val types = arguments.map { argument ->
+			when (argument) {
+				is String -> Type.STRING.also { vm.pushString(argument) }
+				is Int -> Type.INT.also { vm.pushInt(argument) }
+				is Long -> Type.LONG.also { vm.pushLong(argument) }
+				is Float -> Type.FLOAT.also { vm.pushFloat(argument) }
+				is Double -> Type.DOUBLE.also { vm.pushDouble(argument) }
+				is Boolean -> Type.BOOL.also { vm.pushInt(if (argument) 1 else 0) }
+				else -> error("Unknown argument: $argument")
+			}
+		}
+		vm.invokeStatic(CLASS_NAME, "main(${types.joinToString(";") { it.signature }})I")
+		return vm.popInt()
+	}
 
 	/** 実行が例外で止まることを確かめ、その例外を返す。 */
-	fun runError(): ScriptError = compiler.describe(assertFailsWith<McvmRuntimeException> { run() })
+	fun runError(vararg arguments: Any): ScriptError =
+		compiler.describe(assertFailsWith<McvmRuntimeException> { run(*arguments) })
 
 	/** [source] のコンパイルが失敗し、すべての言語の文言がエラーの値を過不足なく使うことを確かめ、エラーを返す。 */
-	fun compileErrors(source: String): List<CompileError> =
-		assertIs<CompileResult.Failure>(compile(source)).errors.onEach { error ->
+	fun compileErrors(source: String, className: String = CLASS_NAME): List<CompileError> =
+		assertIs<CompileResult.Failure>(compile(SourceFile(className, "Test.lmc", source))).errors.onEach { error ->
 			for ((file, texts) in languages) {
 				val text = texts.getValue(error.kind.translationKey)
 				assertEquals((1..error.args.size).toSet(), placeholderNumbers(text), "$file の ${error.kind}")
 			}
 		}
 
-	private fun compile(source: String): CompileResult =
-		compiler.compile(SourceFile(CLASS_NAME, "Test.lmc", source))
+	fun compile(source: String, externalCommands: Set<String> = emptySet()): CompileResult =
+		compile(SourceFile(CLASS_NAME, "Test.lmc", source, externalCommands))
+
+	fun compile(source: SourceFile): CompileResult = compiler.compile(compiler.parse(source))
 
 	companion object {
 		const val CLASS_NAME = "Test"

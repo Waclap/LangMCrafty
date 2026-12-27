@@ -22,7 +22,21 @@ internal class Parser(private val source: SourceFile) {
 	/** 読み終えた関数。ブロックの中で定義されたものも含む。 */
 	private val functions = mutableListOf<FunctionDeclaration>()
 
-	fun parse(): Script = Script(parseBlock(owner = null), functions)
+	private var packageDeclaration: PackageDeclaration? = null
+
+	/** `args` の引数。 */
+	private var parameters = emptyList<Parameter>()
+
+	/** これまでに読んだ `package` と `args`。 */
+	private val readHeaders = mutableSetOf<String>()
+
+	/** `package` と `args` のうち、次の行に書けるもの。 */
+	private var allowedHeaders = setOf("package", "args")
+
+	fun parse(): Script {
+		val statements = parseBlock(owner = null)
+		return Script(packageDeclaration, parameters, statements, functions)
+	}
 
 	/** [owner] のブロックの中身を読む。[owner] が null なら、ファイルの最後まで読む。 */
 	private fun parseBlock(owner: SourceLine?): List<Statement> {
@@ -31,6 +45,9 @@ internal class Parser(private val source: SourceFile) {
 		var isIfOpen = false
 		readBlock(owner) { line, isAligned ->
 			val errorCount = errors.size
+			val isAllowed = line.head in allowedHeaders
+			// `import` には対応していないが、`args` より前に書くもの。
+			allowedHeaders = if (line.head == "package" || line.head == "import") allowedHeaders - "package" else emptySet()
 			// インデントがずれた行では、対応する `if` や `when` が無い原因もずれにあるとみなす。
 			val isBranch = line.head in BRANCH_HEADS && isAligned
 			val isOrphan = isBranch && !isIfOpen
@@ -42,6 +59,11 @@ internal class Parser(private val source: SourceFile) {
 					functions += parseFunction(line, isTopLevel = owner == null)
 					null
 				}
+				line.head == "package" -> {
+					parsePackage(line, isAllowed)
+					null
+				}
+				line.head == "args" -> parseArgs(line, isAllowed)
 				line.head == "case" && !isAligned -> {
 					skipStatement(line)
 					null
@@ -107,6 +129,48 @@ internal class Parser(private val source: SourceFile) {
 		line.head == "while" -> parseWhile(line)
 		line.isCode -> parseCode(line)
 		else -> parseCommand(line, line.indent.length)
+	}
+
+	/** `package` か `args` の [line] が、2 回目か、[isAllowed] ではない位置にあれば報告する。 */
+	private fun checkHeaderPosition(line: SourceLine, isAllowed: Boolean) {
+		if (!readHeaders.add(line.head)) {
+			report(line.number, ErrorKind.DUPLICATE_HEADER, line.head)
+		} else if (!isAllowed) {
+			report(line.number, ErrorKind.MISPLACED_HEADER, line.head)
+		}
+	}
+
+	private fun parsePackage(line: SourceLine, isAllowed: Boolean) {
+		checkHeaderPosition(line, isAllowed)
+		val lexer = createLexer(line)
+		val parser = StatementParser(lexer.tokenize(), depth)
+		val name = parseHeader(line, lexer, parser) { parsePackageName() }
+		if (packageDeclaration == null) packageDeclaration = PackageDeclaration(line.number, name)
+	}
+
+	/** `args` の行を読む。間違いがあれば、引数の名前を使う後の行でエラーを追加しないための宣言を返す。 */
+	private fun parseArgs(line: SourceLine, isAllowed: Boolean): Statement? {
+		val errorCount = errors.size
+		checkHeaderPosition(line, isAllowed)
+		val lexer = createLexer(line)
+		val parser = StatementParser(lexer.tokenize(), depth)
+		val declared = parseHeader(line, lexer, parser) { parseArgs() }
+		parser.typeErrors.forEach(::report)
+		if (declared == null || errors.size > errorCount) {
+			return Statement.InvalidDeclare(line.number, parser.readableHeader(line.number).parameters.map { it.name })
+		}
+		parameters = declared
+		return null
+	}
+
+	/** ブロックの無い [line] を、[parse] で行の終わりまで読む。間違いがあれば、報告して null を返す。 */
+	private fun <T> parseHeader(line: SourceLine, lexer: Lexer, parser: StatementParser, parse: StatementParser.() -> T): T? = try {
+		checkErrors(lexer)
+		parser.parse().also { parser.expectEnd() }
+	} catch (e: SyntaxException) {
+		report(e)
+		skipBlock(line)
+		null
 	}
 
 	/** `fun` と、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。 */
@@ -416,14 +480,6 @@ private fun checkName(name: Token.Name) {
 	if (name.text in INVALID_NAMES) throw SyntaxException(name.line, ErrorKind.INVALID_NAME, name.text)
 }
 
-/** 変数と関数の名前に使えない語。 */
-private val INVALID_NAMES = setOf(
-	"_", "if", "else", "elif", "when", "case", "while", "for", "continue", "break", "return", "try", "catch",
-	"finally", "throw", "pass", "package", "import", "const", "val", "var", "fun", "class", "struct", "enum",
-	"interface", "constructor", "new", "this", "super", "instance", "is", "in", "true", "false", "null", "bool",
-	"char", "byte", "short", "int", "long", "float", "double", "string",
-)
-
 /**
  * 1 つの文か式を構文木にする。[tokens] は、文では行頭の語より後の部分。間違いは [SyntaxException] で伝える。
  *
@@ -448,6 +504,9 @@ private class StatementParser(
 	private var isInList = false
 	private val current: Token
 		get() = tokens[index]
+
+	/** 使えない型を書いた、`args` の引数の間違い。 */
+	val typeErrors = mutableListOf<SyntaxException>()
 
 	fun parseStatement(line: SourceLine): Statement {
 		val declaration = DeclarationKind.of(line.head)
@@ -476,6 +535,43 @@ private class StatementParser(
 		}
 		expectEnd()
 		return statement
+	}
+
+	/** `package` の後の、`.` で区切った名前。フォルダ名と比べるので、名前に使えない語も読む。 */
+	fun parsePackageName(): String {
+		val names = mutableListOf<String>()
+		do {
+			val name = current
+			if (name !is Token.Name) fail(emptySet())
+			names += name.text
+			index++
+		} while (accept("."))
+		return names.joinToString(".")
+	}
+
+	/** `args` の行を、`:` から読む。 */
+	fun parseArgs(): List<Parameter> {
+		expect(":")
+		expect("(")
+		return parseParameters { parseArgsType() }
+	}
+
+	/** `args` の引数の型を読む。使えない型は [typeErrors] に加え、残りの引数を続けて読めるようにする。 */
+	private fun parseArgsType(): Type {
+		val start = index
+		val name = current
+		val type = Type.named(name.text)
+		if (type == null && (name !is Token.Name || name.text in INVALID_NAMES)) return parseType()
+
+		index++
+		typeArgumentsEnd(index)?.let { index = it }
+		while (current.text in UNSUPPORTED_TYPE_SUFFIXES) {
+			if (accept("[")) expect("]") else index++
+		}
+		if (type in ARGS_TYPES && index == start + 1) return type ?: Type.UNKNOWN
+		val text = tokens.subList(start, index).joinToString("") { it.text }
+		typeErrors += SyntaxException(name.line, ErrorKind.UNSUPPORTED_ARGS_TYPE, text)
+		return Type.UNKNOWN
 	}
 
 	/** 行頭の語に付けた `@` の後の名前。`@` の前後に間違いがあっても読み取り、`@a@b` のように続いていれば、すべて返す。 */
@@ -604,13 +700,7 @@ private class StatementParser(
 		index++
 		checkName(name)
 		expect("(")
-		val parameters = mutableListOf<Parameter>()
-		if (!accept(")")) {
-			do parameters += parseParameter() while (accept(","))
-			if (!accept(")")) {
-				if (parameters.last().default == null) fail(UNSUPPORTED_TYPE_SUFFIXES) else fail()
-			}
-		}
+		val parameters = parseParameters { parseType() }
 		val returnTypes = mutableListOf<Type>()
 		if (accept("->")) {
 			do returnTypes += parseType() while (accept(","))
@@ -620,7 +710,19 @@ private class StatementParser(
 		return FunctionHeader(name.text, parameters, returnTypes)
 	}
 
-	private fun parseParameter(): Parameter {
+	/** 引数を、`(` の次から `)` まで読む。型は [parseType] で読む。 */
+	private fun parseParameters(parseType: () -> Type): List<Parameter> {
+		if (accept(")")) return emptyList()
+
+		val parameters = mutableListOf<Parameter>()
+		do parameters += parseParameter(parseType) while (accept(","))
+		if (!accept(")")) {
+			if (parameters.last().default == null) fail(UNSUPPORTED_TYPE_SUFFIXES) else fail()
+		}
+		return parameters
+	}
+
+	private fun parseParameter(parseType: () -> Type): Parameter {
 		val name = current
 		// `[` は、前置詞付き引数の始まり。
 		if (name !is Token.Name) fail(setOf("["))
@@ -631,7 +733,7 @@ private class StatementParser(
 		return Parameter(name.line, name.text, type, if (accept("=")) parseExpression() else null)
 	}
 
-	/** 間違いのある `fun` の行 [line] から、読み取れる名前だけを集める。 */
+	/** 間違いのある `fun` か `args` の行 [line] から、読み取れる名前だけを集める。 */
 	fun readableHeader(line: Int): FunctionHeader {
 		// 括弧が閉じられていなければ、後の行はこの文の一部ではない。
 		var depth = 0
@@ -1098,6 +1200,9 @@ private class StatementParser(
 		throw SyntaxException(token.line, ErrorKind.UNSUPPORTED_SYNTAX, token.text)
 
 	private companion object {
+		/** `args` の引数に使える型。 */
+		val ARGS_TYPES = setOf(Type.STRING, Type.INT, Type.LONG, Type.FLOAT, Type.DOUBLE, Type.BOOL)
+
 		/** 二項演算子より強く結び付く。 */
 		const val OPERAND_RANK = 0
 		const val CAST_RANK = 4

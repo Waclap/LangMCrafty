@@ -4,7 +4,7 @@
 package net.waclap.langmc.compiler
 
 /** 式の型。[signature] は、VM のシグネチャでの表記。 */
-internal enum class Type(val signature: String) {
+enum class Type(val signature: String) {
 	BOOL("Z"),
 	CHAR("C"),
 	BYTE("B"),
@@ -49,6 +49,6 @@ internal enum class Type(val signature: String) {
 
 	companion object {
 		/** ソースに [name] と書く型。無ければ null。 */
-		fun named(name: String): Type? = entries.find { it.sourceName == name && it.signature.isNotEmpty() }
+		internal fun named(name: String): Type? = entries.find { it.sourceName == name && it.signature.isNotEmpty() }
 	}
 }

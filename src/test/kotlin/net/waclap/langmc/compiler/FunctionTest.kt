@@ -1018,13 +1018,6 @@ class FunctionTest {
 	)
 
 	@Test
-	fun `トップレベルの return を、対応していないことを示すエラーにする`() = assertErrors(
-		"val x: int\nif true:\n    return\nelse:\n    § x = 1\nsay §x\nreturn 1",
-		error(3, ErrorKind.UNSUPPORTED_LINE, "return"),
-		error(7, ErrorKind.UNSUPPORTED_LINE, "return"),
-	)
-
-	@Test
 	fun `まだ対応していない関数の書き方を、呼び出しや中身にエラーを追加せずに報告する`() {
 		val headers = mapOf(
 			"fun f() -> int, Player:" to "Player",

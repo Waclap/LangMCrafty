@@ -12,8 +12,30 @@ import net.waclap.mcvm.model.McvmFunction
  *
  * @property className VM に登録するクラス名。
  * @property path エラーの表示に使うパス。
+ * @property externalCommands コンパイル時に調べないコマンドの名前。
  */
-class SourceFile(val className: String, val path: String, val text: String)
+class SourceFile(
+	val className: String,
+	val path: String,
+	val text: String,
+	val externalCommands: Set<String> = emptySet(),
+)
+
+/** 構文解析を終えたファイル。[errors] は、構文エラー。 */
+class ParsedScript internal constructor(
+	val source: SourceFile,
+	internal val script: Script,
+	internal val errors: List<CompileError>,
+) {
+	/** `args` の引数。`args` が無いか、読み取れなければ空。 */
+	val parameters: List<ScriptParameter> = script.parameters.map { ScriptParameter(it.name, it.type, it.default != null) }
+
+	val hasErrors: Boolean
+		get() = errors.isNotEmpty()
+}
+
+/** スクリプトを実行するときに値を渡す引数。 */
+class ScriptParameter(val name: String, val type: Type, val hasDefault: Boolean)
 
 /**
  * コンパイルと実行に必要で、Minecraft が無いとできない処理。
@@ -104,7 +126,15 @@ enum class ErrorKind {
 	INVALID_COMMAND,
 	UNKNOWN_COMMAND,
 	FUNCTION_TOO_LARGE,
-	TOP_LEVEL_TOO_LARGE;
+	TOP_LEVEL_TOO_LARGE,
+	TOO_MANY_SCRIPT_RESULTS,
+	INVALID_SCRIPT_NAME,
+	PACKAGE_MISMATCH,
+	UNEXPECTED_PACKAGE,
+	MISSING_PACKAGE,
+	MISPLACED_HEADER,
+	DUPLICATE_HEADER,
+	UNSUPPORTED_ARGS_TYPE;
 
 	val translationKey: String = "langmc.error.${name.lowercase()}"
 }
@@ -135,23 +165,32 @@ class Compiler(private val vm: Mcvm, private val host: CompilerHost) {
 		registerRuntime(vm, host)
 	}
 
-	/**
-	 * [source] を、トップレベルのコードを `main()` に持つクラスとして登録する。
-	 *
-	 * ソースに間違いがあるときは、何も登録しない。
-	 */
-	fun compile(source: SourceFile): CompileResult {
+	/** [source] を構文木にする。VM は変更しない。 */
+	fun parse(source: SourceFile): ParsedScript {
 		val parser = Parser(source)
-		val script = parser.parse()
+		return ParsedScript(source, parser.parse(), parser.errors)
+	}
+
+	/**
+	 * [script] を、トップレベルのコードを `main(<args の型>)I` に持つクラスとして登録する。
+	 *
+	 * デフォルト値のある引数があれば、後ろから省略できる数ごとに、短い引数の `main` も登録する。
+	 * ソースに間違いがあるときは、何も登録せず、構文エラーも含めて返す。
+	 */
+	fun compile(script: ParsedScript): CompileResult {
+		val source = script.source
 		val checker = Checker(source, host)
-		val functions = checker.check(script)
+		val functions = checker.check(script.script)
 		// 1 つの行の複数の場所で同じ間違いが見つかったときは、1 件にまとめる。
-		val errors = (parser.errors + checker.errors).distinct().sortedBy { it.line }
+		val errors = (script.errors + checker.errors).distinct().sortedBy { it.line }
 		if (errors.isNotEmpty()) return CompileResult.Failure(errors)
 
 		// デフォルト値を計算する関数の名前は、`関数名:引数名`。これだけが大きすぎるときも、元の関数の行のエラーにする。
 		val largeNames = findTooLarge(vm.config, source, functions).map { it.function.name.substringBefore(':') }.toSet()
-		val sizeErrors = functions.filter { it.function.name in largeNames }.map { sizeError(source, it) }
+		// 省略できる引数の数ごとの `main` も、1 件にまとめる。
+		val sizeErrors = functions.filter { it.function.name in largeNames }
+			.distinctBy { it.function.name }
+			.map { sizeError(source, it) }
 		if (sizeErrors.isNotEmpty()) return CompileResult.Failure(sizeErrors.sortedBy { it.line })
 
 		lineTables += generate(vm, source, functions)

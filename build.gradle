@@ -16,6 +16,10 @@ dependencies {
 	testRuntimeOnly "org.junit.platform:junit-platform-launcher"
 }
 
+loom {
+	accessWidenerPath = file("src/main/resources/langmc.classtweaker")
+}
+
 processResources {
 	def version = project.version
 	inputs.property "version", version
