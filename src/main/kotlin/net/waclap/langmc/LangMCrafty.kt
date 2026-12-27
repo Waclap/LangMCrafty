@@ -24,5 +24,6 @@ object LangMCrafty : ModInitializer {
 	private fun load(server: MinecraftServer) {
 		val loaded = loadScripts(server)
 		for (error in loaded.errors) logger.error(languages.translate(error))
+		loaded.runLoad(server.createCommandSourceStack())
 	}
 }

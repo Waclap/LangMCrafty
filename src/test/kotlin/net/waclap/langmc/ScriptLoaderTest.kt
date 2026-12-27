@@ -144,7 +144,7 @@ class ScriptLoaderTest {
 	/** 読み込み、エラーの文言がすべての言語にあることを確かめる。 */
 	private fun load(vararg projects: Project): LoadedScripts {
 		val vm = Mcvm.create()
-		return compileProjects(projects.toList(), vm, host).also { loaded ->
+		return compileProjects(projects.toList(), vm, host, RepeatFilter { 0 }) {}.also { loaded ->
 			assertTrue(vm.isConfirmed)
 			for (error in loaded.errors) assertTextsUse(error.key, error.args)
 		}

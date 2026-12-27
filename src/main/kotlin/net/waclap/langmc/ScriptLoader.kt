@@ -27,10 +27,13 @@ import net.waclap.mcvm.minecraft.currentSource
 fun loadScripts(server: MinecraftServer): LoadedScripts {
 	val vm = Mcvm.create()
 	val projects = findProjects(FabricLoader.getInstance().gameDir, server.getWorldPath(LevelResource.ROOT))
-	return compileProjects(projects, vm, createHost(server, vm))
+	val repeatFilter = RepeatFilter { System.nanoTime() / 1_000_000 }
+	return compileProjects(projects, vm, createHost(server, vm, repeatFilter), repeatFilter) { message ->
+		LangMCrafty.logger.error(LangMCrafty.languages.translate(message))
+	}
 }
 
-private fun createHost(server: MinecraftServer, vm: Mcvm): CompilerHost {
+private fun createHost(server: MinecraftServer, vm: Mcvm, repeatFilter: RepeatFilter): CompilerHost {
 	val dispatcher = server.commands.dispatcher
 	val source = server.createCommandSourceStack().withPermission(LevelBasedPermissionSet.GAMEMASTER)
 
@@ -55,15 +58,27 @@ private fun createHost(server: MinecraftServer, vm: Mcvm): CompilerHost {
 			val player = vm.currentSource?.player
 			if (player != null) player.sendSystemMessage(Component.literal(text)) else LangMCrafty.logger.info(text)
 		},
-		warn = { path, line, message -> LangMCrafty.logger.warn("$path:$line: $message") },
+		warn = { path, line, message ->
+			if (repeatFilter.shouldShow(Triple(path, line, message))) LangMCrafty.logger.warn("$path:$line: $message")
+		},
 	)
 }
 
 /** [errors] が空でなければ、プロジェクトのどのスクリプトも実行しない。 */
 private class ParsedProject(val settings: Settings, val scripts: List<ParsedScript>, val errors: MutableList<LoadError>)
 
-/** [projects] を、確定前の [vm] にコンパイルして確定する。エラーのあるプロジェクトのスクリプトは、結果に入れない。 */
-internal fun compileProjects(projects: List<Project>, vm: Mcvm, host: CompilerHost): LoadedScripts {
+/**
+ * [projects] を、確定前の [vm] にコンパイルして確定する。エラーのあるプロジェクトのスクリプトは、結果に入れない。
+ *
+ * [repeatFilter] と [report] は、[LoadedScripts] に渡す。
+ */
+internal fun compileProjects(
+	projects: List<Project>,
+	vm: Mcvm,
+	host: CompilerHost,
+	repeatFilter: RepeatFilter,
+	report: (Message) -> Unit,
+): LoadedScripts {
 	val compiler = Compiler(vm, host)
 	val duplicates = findDuplicates(projects).associateBy { it.path }
 	// どのファイルの `args` も分かっている状態でコマンド行を検査するため、すべての構文解析を先に終える。
@@ -80,6 +95,10 @@ internal fun compileProjects(projects: List<Project>, vm: Mcvm, host: CompilerHo
 
 	val running = parsedProjects.filter { it.errors.isEmpty() }
 	return LoadedScripts(
+		vm,
+		compiler,
+		repeatFilter,
+		report,
 		running.flatMap { it.settings.load },
 		running.flatMap { it.settings.tick },
 		parsedProjects.flatMap { it.errors },
