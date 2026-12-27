@@ -11,17 +11,37 @@ internal enum class ClassKind { CLASS, NONE }
  *
  * @property name パッケージから書いた名前。
  * @property access `private` なら、同じパッケージの中だけで使える。
- * @property hasUnknownMembers 構文エラーがあるか、内容が分からず、書かれているメンバーがすべて分かるとは限らないか。
+ * @property isOpen 継承できるか。
+ * @property isUnreadable 構文エラーがあるか、内容が分からず、このファイルに書かれているメンバーがすべて分かるとは限らないか。
  */
 internal class ClassSymbol(
 	val name: String,
 	val project: SourceProject,
 	val kind: ClassKind,
 	val access: Access,
-	val hasUnknownMembers: Boolean,
+	val isOpen: Boolean,
+	val isUnreadable: Boolean,
 ) {
 	val packageName: String
 		get() = name.substringBeforeLast('.', "")
+
+	/** 親クラス。[resolveParents] が決める。書かれていないか、間違いがあって分からなければ null。 */
+	var parent: ClassSymbol? = null
+
+	/** 書かれている親クラスのうち、間違いがあって [parent] に入れられなかったものがあるか。 */
+	var hasUnknownParent = false
+
+	/** このクラスから、親クラスを近い順に並べたもの。同じ名前のメンバーは、先のクラスのものを優先する。 */
+	val lineage: Sequence<ClassSymbol>
+		get() = generateSequence(this) { it.parent }
+
+	/** 継承したメンバーが、すべて分かるとは限らないか。 */
+	val hasUnknownInheritance: Boolean
+		get() = hasUnknownParent || lineage.drop(1).any { it.isUnreadable || it.hasUnknownParent }
+
+	/** 継承したものも含めて、メンバーがすべて分かるとは限らないか。 */
+	val hasUnknownMembers: Boolean
+		get() = isUnreadable || hasUnknownInheritance
 
 	/** トップレベルのコード。[ClassChecker] が決める。間違いがあって呼び出し方が分からなければ null。 */
 	var main: Function? = null
@@ -32,11 +52,30 @@ internal class ClassSymbol(
 	/** クラスの中で定義されたフィールド。 */
 	var fields = emptyMap<String, FieldSymbol>()
 
-	/** インスタンスに値を保存するフィールドの数。ファイルの検査が終わると決まる。 */
-	var storedFieldCount = 0
+	/** インスタンスに値を保存する、このクラスのフィールド。ファイルの検査が終わると決まる。 */
+	var storedFields = emptyList<FieldSymbol>()
+
+	/** 親クラスのものも含む、インスタンスに値を保存するフィールドの数。[indexFields] が決める。 */
+	private var instanceFieldCount = 0
 
 	/** クラスの中で定義された関数。間違いがあって呼び出し方が分からないものは null。 */
 	var functions = emptyMap<String, Function?>()
+
+	/** [other] か、その子クラスか。親クラスに分からないものがあれば、[other] かもしれないので true にする。 */
+	infix fun isChildOf(other: ClassSymbol): Boolean = hasUnknownInheritance || lineage.any { it === other }
+
+	/** 継承したものも含むフィールド [name]。ほかのファイルからは使えないものも返す。無ければ null。 */
+	fun findField(name: String): FieldSymbol? = lineage.firstNotNullOfOrNull { it.fields[name] }
+
+	/** 継承したものも含む関数 [name] が定義されたクラス。ほかのファイルからは使えないものも返す。無ければ null。 */
+	fun findFunctionOwner(name: String): ClassSymbol? = lineage.find { name in it.functions }
+
+	/** [storedFields] の番号を、親クラスのフィールドに続けて決める。親クラスから順に呼び出す。 */
+	fun indexFields() {
+		val start = parent?.instanceFieldCount ?: 0
+		storedFields.forEachIndexed { index, field -> field.index = start + index }
+		instanceFieldCount = start + storedFields.size
+	}
 }
 
 /** 型を省略したフィールド [field] の型が、まだ決まっていない。 */
@@ -78,7 +117,7 @@ internal class FieldSymbol(
 	/** 値をオブジェクトに保存するか。[Checker] が `get` と `set` の中で `field` を見つけると、true に変える。 */
 	var isStored = false
 
-	/** オブジェクトの中での番号。値を保存しないか、ファイルの検査が終わっていなければ null。 */
+	/** オブジェクトの中での番号。値を保存しないか、[ClassSymbol.indexFields] で決めていなければ null。 */
 	var index: Int? = null
 }
 

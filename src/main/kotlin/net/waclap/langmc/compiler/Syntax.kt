@@ -28,17 +28,21 @@ internal class PackageDeclaration(val line: Int, val name: String?)
 internal class ImportDeclaration(val line: Int, val name: String?, val isPackage: Boolean)
 
 /**
- * `class` の定義。[fields]、[constructors]、[functions] は、それぞれ書かれた順に並ぶ。
+ * `class` の定義。[parents]、[fields]、[constructors]、[functions] は、それぞれ書かれた順に並ぶ。
  *
- * [modifiers] は、間違いがあって読み取れなければ null。
+ * [modifiers] と、[parents] の要素は、間違いがあって読み取れなければ null。
  */
 internal class ClassDeclaration(
 	val line: Int,
 	val modifiers: Set<Modifier>?,
+	val parents: List<ParentReference?>,
 	val fields: List<FieldDeclaration>,
 	val constructors: List<ConstructorDeclaration>,
 	val functions: List<FunctionDeclaration>,
 )
+
+/** `L` の行に書かれたクラス。[name] は、短い名前か、パッケージから書いた名前。[isExtended] は、`extends` の後に書かれていれば true。 */
+internal class ParentReference(val line: Int, val name: String, val isExtended: Boolean)
 
 /**
  * フィールドの宣言。[type] と [value] は、省略されていれば null。
@@ -275,6 +279,9 @@ internal sealed interface Expression {
 
 	/** インスタンスの作成。[className] は、短い名前か、パッケージから書いた名前。 */
 	class New(override val line: Int, val className: String, val arguments: List<Argument>) : Expression
+
+	/** `super(...)`。 */
+	class SuperCall(override val line: Int, val arguments: List<Argument>) : Expression
 
 	/** `a.b` のような、値かクラスのメンバー。[line] は、[name] のある行。 */
 	class Member(override val line: Int, val receiver: Expression, val name: String) : Expression

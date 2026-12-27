@@ -68,8 +68,7 @@ internal class Checker(
 			declarations.fields.flatMap(::checkAccessors)
 		// `field` を使うかどうかで、値を保存するフィールドが決まる。
 		val storedFields = declarations.fields.map { it.symbol }.filter { it.isStored }
-		storedFields.forEachIndexed { index, field -> field.index = index }
-		scope.file.storedFieldCount = storedFields.size
+		scope.file.storedFields = storedFields
 		return functions + declarations.constructors.flatMap { (declaration, function) -> checkConstructor(declaration, function) }
 	}
 
@@ -107,10 +106,13 @@ internal class Checker(
 		variables = mutableMapOf()
 		constants = topLevelConstants.toMutableMap()
 		// クラスの中では、同じ名前のトップレベルの定数より、フィールドを優先する。
-		if (isInClass) constants -= scope.file.fields.keys
+		if (isInClass) constants.keys.removeIf { name -> scope.file.findField(name)?.let(::isInherited) == true }
 		self = if (kind == FunctionKind.STATIC) null else locals.add(Type.Reference(scope.file), isReadOnly = true)
 		accessorField = null
 	}
+
+	/** [field] が、このファイルのクラスのフィールドか、継承して使えるフィールドか。 */
+	private fun isInherited(field: FieldSymbol) = field.owner == scope.file || field.access != Access.PRIVATE
 
 	/** [main] の引数を後ろから省略できる数ごとに、残りをデフォルト値にして [main] を呼ぶ、短い引数の `main` を作る。 */
 	private fun createShortMains(main: Function): List<CheckedFunction> {
@@ -171,7 +173,7 @@ internal class Checker(
 		}
 	}
 
-	/** フィールドの初期値と、コンストラクター [checked] を調べる。[declaration] は、書かれていなければ null。 */
+	/** 親クラスのコンストラクターの呼び出し、フィールドの初期値、コンストラクター [checked] を調べる。[declaration] は、書かれていなければ null。 */
 	private fun checkConstructor(declaration: ConstructorDeclaration?, checked: Function): List<CheckedFunction> {
 		val line = declaration?.line ?: scope.script.script.classDeclaration?.line ?: 1
 		val declarations = declaration?.parameters.orEmpty()
@@ -186,7 +188,16 @@ internal class Checker(
 			assignField(declaration.line, self, field, value)
 		}
 		parameters = addParameters(declarations, checked)
-		val statements = initializers + checkBlock(declaration?.body.orEmpty())
+		val body = declaration?.body.orEmpty()
+		val errorCount = scope.errors.size
+		val superCall = (body.firstOrNull() as? Statement.Evaluate)?.expression as? Expression.SuperCall
+		val checkedCall = superCall?.let { checkSuperConstructor(it.line, it.arguments, self) }
+		val checkedBody = checkBlock(if (superCall == null) body else body.drop(1))
+		// 別の行か、読み取れなかった行に、`super(...)` が書かれているかもしれない。
+		val isMisplaced = scope.errors.drop(errorCount).any { it.kind == ErrorKind.MISPLACED_SUPER_CALL }
+		val isOmitted = superCall == null && !isMisplaced && declaration?.hasSyntaxError != true
+		val parentCall = if (isOmitted) createSuperCall(line, self) else checkedCall
+		val statements = listOfNotNull(parentCall) + initializers + checkedBody
 
 		// 名前か型に間違いのあるフィールドは、代入されていても見つけられない。
 		val stored = this.declarations.fields.filter { (_, field) ->
@@ -203,6 +214,33 @@ internal class Checker(
 			assignField(line, self, field, CheckedExpression.Constant(line, Type.STRING, ""))
 		}
 		return defaults + CheckedFunction(line, checked, listOf(self) + parameters, emptyTexts + statements, locals)
+	}
+
+	/** [line] の行に書かれた、引数が [arguments] の `super(...)`。親クラスが無ければ、実行する処理が無いので null。 */
+	private fun checkSuperConstructor(line: Int, arguments: List<Argument>, self: LocalVariable): CheckedStatement? {
+		val parent = scope.file.parent
+		if (parent == null && !scope.file.hasUnknownParent && arguments.isEmpty()) return null
+		val call = Expression.Call(line, "super", arguments)
+		// 親クラスのフィールドにもまだ値が入っていないので、引数では `this` を使えない。
+		this.self = null
+		val constructor = parent?.constructor
+		val checked = when {
+			constructor != null -> checkArguments(call, constructor.parameters) {
+				CheckedExpression.Call(line, constructor, listOf(CheckedExpression.Variable(line, self)) + it)
+			}
+			parent == null && !scope.file.hasUnknownParent -> checkArguments(call, emptyList()) { CheckedExpression.Invalid(line, it) }
+			else -> CheckedExpression.Invalid(line, checkUnknownArguments(call))
+		}
+		this.self = self
+		return CheckedStatement.Evaluate(line, checked)
+	}
+
+	/** 省略された `super(...)`。[line] は、コンストラクターの行。引数なしで呼び出せなければ報告する。 */
+	private fun createSuperCall(line: Int, self: LocalVariable): CheckedStatement? {
+		val parent = scope.file.parent
+		if (parent?.constructor?.parameters.orEmpty().all { it.default != null }) return checkSuperConstructor(line, emptyList(), self)
+		report(line, ErrorKind.MISSING_SUPER_CALL, parent?.name.orEmpty())
+		return null
 	}
 
 	private fun assignField(line: Int, self: LocalVariable, field: FieldSymbol, value: CheckedExpression) =
@@ -498,18 +536,22 @@ internal class Checker(
 		val topLevelVariable = topLevelVariables[name]
 		// 間違いのある宣言は、関数の中でも使える定数のつもりだったかもしれない。
 		// トップレベルの変数の番号は、この関数の変数の番号と重なるので、そのままでは返さない。
-		if (topLevelVariable?.type == Type.UNKNOWN) return locals.add(Type.UNKNOWN, isReadOnly = false)
+		if (topLevelVariable?.type == Type.UNKNOWN || topLevelVariable == null && isUnknownInherited) return locals.add(Type.UNKNOWN, isReadOnly = false)
 		report(line, if (topLevelVariable == null) ErrorKind.UNKNOWN_VARIABLE else ErrorKind.TOP_LEVEL_VARIABLE, name)
 		return null
 	}
 
+	/** ここで名前だけで書いた、見つからないメンバーが、間違いのある親クラスのものかもしれないか。 */
+	private val isUnknownInherited: Boolean
+		get() = self != null && scope.file.hasUnknownInheritance
+
 	/**
-	 * 名前だけで書いた [name] が表す、自分のクラスのフィールド。変数か定数があるか、フィールドが無ければ null。
+	 * 名前だけで書いた [name] が表す、自分のクラスのフィールド。継承したものも含む。変数か定数があるか、フィールドが無ければ null。
 	 *
 	 * [self] が null なら、使うことはできない。`get` と `set` の中の `field` は含まない。
 	 */
 	private fun findOwnField(name: String): FieldSymbol? {
-		val field = scope.file.fields[name]
+		val field = scope.file.findField(name)
 		val isHidden = name in variables || name in constants || name in unusableParameters || self == null && name in topLevelVariables
 		return field.takeUnless { isHidden }
 	}
@@ -548,7 +590,7 @@ internal class Checker(
 	/** 値 [receiver] の型の、[line] の行に書かれたフィールド [name]。使えなければ、報告済みの場合を除いて報告し、[Target.Invalid] を返す。 */
 	private fun findFieldOf(line: Int, receiver: CheckedExpression, name: String): Target {
 		val symbol = findMemberOwner(line, receiver) ?: return Target.Invalid
-		val field = symbol.fields[name]
+		val field = symbol.findField(name)
 		if (field == null) {
 			reportUnknownMember(line, symbol, name)
 			return Target.Invalid
@@ -570,7 +612,7 @@ internal class Checker(
 
 	/** このファイルから、[access] の付いた [owner] のメンバー [name] を使えることを確かめる。 */
 	private fun checkAccess(line: Int, owner: ClassSymbol, name: String, access: Access) {
-		if (access == Access.PUBLIC || owner == scope.file) return
+		if (access == Access.PUBLIC || owner == scope.file || access == Access.PROTECTED && scope.file isChildOf owner) return
 		report(line, ErrorKind.INACCESSIBLE_MEMBER, name, access.name.lowercase())
 	}
 
@@ -619,7 +661,7 @@ internal class Checker(
 		if (target !is Target.Field) return
 		val field = target.field
 		checkAccess(line, field.owner, field.name, field.setterAccess)
-		val isInConstructor = function?.kind == FunctionKind.CONSTRUCTOR && isSelf(target.receiver)
+		val isInConstructor = function?.kind == FunctionKind.CONSTRUCTOR && isSelf(target.receiver) && field.owner == scope.file
 		if (field.isReadOnly && !isInConstructor) report(line, ErrorKind.READ_ONLY_VARIABLE, field.name)
 	}
 
@@ -663,6 +705,10 @@ internal class Checker(
 			if (self == null) CheckedExpression.Invalid(expression.line) else CheckedExpression.Variable(expression.line, self)
 		}
 		is Expression.New -> checkNew(expression)
+		is Expression.SuperCall -> {
+			val call = Expression.Call(expression.line, "super", expression.arguments)
+			invalid(expression.line, ErrorKind.MISPLACED_SUPER_CALL, parts = checkUnknownArguments(call))
+		}
 		is Expression.Call -> checkCall(expression)
 		is Expression.Member -> {
 			val names = findClassNames(expression.receiver)
@@ -798,8 +844,8 @@ internal class Checker(
 	private fun checkConditional(conditional: Expression.Conditional, required: Type?): CheckedExpression {
 		val line = conditional.line
 		val condition = checkValue(conditional.condition, Type.BOOL)
-		val whenTrue = checkChoice(conditional.whenTrue, required)
-		val whenFalse = checkChoice(conditional.whenFalse, required)
+		val choices = listOf(conditional.whenTrue, conditional.whenFalse).map { checkChoice(it, required) }
+		val (whenTrue, whenFalse) = alignObjects(choices, required)
 		val result = CheckedExpression.Conditional(line, condition, whenTrue, whenFalse)
 		val parts = listOf(result)
 		return when {
@@ -816,12 +862,26 @@ internal class Checker(
 		}
 	}
 
+	/**
+	 * 値としての `if` か `when` で選ばれる [values] がすべてオブジェクトなら、同じ型に変換する。
+	 *
+	 * [required] か、[values] のどれかの型のうち、すべての値を変換できる型にする。無ければ、そのまま返す。
+	 */
+	private fun alignObjects(values: List<CheckedExpression>, required: Type?): List<CheckedExpression> {
+		val types = values.map { it.type }.filter { it != Type.UNKNOWN }.distinct()
+		val target = (listOf(required) + types).filterIsInstance<Type.Reference>()
+			.find { target -> types.all { it == target || it widensTo target } }
+			?: return values
+		return values.map { if (it.type == Type.UNKNOWN) it else it.convertTo(target) }
+	}
+
 	private fun checkWhen(expression: Expression.When, required: Type?): CheckedExpression {
 		val errorCount = scope.errors.size
-		val selection = checkSelection(expression.subject, expression.cases) { content ->
+		val checked = checkSelection(expression.subject, expression.cases) { content ->
 			content?.let { checkChoice(it, required) } ?: CheckedExpression.Invalid(expression.line)
 		}
-		val contents = selection.cases.map { it.content }
+		val contents = alignObjects(checked.cases.map { it.content }, required)
+		val selection = Selection(checked.subject, checked.variable, checked.cases.zip(contents) { case, content -> CheckedCase(case.values, content) })
 		val known = contents.filter { it.type != Type.UNKNOWN }
 		// 一部にだけ値が無いときは、値のあるほうに揃える。
 		val type = (known.find { it.type != Type.NONE } ?: known.firstOrNull())?.type
@@ -1024,20 +1084,10 @@ internal class Checker(
 			// 標準関数と同じ名前のメンバーは無い。
 			return if (call.name == "format") checkFormat(call, call.receiver) else checkMemberCall(call, call.receiver)
 		}
+		if (call.name in declarations.callableFunctions) return checkOwnCall(call, declarations.callableFunctions[call.name])
+		val owner = scope.file.findFunctionOwner(call.name)
+		if (owner != null) return checkOwnCall(call, owner.functions[call.name])
 		return when (call.name) {
-			in declarations.callableFunctions -> {
-				val function = declarations.callableFunctions[call.name]
-				val self = self
-				when {
-					function == null -> CheckedExpression.Invalid(line, checkUnknownArguments(call))
-					function.kind == FunctionKind.STATIC -> checkFunctionCall(call, function)
-					self != null -> checkFunctionCall(call, function, CheckedExpression.Variable(line, self))
-					else -> {
-						reportInstanceUse(line, call.name)
-						CheckedExpression.Invalid(line, checkUnknownArguments(call))
-					}
-				}
-			}
 			"print" -> checkArguments(call, listOf(FunctionParameter("value", type = null))) { (value) ->
 				if (value.type is Type.Reference) {
 					// オブジェクトの文字列への変換には、まだ対応していない。
@@ -1059,8 +1109,26 @@ internal class Checker(
 			"min" -> checkNumberFunction(call, NumberFunction.MIN)
 			"floorDiv" -> checkNumberFunction(call, NumberFunction.FLOOR_DIV)
 			"floorMod" -> checkNumberFunction(call, NumberFunction.FLOOR_MOD)
-			else -> invalid(line, ErrorKind.UNKNOWN_FUNCTION, call.name, parts = checkUnknownArguments(call))
+			else -> {
+				val arguments = checkUnknownArguments(call)
+				if (!isUnknownInherited) report(line, ErrorKind.UNKNOWN_FUNCTION, call.name)
+				CheckedExpression.Invalid(line, arguments)
+			}
 		}
+	}
+
+	/** 名前だけで書かれた、このファイルか親クラスの [function] の呼び出しを調べる。間違いがあって呼び出し方が分からなければ、[function] は null。 */
+	private fun checkOwnCall(call: Expression.Call, function: Function?): CheckedExpression {
+		val line = call.line
+		val self = self
+		if (function == null) return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+		if (function.kind == FunctionKind.STATIC) return checkFunctionCall(call, function)
+		if (self == null) {
+			reportInstanceUse(line, call.name)
+			return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+		}
+		checkAccess(line, function.owner, function.name, function.access)
+		return checkFunctionCall(call, function, CheckedExpression.Variable(line, self))
 	}
 
 	/** [receiver] は、インスタンスの関数を呼び出す値。ほかの関数では null。 */
@@ -1074,8 +1142,9 @@ internal class Checker(
 		if (names == null) {
 			val value = checkOperand(receiver)
 			val symbol = findMemberOwner(line, value)
-			val function = symbol?.functions?.get(call.name)
-			if (symbol != null && call.name !in symbol.functions) reportUnknownMember(line, symbol, call.name)
+			val owner = symbol?.findFunctionOwner(call.name)
+			val function = owner?.functions?.get(call.name)
+			if (symbol != null && owner == null) reportUnknownMember(line, symbol, call.name)
 			if (function == null) return invalidMember(line, value, checkUnknownArguments(call))
 			checkAccess(line, function.owner, function.name, function.access)
 			return checkFunctionCall(call, function, value)
@@ -1089,7 +1158,7 @@ internal class Checker(
 	private fun findClassNames(expression: Expression): List<String>? = when (expression) {
 		is Expression.Variable -> listOf(expression.name).takeUnless { (name) ->
 			name in variables || name in constants || name in unusableParameters || name in topLevelVariables ||
-				isStoredValue(name) || findOwnField(name) != null
+				isStoredValue(name) || findOwnField(name) != null || isUnknownInherited && !scope.isClassName(name)
 		}
 		is Expression.Member -> findClassNames(expression.receiver)?.plus(expression.name)
 		else -> null
@@ -1110,7 +1179,7 @@ internal class Checker(
 		val prefixes = names.runningReduce { prefix, name -> "$prefix.$name" }
 		val classIndex = prefixes.indexOfFirst(scope::isClassName).takeIf { it >= 0 } ?: names.lastIndex
 		val symbol = scope.resolve(receiver.line, prefixes[classIndex]) ?: return null
-		if (symbol.hasUnknownMembers || classIndex == names.lastIndex && member == "main" && isCall) return symbol
+		if (symbol.isUnreadable || classIndex == names.lastIndex && member == "main" && isCall) return symbol
 		report(line, ErrorKind.UNKNOWN_MEMBER, symbol.name, names.getOrNull(classIndex + 1) ?: member)
 		return null
 	}

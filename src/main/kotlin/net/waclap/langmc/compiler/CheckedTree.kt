@@ -238,7 +238,7 @@ internal sealed interface CheckedExpression {
 		override val type = Type.Reference(constructor.owner)
 	}
 
-	/** [value] を [type] に変換する。 */
+	/** [value] を [type] に変換する。オブジェクトでは、値を変えずに、親クラスの型として扱う。 */
 	class Convert(
 		override val line: Int,
 		override val type: Type,
@@ -255,7 +255,11 @@ internal sealed interface CheckedExpression {
 		override val type = Type.STRING
 	}
 
-	/** [function] の呼び出し。[arguments] の型は、[Function.parameters] と同じ。インスタンスの関数では、その前に `this` の値を加える。 */
+	/**
+	 * [function] の呼び出し。[arguments] の型は、[Function.parameters] と同じ。インスタンスの関数では、その前に `this` の値を加える。
+	 *
+	 * 親クラスのコンストラクターなら、`this` のインスタンスに対して実行する。
+	 */
 	class Call(
 		override val line: Int,
 		val function: Function,

@@ -18,19 +18,21 @@ internal class ClassTable(projects: List<SourceProject>) {
 		// 重複したファイルは、複数のプロジェクトにあることもある。どれを使っても、渡された順によらず同じ結果になるようにする。
 		val unknownClasses = projects
 			.sortedWith(compareBy({ !it.isShared }, { it.path }))
-			.flatMap { project -> project.unknownScripts.map { ClassSymbol(it, project, ClassKind.NONE, Access.PUBLIC, hasUnknownMembers = true) } }
+			.flatMap { project -> project.unknownScripts.map { ClassSymbol(it, project, ClassKind.NONE, Access.PUBLIC, isOpen = false, isUnreadable = true) } }
 		classes = (unknownClasses.asReversed() + files.values).associateBy { it.name }
 		packages = classes.values.map { it.packageName }.toSet()
 	}
 
 	private fun createSymbol(script: ParsedScript, project: SourceProject): ClassSymbol {
 		val declaration = script.script.classDeclaration
+		val modifiers = declaration?.modifiers.orEmpty()
 		return ClassSymbol(
 			script.source.className,
 			project,
 			if (declaration == null) ClassKind.NONE else ClassKind.CLASS,
 			// クラスの `protected` は書けない。
-			if (declaration?.modifiers?.access == Access.PRIVATE) Access.PRIVATE else Access.PUBLIC,
+			if (modifiers.access == Access.PRIVATE) Access.PRIVATE else Access.PUBLIC,
+			isOpen = Modifier.OPEN in modifiers,
 			script.hasErrors,
 		)
 	}
@@ -142,14 +144,22 @@ internal class FileScope(private val table: ClassTable, val script: ParsedScript
 		return symbol
 	}
 
-	/** [resolve] と同じようにクラスを使う。クラスの定義が無ければ報告し、定義に構文エラーがあって内容が分からないときも null を返す。 */
-	fun resolveDefinedClass(line: Int, name: String): ClassSymbol? {
+	/**
+	 * [resolve] と同じようにクラスを使う。クラスの定義が無ければ報告し、定義に構文エラーがあって内容が分からないときも null を返す。
+	 *
+	 * 継承したメンバーがすべて分かるとは限らないクラスも返す。
+	 */
+	fun resolveDefinition(line: Int, name: String): ClassSymbol? {
 		val symbol = resolve(line, name)
-		if (symbol == null || symbol.hasUnknownMembers) return null
+		if (symbol == null || symbol.isUnreadable) return null
 		if (symbol.kind == ClassKind.CLASS) return symbol
 		report(line, ErrorKind.MISSING_CLASS_DEFINITION, name)
 		return null
 	}
+
+	/** [resolveDefinition] と同じようにクラスを使う。継承したメンバーがすべて分かるとは限らないときも null を返す。 */
+	fun resolveDefinedClass(line: Int, name: String): ClassSymbol? =
+		resolveDefinition(line, name)?.takeUnless { it.hasUnknownInheritance }
 
 	/** ソースに書かれた [reference] の型。使えない型なら、エラーを報告する。[reference] が null なら、報告済みとみなす。 */
 	fun resolveType(reference: TypeReference?): Type {

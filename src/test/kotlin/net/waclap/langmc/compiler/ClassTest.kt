@@ -203,7 +203,6 @@ class ClassTest : ClassTestKit() {
 			"class abstract:\n    fun abstract f()\nval x = new Test().f()",
 			error(1, ErrorKind.UNSUPPORTED_SYNTAX, "abstract"),
 		)
-		assertErrors("class:\n    L extends Foo", error(2, ErrorKind.UNSUPPORTED_LINE, "L"))
 		assertErrors("interface:\n    fun f()", error(1, ErrorKind.UNSUPPORTED_LINE, "interface"))
 	}
 

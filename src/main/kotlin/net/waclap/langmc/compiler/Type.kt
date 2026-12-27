@@ -24,7 +24,7 @@ sealed class Type(val signature: String, val sourceName: String) {
 	/** 間違いがあって型を決められなかった式。この型が関わる検査では、エラーを追加しない。 */
 	data object UNKNOWN : Type("", "unknown")
 
-	/** クラスの値。同じ [symbol] なら等しい。 */
+	/** クラスの値。同じ [symbol] なら等しい。子クラスの値は、親クラスの型にも変換できる。 */
 	@ConsistentCopyVisibility
 	data class Reference internal constructor(internal val symbol: ClassSymbol) : Type("^${symbol.name}", symbol.name)
 
@@ -32,6 +32,7 @@ sealed class Type(val signature: String, val sourceName: String) {
 	infix fun widensTo(target: Type): Boolean = when (this) {
 		INT -> target == FLOAT || target == DOUBLE
 		FLOAT -> target == DOUBLE
+		is Reference -> target is Reference && this != target && symbol isChildOf target.symbol
 		else -> false
 	}
 

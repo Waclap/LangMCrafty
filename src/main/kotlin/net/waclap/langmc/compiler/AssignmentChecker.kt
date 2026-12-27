@@ -224,7 +224,9 @@ internal class AssignmentChecker(
 			is CheckedExpression.Call -> {
 				val isOwnMethod = expression.function.kind != FunctionKind.STATIC && isSelf(expression.arguments.first())
 				for (argument in if (isOwnMethod) expression.arguments.drop(1) else expression.arguments) checkExpression(argument)
-				if (isOwnMethod) checkSelfUse(expression.line, expression.function.sourceName)
+				// 親クラスのコンストラクターは、このクラスのフィールドに値を入れる前に実行する。
+				val isConstructor = expression.function.kind == FunctionKind.CONSTRUCTOR
+				if (isOwnMethod && !isConstructor) checkSelfUse(expression.line, expression.function.sourceName)
 			}
 			is CheckedExpression.WithTemporaries -> {
 				for (step in expression.steps) checkExpression(step)

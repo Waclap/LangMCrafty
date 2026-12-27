@@ -144,6 +144,13 @@ enum class ErrorKind {
 	DUPLICATE_IMPORT,
 	UNKNOWN_MEMBER,
 	MISSING_CLASS_DEFINITION,
+	CLASS_NOT_OPEN,
+	MULTIPLE_PARENTS,
+	INVALID_PARENT,
+	CIRCULAR_INHERITANCE,
+	INHERITED_NAME,
+	MISSING_SUPER_CALL,
+	MISPLACED_SUPER_CALL,
 	INSTANCE_IN_STATIC,
 	INACCESSIBLE_CLASS,
 	INACCESSIBLE_MEMBER,
@@ -237,14 +244,21 @@ class Compiler internal constructor(
 		val table = ClassTable(listOf(libraryProject) + projects)
 		val scopes = table.files.map { (script, file) -> FileScope(table, script, file) }
 		// ほかのファイルの `main` も呼び出せるように、すべてのファイルの宣言を調べてから、中身を調べる。
-		val declarations = scopes.associateWith { ClassChecker(it).check() }
+		val parentsFirst = resolveParents(scopes)
+		val declarations = parentsFirst.associateWith { ClassChecker(it).check() }
 		inferFieldTypes(declarations) { scope, declared -> Checker(FileScope(table, scope.script, scope.file), declared, host) }
-		val files = checkSizes(declarations.map { (scope, declared) -> check(scope, declared) }).groupBy { it.project }
-		val checked = (listOf(libraryProject) + projects).associateWith { files[it].orEmpty() }
+		val checkedFiles = scopes.map { check(it, declarations.getValue(it)) }
+		for (scope in parentsFirst) scope.file.indexFields()
+		val files = checkSizes(checkedFiles).associateBy { it.symbol }
+		val filesByProject = files.values.groupBy { it.project }
+		val checked = (listOf(libraryProject) + projects).associateWith { filesByProject[it].orEmpty() }
 
 		val causes = findStopCauses(checked)
-		val running = (checked - causes.keys).values.flatten()
-		val classes = running.map { vm.createClass(it.source.className, fieldSize = it.symbol.storedFieldCount) }
+		val running = parentsFirst.map { files.getValue(it.file) }.filter { it.project !in causes }
+		val classes = running.map { file ->
+			val symbol = file.symbol
+			vm.createClass(symbol.name, symbol.parent?.let { vm.findClass(it.name) }, fieldSize = symbol.storedFields.size)
+		}
 		for ((file, scriptClass) in running.zip(classes)) lineTables += generate(scriptClass, file.source, file.functions)
 		val errors = checked.mapValues { (project, files) ->
 			val isStoppedByOther = causes.getOrDefault(project, project) != project

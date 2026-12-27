@@ -27,7 +27,59 @@ internal data class DeclaredField(
 	val setter: AccessorDeclaration?,
 )
 
-/** [scope] のファイルの宣言を調べ、ほかのファイルからも使えるようにする。関数の中身は [Checker] が調べる。 */
+/** [scopes] のすべてのファイルの親クラスを決め、親クラスが子クラスより前になるように並べ直す。 */
+internal fun resolveParents(scopes: List<FileScope>): List<FileScope> {
+	for (scope in scopes) resolveParent(scope)
+	val circular = findCircularClasses(scopes.map { it.file })
+	for (scope in scopes) {
+		if (scope.file !in circular) continue
+		val reference = scope.script.script.classDeclaration?.parents?.find { it?.isExtended == true } ?: continue
+		scope.report(reference.line, ErrorKind.CIRCULAR_INHERITANCE, scope.file.name)
+		scope.file.parent = null
+		scope.file.hasUnknownParent = true
+	}
+	val scopeOf = scopes.associateBy { it.file }
+	val ordered = linkedSetOf<ClassSymbol>()
+	for (scope in scopes) ordered += scope.file.lineage.takeWhile { it !in ordered }.toList().asReversed()
+	return ordered.map(scopeOf::getValue)
+}
+
+private fun resolveParent(scope: FileScope) {
+	val references = scope.script.script.classDeclaration?.parents.orEmpty()
+	val extended = references.filter { it?.isExtended == true }
+	extended.getOrNull(1)?.let { scope.report(it.line, ErrorKind.MULTIPLE_PARENTS) }
+	for (reference in references) {
+		val symbol = reference?.let { scope.resolveDefinition(it.line, it.name) }
+		if (reference == null || symbol == null) {
+			scope.file.hasUnknownParent = true
+		} else if (!reference.isExtended) {
+			scope.report(reference.line, ErrorKind.INVALID_PARENT, symbol.name, "interface")
+			scope.file.hasUnknownParent = true
+		} else if (extended.size > 1) {
+			// どちらを継承するつもりか分からない。
+			scope.file.hasUnknownParent = true
+		} else {
+			if (!symbol.isOpen) scope.report(reference.line, ErrorKind.CLASS_NOT_OPEN, symbol.name)
+			scope.file.parent = symbol
+		}
+	}
+}
+
+/** [files] のうち、親クラスをたどると自分自身に戻るもの。 */
+private fun findCircularClasses(files: List<ClassSymbol>): Set<ClassSymbol> {
+	val visited = mutableSetOf<ClassSymbol>()
+	val circular = mutableSetOf<ClassSymbol>()
+	for (file in files) {
+		val path = linkedSetOf<ClassSymbol>()
+		var symbol: ClassSymbol? = file
+		while (symbol != null && symbol !in visited && path.add(symbol)) symbol = symbol.parent
+		if (symbol in path) circular += path.dropWhile { it != symbol }
+		visited += path
+	}
+	return circular
+}
+
+/** [scope] のファイルの宣言を調べ、ほかのファイルからも使えるようにする。親クラスから順に調べる。関数の中身は [Checker] が調べる。 */
 internal class ClassChecker(private val scope: FileScope) {
 	private val functions = mutableMapOf<String, Function?>()
 
@@ -44,7 +96,7 @@ internal class ClassChecker(private val scope: FileScope) {
 		}
 		val main = createFunction("main", script.parameters, listOf(Type.INT))
 		val isCallable = checkParameters(script.parameters)
-		scope.file.main = main.takeIf { isCallable && !scope.file.hasUnknownMembers }
+		scope.file.main = main.takeIf { isCallable && !scope.file.isUnreadable }
 		val methodNames = methods.flatMap { it.header.otherNames + it.header.name }.toSet()
 		scope.file.functions = functions.filterKeys { it in methodNames }
 		val fields = declareFields(definition?.fields.orEmpty())
@@ -86,7 +138,12 @@ internal class ClassChecker(private val scope: FileScope) {
 			}
 			val field = declareField(declaration)
 			declared += field
-			if (name in fields) scope.report(declaration.line, ErrorKind.DUPLICATE_MEMBER, name)
+			val inherited = scope.file.parent?.findField(name)
+			if (name in fields) {
+				scope.report(declaration.line, ErrorKind.DUPLICATE_MEMBER, name)
+			} else if (inherited != null) {
+				scope.report(declaration.line, ErrorKind.INHERITED_NAME, name, inherited.owner.name)
+			}
 			// どの宣言のつもりか分からないので、使う場所の間違いを報告しない。
 			fields[name] = if (name in fields) createUnknownField(name) else field.symbol
 		}
@@ -179,7 +236,8 @@ internal class ClassChecker(private val scope: FileScope) {
 		for (name in header.otherNames) functions.putIfAbsent(name, null)
 		val name = header.name ?: return function
 		val isReserved = name == "main" || name in STANDARD_FUNCTIONS
-		val isDuplicate = name in functions
+		// 継承した関数は、トップレベルの `fun` では上書きできない。
+		val isDuplicate = name in functions || !isMethod && findInherited(name) != null
 		if (isReserved) {
 			scope.report(declaration.line, ErrorKind.RESERVED_FUNCTION_NAME, name)
 		} else if (isDuplicate) {
@@ -191,6 +249,10 @@ internal class ClassChecker(private val scope: FileScope) {
 		functions[name] = if (isUnknown) null else function
 		return function
 	}
+
+	/** 親クラスの、このクラスで使える関数 [name]。無いか、間違いがあって呼び出し方が分からなければ null。 */
+	private fun findInherited(name: String): Function? =
+		scope.file.parent?.findFunctionOwner(name)?.functions?.get(name)?.takeIf { it.access != Access.PRIVATE }
 
 	/** [parameters] に値を渡す方法が決まれば true。デフォルト値の無い引数が、デフォルト値のある引数より後にあれば報告する。 */
 	private fun checkParameters(parameters: List<Parameter>): Boolean {

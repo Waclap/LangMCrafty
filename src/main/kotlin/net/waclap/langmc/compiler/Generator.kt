@@ -738,8 +738,9 @@ private fun FrameImage.appendNarrow(type: Type) {
 	}
 }
 
-/** スタックの一番上にある [from] の値を、[to] の値に置き換える。数値型と `char` だけを変換できる。 */
+/** スタックの一番上にある [from] の値を、[to] の値に置き換える。数値型と `char` のほかは、子クラスの値を親クラスの型にする変換だけなので、何もしない。 */
 private fun FrameImage.appendConvert(from: Type, to: Type) {
+	if (to is Type.Reference) return
 	val instruction = when (from) {
 		Type.LONG -> to.select(I.L2I, null, I.L2F, I.L2D)
 		Type.FLOAT -> to.select(I.F2I, I.F2L, null, I.F2D)

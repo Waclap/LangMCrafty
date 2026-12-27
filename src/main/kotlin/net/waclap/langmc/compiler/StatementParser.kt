@@ -265,6 +265,20 @@ internal class StatementParser(
 		return modifiers
 	}
 
+	/** `L` の行の、空白で区切ったクラス名を、行の終わりまで読む。 */
+	fun parseParents(): List<ParentReference> {
+		val parents = mutableListOf<ParentReference>()
+		do {
+			val isExtended = current is Token.Name && current.text == "extends"
+			if (isExtended) index++
+			val name = current
+			// `<` は、型引数の始まり。
+			if (name !is Token.Name) fail(setOf("<"))
+			parents += ParentReference(name.line, parseClassName(name), isExtended)
+		} while (current !is Token.End)
+		return parents
+	}
+
 	/** フィールドの宣言を、[line] の行頭の語の次から行の終わりまで読む。修飾子は [modifiers] に入る。 */
 	fun parseField(line: SourceLine): Statement.Declare {
 		val kind = DeclarationKind.of(line.head) ?: error("${line.head} is not a field")
@@ -781,6 +795,7 @@ internal class StatementParser(
 		if (name.text == "when") return parseWhen(name)
 		if (name.text == "this") return Expression.This(name.line)
 		if (name.text == "new") return parseNew(name.line)
+		if (name.text == "super" && accept("(")) return Expression.SuperCall(name.line, parseArguments("super"))
 		if (name.text in UNSUPPORTED_KEYWORDS) unsupported(name)
 		checkName(name)
 		if (current.text == "<" && startsTypeArguments(index)) unsupported(current)
@@ -791,14 +806,19 @@ internal class StatementParser(
 		}
 	}
 
+	/** 短い名前か、パッケージから書いたクラス名を、[current] の [name] から読む。 */
+	private fun parseClassName(name: Token.Name): String {
+		checkName(name)
+		val start = index
+		index = qualifiedNameEnd(start)
+		return tokens.subList(start, index).joinToString("") { it.text }
+	}
+
 	/** `new` の次から、引数の `)` までを読む。 */
 	private fun parseNew(line: Int): Expression {
-		val start = index
 		val name = current
 		if (name !is Token.Name) fail(emptySet())
-		checkName(name)
-		index = qualifiedNameEnd(start)
-		val className = tokens.subList(start, index).joinToString("") { it.text }
+		val className = parseClassName(name)
 		// 型引数と、配列の作成。
 		if (!accept("(")) fail(setOf("<", "["))
 		return Expression.New(line, className, parseArguments("new"))

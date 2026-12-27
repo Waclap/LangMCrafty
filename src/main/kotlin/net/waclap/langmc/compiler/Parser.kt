@@ -208,21 +208,23 @@ internal class Parser(private val source: SourceFile) {
 		if (modifiers == null && errors.last().kind == ErrorKind.UNSUPPORTED_SYNTAX) skipBlock(line)
 		if (!hasContent(line) && errors.size == errorCount) report(line.number, ErrorKind.EMPTY_BLOCK)
 
+		val parents = mutableListOf<ParentReference?>()
 		val fields = mutableListOf<FieldDeclaration>()
 		val constructors = mutableListOf<ConstructorDeclaration>()
 		val topLevelFunctions = functions
 		functions = mutableListOf()
 		nest(line, line.number) {
-			parseMembers(line, fields, constructors)
+			parseMembers(line, parents, fields, constructors)
 			emptyList<Nothing>()
 		}
-		classDeclaration = ClassDeclaration(line.number, modifiers, fields, constructors, functions)
+		classDeclaration = ClassDeclaration(line.number, modifiers, parents, fields, constructors, functions)
 		functions = topLevelFunctions
 	}
 
-	/** [owner] のクラスのブロックを読み、フィールドを [fields]、コンストラクターを [constructors]、関数を [functions] に加える。 */
+	/** [owner] のクラスのブロックを読み、`L` の行のクラスを [parents]、フィールドを [fields]、コンストラクターを [constructors]、関数を [functions] に加える。 */
 	private fun parseMembers(
 		owner: SourceLine,
+		parents: MutableList<ParentReference?>,
 		fields: MutableList<FieldDeclaration>,
 		constructors: MutableList<ConstructorDeclaration>,
 	) {
@@ -235,10 +237,10 @@ internal class Parser(private val source: SourceFile) {
 				"constructor" -> constructors += parseConstructor(line)
 				"fun" -> functions += parseFunction(line, isTopLevel = true, isMember = true)
 				"pass" -> parseLine(line)
-				"L", "const" -> {
-					val names = unreadableFields(line, StatementParser(createLexer(line).tokenize(), depth))
+				"L" -> parents += parseParents(line)
+				"const" -> {
 					// 定数を使う場所に、エラーを追加しない。
-					if (line.head == "const") fields += names
+					fields += unreadableFields(line, StatementParser(createLexer(line).tokenize(), depth))
 					report(line.number, ErrorKind.UNSUPPORTED_LINE, line.head)
 					skipBlock(line)
 				}
@@ -249,6 +251,11 @@ internal class Parser(private val source: SourceFile) {
 			}
 			isAfterBranch = line.head == "if" || isContinued
 		}
+	}
+
+	private fun parseParents(line: SourceLine): List<ParentReference?> {
+		val lexer = createLexer(line)
+		return parseHeader(line, lexer, StatementParser(lexer.tokenize(), depth)) { parseParents() } ?: listOf(null)
 	}
 
 	/** フィールドの宣言と、その `get` と `set` を読む。間違いがあれば、名前かもしれない語のすべてを、読み取れなかった宣言として返す。 */
@@ -547,7 +554,7 @@ internal class Parser(private val source: SourceFile) {
 		val lexer = createLexer(line)
 		val parser = createParser(line, lexer.tokenize())
 		return try {
-			if (line.head == "constructor") throw SyntaxException(line.number, ErrorKind.UNEXPECTED_TOKEN, line.head)
+			if (line.head == "constructor" || line.head == "L") throw SyntaxException(line.number, ErrorKind.UNEXPECTED_TOKEN, line.head)
 			if (line.head !in SUPPORTED_HEADS) {
 				throw SyntaxException(line.number, ErrorKind.UNSUPPORTED_LINE, line.head)
 			}

@@ -47,7 +47,6 @@ class LineTest {
 			"struct Message" to "struct",
 			"enum Type" to "enum",
 			"interface Vector3" to "interface",
-			"L" to "L",
 			"^ x" to "^",
 			"data(message: string)" to "data",
 			"data<T>(value: T)" to "data",
