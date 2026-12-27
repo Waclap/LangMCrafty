@@ -28,6 +28,10 @@ class LoadedScripts(
 	val tick: List<String>,
 	val errors: List<LoadError>,
 ) {
+	/** スクリプトを実行している途中なら true。 */
+	val isExecuting: Boolean
+		get() = vm.isExecuting
+
 	/** `load` の項目を [source] で順に実行する。命令数は、項目ごとに数え直す。 */
 	fun runLoad(source: CommandSourceStack) {
 		for (name in load) {
