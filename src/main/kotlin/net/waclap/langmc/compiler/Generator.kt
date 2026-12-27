@@ -467,7 +467,7 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 		is CheckedExpression.Call -> {
 			val function = expression.function
 			appendOperands(expression.arguments, output)
-			if (function.kind == FunctionKind.VIRTUAL) {
+			if (function.kind == FunctionKind.VIRTUAL && !expression.isSuper) {
 				append(I.METHOD)
 				appendIndex(addSignaturePool(function.signature))
 			} else {
@@ -485,6 +485,7 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 				},
 			)
 			appendIndex(expression.field.index ?: error("${expression.field.name} is not stored"))
+			if (expression.type is Type.Reference) appendCall(RUNTIME_CLASS, REQUIRE_ASSIGNED)
 		}
 		is CheckedExpression.AssignField -> appendAssignField(expression, output, isValueUsed = true)
 		is CheckedExpression.New -> {

@@ -280,8 +280,8 @@ internal sealed interface Expression {
 	/** インスタンスの作成。[className] は、短い名前か、パッケージから書いた名前。 */
 	class New(override val line: Int, val className: String, val arguments: List<Argument>) : Expression
 
-	/** `super(...)`。 */
-	class SuperCall(override val line: Int, val arguments: List<Argument>) : Expression
+	/** `super.f(...)` か `super(...)`。[name] は、親クラスのコンストラクターを呼び出す `super(...)` では null。[line] は、[name] か `super` のある行。 */
+	class SuperCall(override val line: Int, val name: String?, val arguments: List<Argument>) : Expression
 
 	/** `a.b` のような、値かクラスのメンバー。[line] は、[name] のある行。 */
 	class Member(override val line: Int, val receiver: Expression, val name: String) : Expression

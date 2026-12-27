@@ -26,6 +26,19 @@ abstract class ClassTestKit {
 		return kit.commands
 	}
 
+	/** [files] の順番を入れ替えても、[run] で [expected] のコマンドを実行することを確かめる。 */
+	protected fun assertRuns(vararg files: Pair<String, String>, expected: List<String>) {
+		assertEquals(expected, run(*files))
+		assertEquals(expected, run(*files.reversedArray()))
+	}
+
+	/** [files] の順番を入れ替えても、エラーが [expected] だけであることを確かめる。 */
+	protected fun assertFileErrors(vararg files: Pair<String, String>, expected: List<CompileError>) {
+		val order = compareBy<CompileError>({ it.path }, { it.line }, { it.kind })
+		assertEquals(expected.sortedWith(order), compileErrors(*files).sortedWith(order))
+		assertEquals(expected.sortedWith(order), compileErrors(*files.reversedArray()).sortedWith(order))
+	}
+
 	protected fun compileErrors(vararg files: Pair<String, String>): List<CompileError> {
 		val kit = ScriptTestKit()
 		return kit.compile(kit.project("lmc/p", *files.trimmed())).values.single()

@@ -191,7 +191,6 @@ class ClassTest : ClassTestKit() {
 			"val static x: int = 1" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "static"),
 			"fun static x() -> int:\n        return 1" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "static"),
 			"fun abstract x()" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "abstract"),
-			"fun override x():\n        § 1 2" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "override"),
 			"fun operator x():\n        § 1 2" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "operator"),
 			"fun native x() -> int" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "native"),
 		)

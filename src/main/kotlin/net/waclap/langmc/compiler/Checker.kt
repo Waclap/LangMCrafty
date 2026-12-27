@@ -190,7 +190,7 @@ internal class Checker(
 		parameters = addParameters(declarations, checked)
 		val body = declaration?.body.orEmpty()
 		val errorCount = scope.errors.size
-		val superCall = (body.firstOrNull() as? Statement.Evaluate)?.expression as? Expression.SuperCall
+		val superCall = ((body.firstOrNull() as? Statement.Evaluate)?.expression as? Expression.SuperCall)?.takeIf { it.name == null }
 		val checkedCall = superCall?.let { checkSuperConstructor(it.line, it.arguments, self) }
 		val checkedBody = checkBlock(if (superCall == null) body else body.drop(1))
 		// 別の行か、読み取れなかった行に、`super(...)` が書かれているかもしれない。
@@ -705,10 +705,7 @@ internal class Checker(
 			if (self == null) CheckedExpression.Invalid(expression.line) else CheckedExpression.Variable(expression.line, self)
 		}
 		is Expression.New -> checkNew(expression)
-		is Expression.SuperCall -> {
-			val call = Expression.Call(expression.line, "super", expression.arguments)
-			invalid(expression.line, ErrorKind.MISPLACED_SUPER_CALL, parts = checkUnknownArguments(call))
-		}
+		is Expression.SuperCall -> checkSuperCall(expression)
 		is Expression.Call -> checkCall(expression)
 		is Expression.Member -> {
 			val names = findClassNames(expression.receiver)
@@ -1129,6 +1126,22 @@ internal class Checker(
 		}
 		checkAccess(line, function.owner, function.name, function.access)
 		return checkFunctionCall(call, function, CheckedExpression.Variable(line, self))
+	}
+
+	/** コンストラクターの最初の行を除く場所に書かれた、`super` の呼び出しを調べる。 */
+	private fun checkSuperCall(superCall: Expression.SuperCall): CheckedExpression {
+		val line = superCall.line
+		val name = superCall.name
+		val call = Expression.Call(line, name ?: "super", superCall.arguments)
+		if (name == null) return invalid(line, ErrorKind.MISPLACED_SUPER_CALL, parts = checkUnknownArguments(call))
+		val self = self ?: return invalid(line, ErrorKind.INSTANCE_IN_STATIC, "super", parts = checkUnknownArguments(call))
+		val owner = scope.file.findParentFunctionOwner(name)
+		if (owner == null && !isUnknownInherited) report(line, ErrorKind.UNKNOWN_MEMBER, scope.file.parent?.name ?: "super", name)
+		val function = owner?.functions?.get(name) ?: return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+		checkAccess(line, function.owner, name, function.access)
+		return checkArguments(call, function.parameters, CheckedExpression.Variable(line, self)) {
+			CheckedExpression.Call(line, function, it, isSuper = true)
+		}
 	}
 
 	/** [receiver] は、インスタンスの関数を呼び出す値。ほかの関数では null。 */

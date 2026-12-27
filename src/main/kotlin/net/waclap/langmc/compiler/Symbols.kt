@@ -68,7 +68,14 @@ internal class ClassSymbol(
 	fun findField(name: String): FieldSymbol? = lineage.firstNotNullOfOrNull { it.fields[name] }
 
 	/** 継承したものも含む関数 [name] が定義されたクラス。ほかのファイルからは使えないものも返す。無ければ null。 */
-	fun findFunctionOwner(name: String): ClassSymbol? = lineage.find { name in it.functions }
+	fun findFunctionOwner(name: String): ClassSymbol? = if (name in functions) this else findParentFunctionOwner(name)
+
+	/** [findFunctionOwner] と同じだが、このクラスの関数を除いて探す。 */
+	fun findParentFunctionOwner(name: String): ClassSymbol? {
+		val owners = lineage.drop(1).filter { name in it.functions }
+		// `private` の関数は継承しないので、ほかにあればそちらを優先する。
+		return owners.find { it.functions[name]?.access != Access.PRIVATE } ?: owners.firstOrNull()
+	}
 
 	/** [storedFields] の番号を、親クラスのフィールドに続けて決める。親クラスから順に呼び出す。 */
 	fun indexFields() {
@@ -130,6 +137,7 @@ internal enum class FunctionKind { STATIC, VIRTUAL, PRIVATE, CONSTRUCTOR }
  * @property owner 関数を登録するクラス。
  * @property parameters 引数。`this` は含まない。
  * @property returnTypes 戻り値の型を返す順に並べたもの。戻り値が無ければ空。
+ * @property isOpen 子クラスで上書きできるか。
  */
 internal class Function(
 	val owner: ClassSymbol,
@@ -138,6 +146,7 @@ internal class Function(
 	val returnTypes: List<Type>,
 	val kind: FunctionKind = FunctionKind.STATIC,
 	val access: Access = Access.PUBLIC,
+	val isOpen: Boolean = false,
 ) {
 	/** VM に登録するシグネチャ。 */
 	val signature = (if (kind == FunctionKind.CONSTRUCTOR) "" else name) +
@@ -147,6 +156,22 @@ internal class Function(
 	/** エラーに表示する名前。`get` と `set` では、フィールドの名前。 */
 	val sourceName: String
 		get() = name.substringAfter("::")
+
+	/** エラーに表示する、名前、引数、戻り値の型。 */
+	val sourceSignature: String
+		get() {
+			val parameters = parameters.joinToString { "${it.name}: ${it.type?.sourceName}" }
+			val returnType = if (returnTypes.isEmpty()) "" else " -> ${returnTypes.joinToString { it.sourceName }}"
+			return "$sourceName($parameters)$returnType"
+		}
+
+	/** 引数と戻り値の型が、[original] を上書きできるものか。間違いのある型は調べない。 */
+	infix fun matches(original: Function): Boolean {
+		fun isSame(type: Type?, other: Type?) = type == other || type == Type.UNKNOWN || other == Type.UNKNOWN
+		return parameters.size == original.parameters.size && returnTypes.size == original.returnTypes.size &&
+			parameters.zip(original.parameters).all { (parameter, other) -> isSame(parameter.type, other.type) } &&
+			returnTypes.zip(original.returnTypes).all { (type, other) -> isSame(type, other) }
+	}
 }
 
 /**

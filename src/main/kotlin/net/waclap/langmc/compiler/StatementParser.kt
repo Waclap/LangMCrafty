@@ -795,7 +795,7 @@ internal class StatementParser(
 		if (name.text == "when") return parseWhen(name)
 		if (name.text == "this") return Expression.This(name.line)
 		if (name.text == "new") return parseNew(name.line)
-		if (name.text == "super" && accept("(")) return Expression.SuperCall(name.line, parseArguments("super"))
+		if (name.text == "super") return parseSuper(name.line)
 		if (name.text in UNSUPPORTED_KEYWORDS) unsupported(name)
 		checkName(name)
 		if (current.text == "<" && startsTypeArguments(index)) unsupported(current)
@@ -804,6 +804,18 @@ internal class StatementParser(
 		} else {
 			Expression.Variable(name.line, name.text)
 		}
+	}
+
+	/** `super` の次から、引数の `)` までを読む。 */
+	private fun parseSuper(line: Int): Expression {
+		if (accept("(")) return Expression.SuperCall(line, name = null, parseArguments("super"))
+		if (!accept(".")) fail(emptySet())
+		val name = current
+		if (name !is Token.Name) fail(emptySet())
+		index++
+		// 型引数。
+		if (!accept("(")) fail(setOf("<"))
+		return Expression.SuperCall(name.line, name.text, parseArguments(name.text))
 	}
 
 	/** 短い名前か、パッケージから書いたクラス名を、[current] の [name] から読む。 */
@@ -948,7 +960,7 @@ internal class StatementParser(
 
 		/** クラスの `fun` に書ける修飾子のうち、まだ対応していないもの。 */
 		val UNSUPPORTED_METHOD_MODIFIERS =
-			UNSUPPORTED_FUNCTION_MODIFIERS + setOf(Modifier.STATIC, Modifier.ABSTRACT, Modifier.OVERRIDE)
+			UNSUPPORTED_FUNCTION_MODIFIERS + setOf(Modifier.STATIC, Modifier.ABSTRACT)
 
 		/** フィールドに書ける修飾子のうち、まだ対応していないもの。 */
 		val UNSUPPORTED_FIELD_MODIFIERS = setOf(Modifier.STATIC, Modifier.OVERRIDE)
@@ -960,9 +972,9 @@ internal class StatementParser(
 		val SIGNS = setOf("-", "+")
 
 		/** まだ対応していない式を始める語。 */
-		val UNSUPPORTED_KEYWORDS = setOf("super", "instance", "null")
+		val UNSUPPORTED_KEYWORDS = setOf("instance", "null")
 
 		/** 式を始める語のうち、対応しているもの。 */
-		val VALUE_KEYWORDS = setOf("if", "when", "true", "false", "new", "this")
+		val VALUE_KEYWORDS = setOf("if", "when", "true", "false", "new", "this", "super")
 	}
 }

@@ -259,11 +259,13 @@ internal sealed interface CheckedExpression {
 	 * [function] の呼び出し。[arguments] の型は、[Function.parameters] と同じ。インスタンスの関数では、その前に `this` の値を加える。
 	 *
 	 * 親クラスのコンストラクターなら、`this` のインスタンスに対して実行する。
+	 * [isSuper] なら、`this` の実際のクラスで上書きされていても、[function] を実行する。
 	 */
 	class Call(
 		override val line: Int,
 		val function: Function,
 		val arguments: List<CheckedExpression>,
+		val isSuper: Boolean = false,
 	) : CheckedExpression {
 		override val valueTypes = function.returnTypes
 		override val type = when (valueTypes.size) {

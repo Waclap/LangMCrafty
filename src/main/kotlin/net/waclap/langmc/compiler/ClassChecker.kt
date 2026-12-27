@@ -231,7 +231,9 @@ internal class ClassChecker(private val scope: FileScope) {
 		val returnTypes = header.returnTypes?.map(scope::resolveType) ?: listOf(Type.UNKNOWN)
 		val access = declaration.modifiers.access ?: Access.PUBLIC
 		val kind = if (isMethod) access.methodKind else FunctionKind.STATIC
-		val function = createFunction(header.name.orEmpty(), header.parameters, returnTypes, kind, access)
+		val overridden = if (isMethod) findOverridden(header.name.orEmpty()) else emptyList()
+		val isOpen = Modifier.OPEN in declaration.modifiers
+		val function = createFunction(header.name.orEmpty(), header.parameters, returnTypes, kind, access, isOpen, overridden)
 		// どの名前のつもりか分からないので、どれを呼び出してもエラーを追加しない。
 		for (name in header.otherNames) functions.putIfAbsent(name, null)
 		val name = header.name ?: return function
@@ -242,8 +244,10 @@ internal class ClassChecker(private val scope: FileScope) {
 			scope.report(declaration.line, ErrorKind.RESERVED_FUNCTION_NAME, name)
 		} else if (isDuplicate) {
 			scope.report(declaration.line, ErrorKind.DUPLICATE_FUNCTION, name)
+		} else if (isMethod && header.returnTypes != null) {
+			checkOverride(declaration, function, overridden)
 		}
-		val hasValidParameters = checkParameters(header.parameters)
+		val hasValidParameters = checkParameters(header.parameters, isOverride = Modifier.OVERRIDE in declaration.modifiers)
 		// どの定義や引数のつもりか分からないときは、呼び出しの間違いを報告しない。
 		val isUnknown = isReserved || isDuplicate || Type.UNKNOWN in function.returnTypes || !hasValidParameters
 		functions[name] = if (isUnknown) null else function
@@ -252,31 +256,60 @@ internal class ClassChecker(private val scope: FileScope) {
 
 	/** 親クラスの、このクラスで使える関数 [name]。無いか、間違いがあって呼び出し方が分からなければ null。 */
 	private fun findInherited(name: String): Function? =
-		scope.file.parent?.findFunctionOwner(name)?.functions?.get(name)?.takeIf { it.access != Access.PRIVATE }
+		scope.file.findParentFunctionOwner(name)?.functions?.get(name)?.takeIf { it.access != Access.PRIVATE }
 
-	/** [parameters] に値を渡す方法が決まれば true。デフォルト値の無い引数が、デフォルト値のある引数より後にあれば報告する。 */
-	private fun checkParameters(parameters: List<Parameter>): Boolean {
+	/** このクラスの関数 [name] が上書きする関数。間違いがあって呼び出し方が分からないものは含まない。 */
+	private fun findOverridden(name: String): List<Function> = listOfNotNull(findInherited(name))
+
+	/** [declaration] の [function] が、[overridden] を正しく上書きしていることを確かめる。 */
+	private fun checkOverride(declaration: FunctionDeclaration, function: Function, overridden: List<Function>) {
+		val line = declaration.line
+		val name = function.name
+		val isOverride = Modifier.OVERRIDE in declaration.modifiers
+		if (isOverride && overridden.isEmpty() && !isUnknownInherited(name)) scope.report(line, ErrorKind.NOTHING_TO_OVERRIDE, name)
+		val original = overridden.find { !it.isOpen } ?: overridden.firstOrNull() ?: return
+		if (!original.isOpen) return scope.report(line, ErrorKind.OVERRIDE_NOT_OPEN, name, original.owner.name)
+		if (!isOverride) return scope.report(line, ErrorKind.MISSING_OVERRIDE, name, original.owner.name)
+		overridden.find { function.access > it.access }
+			?.let { scope.report(line, ErrorKind.NARROWER_ACCESS, name, it.access.name.lowercase()) }
+		overridden.find { !(function matches it) }
+			?.let { scope.report(line, ErrorKind.OVERRIDE_MISMATCH, name, it.owner.name, it.sourceSignature) }
+		for (parameter in declaration.header.parameters) {
+			if (parameter.default != null) scope.report(parameter.line, ErrorKind.OVERRIDE_DEFAULT_VALUE, parameter.name)
+		}
+	}
+
+	/** 関数 [name] を継承しているかもしれないが、間違いがあって分からないか。 */
+	private fun isUnknownInherited(name: String): Boolean =
+		scope.file.hasUnknownInheritance || scope.file.lineage.drop(1).any { name in it.functions && it.functions[name] == null }
+
+	/** [parameters] に値を渡す方法が決まれば true。デフォルト値の無い引数が、デフォルト値の書かれた引数より後にあれば報告する。 */
+	private fun checkParameters(parameters: List<Parameter>, isOverride: Boolean = false): Boolean {
 		val required = parameters.dropWhile { it.default == null }.find { it.default == null }
-			// 名前の重複は、引数を変数として宣言するときに報告する。
-			?: return parameters.distinctBy { it.name }.size == parameters.size
+		// 名前の重複は、引数を変数として宣言するときに報告する。上書きする関数には、デフォルト値そのものを書けない。
+		if (required == null || isOverride) return parameters.distinctBy { it.name }.size == parameters.size
 		scope.report(required.line, ErrorKind.MISSING_DEFAULT_VALUE, required.name)
 		return false
 	}
 
+	/** [declarations] の引数を持つ関数を作る。[overridden] は、上書きする関数。 */
 	private fun createFunction(
 		name: String,
 		declarations: List<Parameter>,
 		returnTypes: List<Type>,
 		kind: FunctionKind = FunctionKind.STATIC,
 		access: Access = Access.PUBLIC,
+		isOpen: Boolean = false,
+		overridden: List<Function> = emptyList(),
 	): Function {
-		val parameters = declarations.map { parameter ->
+		val parameters = declarations.mapIndexed { index, parameter ->
 			val type = scope.resolveType(parameter.type)
 			// `:` は言語の名前に使えないので、スクリプトの関数と重ならない。
 			val default = parameter.default?.let { Function(scope.file, "$name:${parameter.name}", emptyList(), listOf(type)) }
-			FunctionParameter(parameter.name, type, default)
+			val originalDefault = overridden.firstNotNullOfOrNull { it.parameters.getOrNull(index)?.default }
+			FunctionParameter(parameter.name, type, originalDefault ?: default)
 		}
-		return Function(scope.file, name, parameters, returnTypes, kind, access)
+		return Function(scope.file, name, parameters, returnTypes, kind, access, isOpen)
 	}
 }
 
