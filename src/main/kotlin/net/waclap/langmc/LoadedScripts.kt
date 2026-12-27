@@ -37,20 +37,37 @@ class LoadedScripts(
 		vm.resetInstructionCount()
 	}
 
-	/**
-	 * スクリプト [name] を実行し、戻り値を返す。途中で止まれば、理由を報告して null を返す。
-	 *
-	 * 実行者、位置、向き、ワールドは [source] のまま変えず、権限レベルは 2 にして、コマンドの成功と失敗のメッセージを出さない。
-	 */
-	private fun run(name: String, source: CommandSourceStack): Int? = try {
-		vm.withSource(source.withPermission(LevelBasedPermissionSet.GAMEMASTER).withSuppressedOutput()) {
-			invokeStatic(name, "main()I")
-			popInt()
+	/** `tick` の項目を [source] で順に実行する。命令数の上限に達したら、残りの項目を実行しない。 */
+	fun runTick(source: CommandSourceStack) {
+		for (name in tick) {
+			try {
+				invoke(name, source)
+			} catch (exception: McvmRuntimeException) {
+				reportStop(name, exception)
+				// 残りの項目も、同じティックではすぐに打ち切られる。
+				if (exception is McvmInstructionLimitException) return
+			}
 		}
+	}
+
+	/** スクリプト [name] を実行し、戻り値を返す。途中で止まれば、理由を報告して null を返す。 */
+	private fun run(name: String, source: CommandSourceStack): Int? = try {
+		invoke(name, source)
 	} catch (exception: McvmRuntimeException) {
 		reportStop(name, exception)
 		null
 	}
+
+	/**
+	 * スクリプト [name] を実行し、戻り値を返す。
+	 *
+	 * 実行者、位置、向き、ワールドは [source] のまま変えず、権限レベルは 2 にして、コマンドの成功と失敗のメッセージを出さない。
+	 */
+	private fun invoke(name: String, source: CommandSourceStack): Int =
+		vm.withSource(source.withPermission(LevelBasedPermissionSet.GAMEMASTER).withSuppressedOutput()) {
+			invokeStatic(name, "main()I")
+			popInt()
+		}
 
 	/** スクリプト [name] の実行を止めた [exception] を報告する。 */
 	private fun reportStop(name: String, exception: McvmRuntimeException) {

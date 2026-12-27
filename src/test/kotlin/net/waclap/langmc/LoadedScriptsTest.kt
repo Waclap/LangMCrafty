@@ -14,6 +14,7 @@ import net.minecraft.world.phys.Vec2
 import net.minecraft.world.phys.Vec3
 import net.waclap.langmc.compiler.CompilerHost
 import net.waclap.mcvm.interpreter.Mcvm
+import net.waclap.mcvm.interpreter.McvmTickClock
 import net.waclap.mcvm.minecraft.currentSource
 
 /** コマンドを使わないスクリプトの実行を確かめる。コマンドの実行には、サーバーが必要になる。 */
@@ -61,6 +62,38 @@ class LoadedScriptsTest {
 
 		assertEquals(emptyList(), reported)
 		assertEquals(0, vm.instructionCount)
+	}
+
+	@Test
+	fun `tick の項目を順に実行し、例外で止まった項目も、次のティックで再び実行する`() {
+		val scripts = load("Error" to "§ print(\"error\")\nval zero = 0\n§ print(1 / zero)", "Last" to "§ print(\"last\")")
+
+		scripts.runTick(source)
+		scripts.runTick(source)
+
+		assertEquals(listOf("error", "last", "error", "last"), printed)
+		assertEquals(listOf("langmc.run.exception"), reported.map { it.key })
+	}
+
+	@Test
+	fun `tick の項目が命令数の上限に達したら、残りの項目を実行せず、1 件だけ報告する`() {
+		val scripts = load(
+			"First" to "§ print(\"first\")",
+			"Loop" to "while true:\n\tvar x = 1",
+			"Last" to "§ print(\"last\")",
+		)
+		var tick = 0L
+		vm.tickClock = McvmTickClock { tick }
+
+		scripts.runTick(source)
+		assertEquals(listOf("first"), printed)
+		assertEquals(listOf("Loop"), reported.map { it.args.first() })
+
+		// 次のティックでは、命令数を数え直して、最初の項目から実行する。
+		tick++
+		scripts.runTick(source)
+		assertEquals(listOf("first", "first"), printed)
+		assertEquals(1, reported.size)
 	}
 
 	@Test
