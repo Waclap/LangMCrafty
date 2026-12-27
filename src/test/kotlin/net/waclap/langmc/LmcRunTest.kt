@@ -319,6 +319,7 @@ class LmcRunTest {
 		val host = CompilerHost(
 			commandExists = { true },
 			findCommandError = { null },
+			findModifierError = { null },
 			print = {
 				if (it.startsWith('/')) {
 					execute(it.drop(1), source = checkNotNull(vm.currentSource))

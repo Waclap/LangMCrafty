@@ -5,6 +5,9 @@ package net.waclap.langmc.compiler
 
 import com.google.gson.JsonParser
 import java.io.File
+import java.lang.reflect.InvocationHandler
+import java.lang.reflect.Method
+import java.lang.reflect.Proxy
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
@@ -56,6 +59,8 @@ val COMMAND_FAILURES = mapOf(
  * - ほかの語: 結果は 1。
  *
  * コンパイル時のコマンドの検査は、[commandExists] と [findCommandError] で決める。省略すると、すべて正しいとみなす。
+ *
+ * 修飾を展開した結果は、修飾の文字列ごとに [expansions] で決める。修飾の検査では、[Expansion.Invalid] だけを間違いとする。
  */
 class ScriptTestKit(
 	commandExists: (name: String) -> Boolean = { true },
@@ -69,10 +74,35 @@ class ScriptTestKit(
 	/** コマンド、表示、警告を、起きた順に並べたもの。 */
 	val events = mutableListOf<String>()
 
+	/** コマンドと表示を、実行したときの文脈と組にして、起きた順に並べたもの。文脈の書き方は [FakeSourceStack] にある。 */
+	val sourcedEvents = mutableListOf<Pair<String, String>>()
+
+	/** `execute` に続けて書く修飾の文字列ごとの、展開の結果。ここに無い修飾を展開すると、テストが失敗する。 */
+	val expansions = mutableMapOf<String, Expansion>()
+
+	/** 展開しようとした修飾を、順に並べたもの。失敗したものも含む。 */
+	val expandedModifiers = mutableListOf<String>()
+
+	private val sources = FakeSourceStack { modifiers ->
+		expandedModifiers += modifiers
+		when (val expansion = expansions[modifiers]) {
+			is Expansion.Targets -> expansion.names
+			is Expansion.Invalid -> throw McvmCommandException(expansion.message)
+			is Expansion.Failed -> throw McvmCommandException(expansion.message)
+			// VM がコマンドの失敗に変換しないように、Error にする。
+			null -> throw AssertionError("展開の結果を決めていない修飾: $modifiers")
+		}
+	}
+
+	/** 文脈スタックに残っている、展開した修飾の数。 */
+	val sourceDepth: Int
+		get() = sources.depth
+
 	val vm: Mcvm = vm.apply {
-		commandExecutor = McvmCommandExecutor { command ->
+		val executor = McvmCommandExecutor { command ->
 			commands += command
 			events += command
+			sourcedEvents += sources.current to command
 			val words = command.removePrefix("execute if ").split(' ')
 			when (words.first()) {
 				"return" -> words[1].toInt()
@@ -82,6 +112,7 @@ class ScriptTestKit(
 				else -> 1
 			}
 		}
+		installSources(executor, sources)
 	}
 
 	val compiler = Compiler(
@@ -89,9 +120,11 @@ class ScriptTestKit(
 		CompilerHost(
 			commandExists,
 			findCommandError,
+			findModifierError = { modifiers -> (expansions[modifiers] as? Expansion.Invalid)?.message },
 			print = {
 				printed += it
 				events += "print: $it"
+				sourcedEvents += sources.current to "print: $it"
 			},
 			warn = { path, line, message ->
 				warnings += Warning(path, line, message)
@@ -141,7 +174,91 @@ class ScriptTestKit(
 
 	fun compile(source: SourceFile): CompileResult = compiler.compile(compiler.parse(source))
 
+	/** 修飾を展開した結果。 */
+	sealed interface Expansion {
+		/** 対象が [names] の順に並ぶ。空なら、対象が 1 つも無い。 */
+		class Targets(vararg names: String) : Expansion {
+			val names: List<String> = names.asList()
+		}
+
+		/** 構文の間違い、使えない修飾、権限の不足。 */
+		class Invalid(val message: String) : Expansion
+
+		/** 構文は正しいが、適用に失敗する。 */
+		class Failed(val message: String) : Expansion
+	}
+
 	companion object {
 		const val CLASS_NAME = "Test"
 	}
 }
+
+/**
+ * VM の内部のインターフェース `VmSourceStack` の、テスト用の実装。モジュールの外では実装できないので、[Proxy] を通して VM に渡す。
+ *
+ * 文脈は、`server/alice/here` のように、最初の文脈 `server` に、適用した対象の名前を外側から順につなげて表す。
+ */
+private class FakeSourceStack(private val expand: (modifiers: String) -> List<String>) : InvocationHandler {
+	/** 展開した対象の反復。最初の対象へ進むまでは、展開する前の文脈 [origin] のまま。 */
+	private class Iteration(val origin: String, val targets: Iterator<String>) {
+		var current = origin
+	}
+
+	private val iterations = mutableListOf<Iteration>()
+
+	val depth: Int
+		get() = iterations.size
+
+	val current: String
+		get() = iterations.lastOrNull()?.current ?: "server"
+
+	override fun invoke(proxy: Any, method: Method, arguments: Array<out Any?>?): Any? {
+		val argument = arguments?.firstOrNull()
+		return when (method.name) {
+			"getDepth" -> depth
+			"expand" -> {
+				val origin = current
+				iterations += Iteration(origin, expand(argument as String).iterator())
+				null
+			}
+			"hasIterationAbove" -> depth > argument as Int
+			"advance" -> advance()
+			"popIteration" -> {
+				iterations.removeLast()
+				null
+			}
+			// 積むのは反復だけなので、どちらも同じ動きになる。
+			"rewind", "dropIterations" -> {
+				while (depth > argument as Int) iterations.removeLast()
+				null
+			}
+			else -> throw UnsupportedOperationException(method.name)
+		}
+	}
+
+	private fun advance(): Boolean {
+		val iteration = iterations.last()
+		if (!iteration.targets.hasNext()) {
+			iterations.removeLast()
+			return false
+		}
+		iteration.current = "${iteration.origin}/${iteration.targets.next()}"
+		return true
+	}
+}
+
+/**
+ * [executor] と [sources] を、修飾の展開に対応した実行器として設定する。
+ *
+ * 公開の `commandExecutor` では展開に対応できないので、VM の内部の `installCommandExecutor` をリフレクションで呼ぶ。
+ */
+private fun Mcvm.installSources(executor: McvmCommandExecutor, sources: FakeSourceStack) {
+	// 内部の関数の名前には、`$` とモジュール名が付く。
+	val install = Mcvm::class.java.methods.single { it.name.startsWith("installCommandExecutor$") && it.parameterCount == 3 }
+	val (_, routeType, sourcesType) = install.parameterTypes
+	val route = createProxy(routeType) { _, _, arguments -> executor.execute(arguments.first() as String) }
+	install.invoke(this, executor, route, createProxy(sourcesType, sources))
+}
+
+private fun createProxy(type: Class<*>, handler: InvocationHandler): Any =
+	Proxy.newProxyInstance(type.classLoader, arrayOf(type), handler)

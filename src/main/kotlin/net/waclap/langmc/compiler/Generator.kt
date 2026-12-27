@@ -86,11 +86,11 @@ private class Output(source: SourceFile) {
 
 	val lines = LineTable(source.path)
 
-	/** 関数の末尾に出力する、コマンドの失敗の処理。 */
+	/** 関数の末尾に出力する、コマンドと修飾の失敗の処理。 */
 	val failureHandlers = mutableListOf<FailureHandler>()
 
-	/** ループの、アンカーの番号。 */
-	val loopAnchors = mutableMapOf<Loop, LoopAnchors>()
+	/** 出力中の文を囲む `while` と execute 的構文。内側のものほど後に並ぶ。 */
+	val activeLoops = mutableListOf<ActiveLoop>()
 
 	val stack = StackUsage()
 }
@@ -144,38 +144,77 @@ private val Type.stackType: StackType
 		else -> StackType.INT
 	}
 
-/** [start] は条件の確認を始める位置、[end] はループの次の位置。 */
-private class LoopAnchors(val start: Int, val end: Int)
+/**
+ * 中身を出力している [loop]。
+ *
+ * [start] は、条件の確認を始めるか、次の対象へ進む位置のアンカー、[end] は、[loop] の次の位置のアンカー。
+ */
+private class ActiveLoop(val loop: Loop, val start: Int, val end: Int, val isSourceBlock: Boolean)
+
+/** [body] を出力した後、[loop] の始まりに戻る。 */
+private fun FrameImage.appendLoopBody(loop: ActiveLoop, body: List<CheckedStatement>, output: Output) {
+	output.activeLoops += loop
+	for (child in body) appendStatement(child, output)
+	output.activeLoops.removeLast()
+	append(I.JMP)
+	appendIndex(loop.start)
+	placeAnchor(loop.end)
+}
+
+/** [loops] の execute 的構文を途中で抜け、元の文脈に戻す。 */
+private fun FrameImage.appendSourcePops(loops: List<ActiveLoop>) {
+	repeat(loops.count { it.isSourceBlock }) { append(I.SRC_POP) }
+}
 
 /**
- * [line] の行のコマンドを実行中に起きた例外の処理。[start] のアンカーに置く。
+ * [line] の行のコマンドか修飾を実行中に起きた例外の処理。[start] のアンカーに置く。
  *
- * [end] は、例外を捕まえる範囲の終わりで、処理の後に戻る位置。[hasResult] なら、戻る前に結果の 0 を積む。
+ * [resume] は、処理の後に戻る位置のアンカー。[hasResult] なら、戻る前に結果の 0 を積む。
+ * [sourceBlock] は、修飾の適用の失敗を処理する execute 的構文。コマンドの失敗では null。
  */
-private class FailureHandler(val line: Int, val start: Int, val end: Int, val hasResult: Boolean)
+private class FailureHandler(
+	val line: Int,
+	val start: Int,
+	val resume: Int,
+	val hasResult: Boolean,
+	val sourceBlock: CheckedStatement.SourceBlock?,
+)
 
 private fun FrameImage.appendFailureHandler(handler: FailureHandler, lines: LineTable) {
 	placeAnchor(handler.start)
 	lines.mark(codeSize, handler.line)
 	// 捕まえた例外は、すでに Object スタックに積まれている。
+	val sourceBlock = handler.sourceBlock
+	if (sourceBlock != null) {
+		val modifiers = sourceBlock.modifiers
+		if (modifiers is CheckedExpression.Constant) appendConstant(modifiers.value) else appendLoad(sourceBlock.text)
+	}
 	appendString(lines.path)
 	appendInt(handler.line)
-	appendCall(RUNTIME_CLASS, COMMAND_FAILED)
+	appendCall(RUNTIME_CLASS, if (sourceBlock == null) COMMAND_FAILED else MODIFIERS_FAILED)
 	if (handler.hasResult) appendInt(0)
 	append(I.JMP)
-	appendIndex(handler.end)
+	appendIndex(handler.resume)
 }
 
 /**
  * [appendCommand] が出力するコマンドを実行し、失敗しても次へ進む。
  *
+ * [sourceBlock] の修飾を適用するときは、失敗したら [resume] のアンカーへ進む。省略すると、[appendCommand] の直後へ進む。
  * 範囲に入る前からスタックにある値は、例外を捕まえた後も残る。範囲の中で取り出した値は戻らないので、
  * コマンドの文字列は、範囲に入る前に変数に置いておく。
  */
-private fun FrameImage.appendProtected(line: Int, hasResult: Boolean, output: Output, appendCommand: () -> Unit) {
+private fun FrameImage.appendProtected(
+	line: Int,
+	hasResult: Boolean,
+	output: Output,
+	sourceBlock: CheckedStatement.SourceBlock? = null,
+	resume: Int? = null,
+	appendCommand: () -> Unit,
+) {
 	val start = createAnchor()
 	val end = createAnchor()
-	val handler = FailureHandler(line, createAnchor(), end, hasResult)
+	val handler = FailureHandler(line, createAnchor(), resume ?: end, hasResult, sourceBlock)
 	output.failureHandlers += handler
 	val entry = addExceptionHandler(start, end, handler.start)
 	append(I.TRY)
@@ -245,24 +284,48 @@ private fun FrameImage.appendStatement(statement: CheckedStatement, output: Outp
 			for (child in content) appendStatement(child, output)
 		}
 		is CheckedStatement.While -> {
-			val anchors = LoopAnchors(start = createAnchor(), end = createAnchor())
-			output.loopAnchors[statement.loop] = anchors
-			placeAnchor(anchors.start)
+			val loop = ActiveLoop(statement.loop, start = createAnchor(), end = createAnchor(), isSourceBlock = false)
+			placeAnchor(loop.start)
 			appendExpression(statement.condition, output)
 			append(I.SETF, I.JEL)
-			appendIndex(anchors.end)
-			for (child in statement.body) appendStatement(child, output)
-			append(I.JMP)
-			appendIndex(anchors.start)
-			placeAnchor(anchors.end)
+			appendIndex(loop.end)
+			appendLoopBody(loop, statement.body, output)
+		}
+		is CheckedStatement.SourceBlock -> {
+			val modifiers = statement.modifiers
+			val loop = ActiveLoop(statement.loop, start = createAnchor(), end = createAnchor(), isSourceBlock = true)
+			if (modifiers !is CheckedExpression.Constant) {
+				appendExpression(modifiers, output)
+				appendStore(statement.text, output.stack)
+			}
+			// 失敗の処理では、修飾とファイルのパスを積む。
+			output.stack.push(listOf(Type.STRING, Type.STRING, Type.INT))
+			appendProtected(statement.line, hasResult = false, output, statement, resume = loop.end) {
+				if (modifiers is CheckedExpression.Constant) {
+					append(I.SRC_WITHD)
+					appendIndex(addStringPool(toText(modifiers.value)))
+				} else {
+					appendLoad(statement.text)
+					append(I.SRC_WITH)
+				}
+			}
+			placeAnchor(loop.start)
+			append(I.SRC_NEXT)
+			appendIndex(loop.end)
+			appendLoopBody(loop, statement.body, output)
 		}
 		is CheckedStatement.Jump -> {
-			val anchors = output.loopAnchors.getValue(statement.loop)
+			val isBreak = statement.kind == JumpKind.BREAK
+			val inner = output.activeLoops.takeLastWhile { it.loop != statement.loop }
+			val target = output.activeLoops[output.activeLoops.lastIndex - inner.size]
+			// `continue` では、対象の `src_next` が続きの対象へ進むので、対象は抜けない。
+			appendSourcePops(if (isBreak) inner + target else inner)
 			append(I.JMP)
-			appendIndex(if (statement.kind == JumpKind.BREAK) anchors.end else anchors.start)
+			appendIndex(if (isBreak) target.end else target.start)
 		}
 		is CheckedStatement.Return -> {
 			appendOperands(statement.values, output)
+			appendSourcePops(output.activeLoops)
 			append(I.RET)
 		}
 	}

@@ -42,12 +42,14 @@ class ScriptParameter(val name: String, val type: Type, val hasDefault: Boolean)
  *
  * @property commandExists 行頭の語が、コマンドとして存在するか。
  * @property findCommandError 固定のコマンドの構文と権限を調べ、間違いの内容を返す。正しければ null。空のコマンドも渡す。
+ * @property findModifierError `execute` に続けて書く修飾の構文と権限を調べ、間違いの内容を返す。正しければ null。修飾は適用しない。
  * @property print `print` の出力先。
  * @property warn 実行時の警告の出力先。
  */
 class CompilerHost(
 	val commandExists: (name: String) -> Boolean,
 	val findCommandError: (command: String) -> String?,
+	val findModifierError: (modifiers: String) -> String?,
 	val print: (text: String) -> Unit,
 	val warn: (path: String, line: Int, message: String) -> Unit,
 )
@@ -125,6 +127,7 @@ enum class ErrorKind {
 	CONSTANT_TEXT_TOO_LONG,
 	INVALID_COMMAND,
 	UNKNOWN_COMMAND,
+	INVALID_MODIFIER,
 	FUNCTION_TOO_LARGE,
 	TOP_LEVEL_TOO_LARGE,
 	TOO_MANY_SCRIPT_RESULTS,

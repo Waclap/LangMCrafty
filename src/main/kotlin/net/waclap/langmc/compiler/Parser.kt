@@ -127,6 +127,7 @@ internal class Parser(private val source: SourceFile) {
 		line.head in BRANCH_HEADS -> parseIf(line)
 		line.head == "when" -> parseWhen(line)
 		line.head == "while" -> parseWhile(line)
+		line.isCode && line.head in SOURCE_KEYWORDS -> parseSourceBlock(line)
 		line.isCode -> parseCode(line)
 		else -> parseCommand(line, line.indent.length)
 	}
@@ -229,6 +230,13 @@ internal class Parser(private val source: SourceFile) {
 			parseBranchStart(line)
 		}
 		return Statement.While(line.number, parser.labels, condition, parseContent(line, errorCount))
+	}
+
+	/** execute 的構文と、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。 */
+	private fun parseSourceBlock(line: SourceLine): Statement {
+		val errorCount = errors.size
+		val modifiers = parseBlockStart(line) { parseSourceModifiers(line) }.orEmpty()
+		return Statement.SourceBlock(line.number, modifiers, parseContent(line, errorCount))
 	}
 
 	/** ブロックを始める [line] を、[parse] で読む。[check] は、同じ行の中身より先に調べる処理。間違いがあれば、報告して null を返す。 */
@@ -679,6 +687,27 @@ private class StatementParser(
 		if (current is Token.End) throw missingBlockColon()
 		expect(":")
 		return condition
+	}
+
+	/** 1 行に並んだ execute 的構文を、行末の `:` まで読む。 */
+	fun parseSourceModifiers(line: SourceLine): List<SourceModifier> {
+		val modifiers = mutableListOf<SourceModifier>()
+		var keywordLine = line.number
+		var keyword = line.head
+		while (true) {
+			expect("(")
+			val argument = parseInParentheses(isInList = false) { parseNested() }
+			expect(")")
+			modifiers += SourceModifier(keywordLine, keyword, argument)
+			if (accept(":")) return modifiers
+
+			val next = current
+			if (next is Token.End) throw missingBlockColon()
+			if (next.text !in SOURCE_KEYWORDS || tokens[index + 1].text != "(") fail(emptySet())
+			keywordLine = next.line
+			keyword = next.text
+			index++
+		}
 	}
 
 	/** `fun` の後が、まだ対応していない書き方の始まりではないことを確かめる。 */

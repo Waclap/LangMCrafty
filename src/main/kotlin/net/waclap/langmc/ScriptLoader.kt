@@ -4,11 +4,14 @@
 package net.waclap.langmc
 
 import com.mojang.brigadier.CommandDispatcher
+import com.mojang.brigadier.context.CommandContext
 import com.mojang.brigadier.context.ContextChain
 import com.mojang.brigadier.exceptions.CommandSyntaxException
+import com.mojang.brigadier.tree.LiteralCommandNode
 import net.fabricmc.loader.api.FabricLoader
 import net.minecraft.commands.CommandSourceStack
 import net.minecraft.commands.Commands
+import net.minecraft.commands.execution.CustomModifierExecutor
 import net.minecraft.network.chat.Component
 import net.minecraft.server.MinecraftServer
 import net.minecraft.server.permissions.LevelBasedPermissionSet
@@ -51,6 +54,7 @@ private fun createHost(server: MinecraftServer, vm: Mcvm, repeatFilter: RepeatFi
 	return CompilerHost(
 		commandExists = { dispatcher.root.getChild(it) != null },
 		findCommandError = { findCommandError(dispatcher, source, it) },
+		findModifierError = { findModifierError(dispatcher, source, it) },
 		print = { text ->
 			val player = vm.currentSource?.player
 			if (player != null) player.sendSystemMessage(Component.literal(text)) else LangMCrafty.logger.info(text)
@@ -66,12 +70,40 @@ internal fun findCommandError(
 	dispatcher: CommandDispatcher<CommandSourceStack>,
 	source: CommandSourceStack,
 	command: String,
+): String? = findSyntaxError(dispatcher, source, command) { context ->
+	// `time query` のように、途中で終わっているコマンドと、空のコマンドは、実行する処理を持たない。
+	ContextChain.tryFlatten(context).isPresent
+}
+
+/**
+ * `execute` に続けて書く [modifiers] を [source] の権限で調べ、間違いの内容を返す。正しければ null。修飾は適用しない。
+ *
+ * MCraftyVM が修飾を拒否する条件と同じにする。
+ */
+internal fun findModifierError(
+	dispatcher: CommandDispatcher<CommandSourceStack>,
+	source: CommandSourceStack,
+	modifiers: String,
+): String? = findSyntaxError(dispatcher, source, "execute $modifiers") { context ->
+	generateSequence(context) { it.child }.all { stage ->
+		// `run` と、途中で終わった修飾は、修飾の処理を持たない。`if function` と `unless function` は、独自の仕組みで動く。
+		val modifier = stage.redirectModifier
+		val isStore = stage.nodes.any { (it.node as? LiteralCommandNode<*>)?.literal == "store" }
+		modifier != null && modifier !is CustomModifierExecutor<*> && !isStore
+	}
+}
+
+/** [input] を [source] の権限で解析し、間違いの内容を返す。解析できても、[isComplete] が false なら間違いとする。 */
+private fun findSyntaxError(
+	dispatcher: CommandDispatcher<CommandSourceStack>,
+	source: CommandSourceStack,
+	input: String,
+	isComplete: (CommandContext<CommandSourceStack>) -> Boolean,
 ): String? {
-	val parsed = dispatcher.parse(command, source)
+	val parsed = dispatcher.parse(input, source)
 	return try {
 		Commands.validateParseResults(parsed)
-		// `time query` のように、途中で終わっているコマンドと、空のコマンド。
-		if (ContextChain.tryFlatten(parsed.context.build(command)).isEmpty) {
+		if (!isComplete(parsed.context.build(input))) {
 			throw CommandSyntaxException.BUILT_IN_EXCEPTIONS.dispatcherUnknownCommand().createWithContext(parsed.reader)
 		}
 		null

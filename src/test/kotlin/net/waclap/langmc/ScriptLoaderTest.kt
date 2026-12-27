@@ -4,13 +4,20 @@
 package net.waclap.langmc
 
 import com.mojang.brigadier.CommandDispatcher
+import com.mojang.brigadier.RedirectModifier
 import com.mojang.brigadier.arguments.StringArgumentType
+import com.mojang.brigadier.context.ContextChain
 import com.mojang.brigadier.tree.LiteralCommandNode
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import net.minecraft.commands.CommandSourceStack
 import net.minecraft.commands.Commands
+import net.minecraft.commands.execution.ChainModifiers
+import net.minecraft.commands.execution.CustomModifierExecutor
+import net.minecraft.commands.execution.ExecutionControl
 import net.minecraft.server.permissions.LevelBasedPermissionSet
 import net.waclap.langmc.compiler.CompilerHost
 import net.waclap.mcvm.interpreter.Mcvm
@@ -25,6 +32,7 @@ class ScriptLoaderTest {
 			checkedCommands += command
 			if (command.startsWith("say ")) null else "unknown command"
 		},
+		findModifierError = { null },
 		print = {},
 		warn = { _, _, _ -> },
 	)
@@ -195,6 +203,82 @@ class ScriptLoaderTest {
 		assertEquals(listOf("Good", "Other"), names)
 	}
 
+	@Test
+	fun `正しい修飾には、間違いが無い`() {
+		val names = listOf("run", "store", "function")
+		// `if entity` は、修飾としてもコマンドとしても使える。
+		for (modifiers in listOf("as Alex", "as Alex at Steve", "if entity Alex", "as Alex if entity Alex") + names.map { "as $it" }) {
+			assertNull(modifierError(modifiers), modifiers)
+		}
+	}
+
+	@Test
+	fun `途中で終わる修飾と、使えない修飾を、不明または不完全なコマンドとする`() {
+		val incomplete = listOf("as", "as Alex at", "if entity", "as Alex ")
+		val unsupported = listOf(
+			"run",
+			"run say hi",
+			"as Alex run say hi",
+			"store result",
+			"store result as Alex",
+			"if function",
+			"unless function",
+			"as Alex if function at Alex",
+		)
+		for (modifiers in incomplete + unsupported) {
+			val error = assertNotNull(modifierError(modifiers), modifiers)
+			assertTrue(error.startsWith("Unknown or incomplete command"), "$modifiers: $error")
+		}
+	}
+
+	@Test
+	fun `空の修飾、存在しない修飾、権限の足りない修飾を、間違いとする`() {
+		for (modifiers in listOf("", " ", "unknown", "as Alex unknown", "as Alex run unknown", "admin", "as Alex admin")) {
+			assertNotNull(modifierError(modifiers), modifiers)
+		}
+		val error = modifierError("unknown").orEmpty()
+		assertTrue(error.startsWith("Incorrect argument for command"), error)
+		assertNull(modifierError("admin", LevelBasedPermissionSet.ADMIN))
+	}
+
+	/** `execute` に似せたコマンドツリーで [modifiers] を調べる。どの修飾も、適用するとテストが失敗する。 */
+	private fun modifierError(
+		modifiers: String,
+		permissions: LevelBasedPermissionSet = LevelBasedPermissionSet.GAMEMASTER,
+	): String? {
+		startMinecraft()
+		val dispatcher = CommandDispatcher<CommandSourceStack>()
+		dispatcher.register(Commands.literal("say").then(Commands.argument("text", StringArgumentType.greedyString()).executes { 1 }))
+		val execute = dispatcher.register(Commands.literal("execute"))
+		val modifier = RedirectModifier<CommandSourceStack> { error("must not be applied") }
+		val target = { Commands.argument("target", StringArgumentType.word()).fork(execute, modifier) }
+		val function = { Commands.literal("function").fork(execute, FunctionModifier) }
+		dispatcher.register(
+			Commands.literal("execute")
+				.then(Commands.literal("run").redirect(dispatcher.root))
+				.then(Commands.literal("as").then(target()))
+				.then(Commands.literal("at").then(target()))
+				.then(Commands.literal("if").then(Commands.literal("entity").then(target().executes { 1 })).then(function()))
+				.then(Commands.literal("unless").then(function()))
+				.then(Commands.literal("store").then(Commands.literal("result").fork(execute, modifier)))
+				.then(
+					Commands.literal("admin").requires(Commands.hasPermission(Commands.LEVEL_ADMINS)).fork(execute, modifier),
+				),
+		)
+		return findModifierError(dispatcher, createSource(permissions = permissions), modifiers)
+	}
+
+	/** `if function` と同じ仕組みで動く修飾。 */
+	private object FunctionModifier : CustomModifierExecutor.ModifierAdapter<CommandSourceStack> {
+		override fun apply(
+			source: CommandSourceStack,
+			sources: List<CommandSourceStack>,
+			chain: ContextChain<CommandSourceStack>,
+			modifiers: ChainModifiers,
+			control: ExecutionControl<CommandSourceStack>,
+		) = error("must not be applied")
+	}
+
 	/** `say` と `lmc` があるコマンドツリーで検査し、読み込みの結果と、最後に登録されたスクリプトの名前を返す。 */
 	private fun loadWithCommands(vararg projects: Project): Pair<LoadedScripts, List<String>> {
 		startMinecraft()
@@ -205,6 +289,7 @@ class ScriptLoaderTest {
 		val host = CompilerHost(
 			commandExists = { dispatcher.root.getChild(it) != null },
 			findCommandError = { findCommandError(dispatcher, source, it) },
+			findModifierError = { findModifierError(dispatcher, source, it) },
 			print = {},
 			warn = { _, _, _ -> },
 		)

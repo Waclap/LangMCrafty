@@ -86,6 +86,13 @@ internal sealed interface Statement {
 		val body: List<Statement>,
 	) : Statement
 
+	/** execute 的構文。[modifiers] は書かれた順に並び、間違いがあって読み取れなければ空。 */
+	class SourceBlock(
+		override val line: Int,
+		val modifiers: List<SourceModifier>,
+		val body: List<Statement>,
+	) : Statement
+
 	/** `break` か `continue`。[label] が null なら、一番内側のループに対して働く。 */
 	class Jump(override val line: Int, val kind: JumpKind, val label: String?) : Statement
 
@@ -111,6 +118,9 @@ internal class Branch(val condition: Expression?, val body: List<Statement>)
  * [values] のどれかに合ったときに、[content] を使う。`else` では [values] が null、間違いがあって読み取れなかった `case` では空。
  */
 internal class Case<T>(val values: List<Expression>?, val content: T)
+
+/** `as("@a")` のような 1 つの構文。[keyword] は、`execute` での語と同じ。 */
+internal class SourceModifier(val line: Int, val keyword: String, val argument: Expression)
 
 /** 宣言の種類。[keyword] は、ソースでの行頭の語。 */
 internal enum class DeclarationKind(val keyword: String) {

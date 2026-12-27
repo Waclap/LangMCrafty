@@ -23,18 +23,31 @@ internal const val RUNTIME_CLASS = "lmc:runtime"
  */
 internal const val COMMAND_FAILED = "commandFailed(^mcvm.lang.Exception;T;I)"
 
+/**
+ * 修飾の適用中に捕まえた例外、修飾、ファイルのパス、行番号を受け取る関数。
+ *
+ * 修飾の構文の間違いか権限の不足なら警告を出し、対象が読み込まれていないなどのほかの失敗では何もしない。
+ * コマンドの失敗ではない例外は投げ直す。
+ */
+internal const val MODIFIERS_FAILED = "modifiersFailed(^mcvm.lang.Exception;T;T;I)"
+
 /** VM の命令に無い処理を、[RUNTIME_CLASS] の関数として [vm] に登録する。 */
 internal fun registerRuntime(vm: Mcvm, host: CompilerHost) {
 	vm.createClass(RUNTIME_CLASS).apply {
 		createNativeFun(COMMAND_FAILED).setProcess {
 			val line = it.popInt()
 			val path = it.popString()
-			val exception = it.popObject()
-			if (path == null || exception == null) return@setProcess
-			val isCommandFailure =
-				exception is McvmInstance && exception.mcvmClass isChildOf vm.builtins[BuiltinExceptionKind.COMMAND]
-			if (!isCommandFailure) it.throwException(exception)
-			host.warn(path, line, vm.builtins.messageOf(exception).orEmpty())
+			val message = it.popCommandFailure(vm)
+			if (path != null && message != null) host.warn(path, line, message)
+		}
+		createNativeFun(MODIFIERS_FAILED).setProcess {
+			val line = it.popInt()
+			val path = it.popString()
+			val modifiers = it.popString()
+			val message = it.popCommandFailure(vm)
+			if (path == null || modifiers == null || message == null) return@setProcess
+			// VM は、構文の間違いも適用の失敗も同じ例外にするので、修飾を調べ直して見分ける。
+			if (host.findModifierError(modifiers) != null) host.warn(path, line, message)
 		}
 		createNativeFun("print(T)").setProcess { it.popString()?.let(host.print) }
 		createNativeFun("text(F)T").setProcess { it.pushString(toText(it.popFloat())) }
@@ -101,6 +114,15 @@ internal fun registerRuntime(vm: Mcvm, host: CompilerHost) {
 			it.pushString(format(it.popDouble(), digits))
 		}
 	}
+}
+
+/** 捕まえた例外を取り出し、コマンドの失敗ならメッセージを返す。ほかの例外は投げ直す。 */
+private fun McvmModel.popCommandFailure(vm: Mcvm): String? {
+	val exception = popObject() ?: return null
+	val isCommandFailure =
+		exception is McvmInstance && exception.mcvmClass isChildOf vm.builtins[BuiltinExceptionKind.COMMAND]
+	if (!isCommandFailure) throwException(exception)
+	return vm.builtins.messageOf(exception).orEmpty()
 }
 
 /** `format` の桁数を取り出す。範囲外なら例外を起こす。 */
