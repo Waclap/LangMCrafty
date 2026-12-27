@@ -36,8 +36,12 @@ internal class StatementParser(
 	private val current: Token
 		get() = tokens[index]
 
-	/** 使えない型を書いた、`args` の引数の間違い。 */
-	val typeErrors = mutableListOf<SyntaxException>()
+	/** 残りを続けて読める間違い。 */
+	val recoveredErrors = mutableListOf<SyntaxException>()
+
+	/** 読み終えた修飾子。書かれた順に並ぶ。 */
+	var modifiers = emptySet<Modifier>()
+		private set
 
 	fun parseStatement(line: SourceLine): Statement {
 		val declaration = DeclarationKind.of(line.head)
@@ -105,7 +109,7 @@ internal class StatementParser(
 		return parseParameters { parseArgsType() }
 	}
 
-	/** `args` の引数の型を読む。使えない型は [typeErrors] に加え、残りの引数を続けて読めるようにする。 */
+	/** `args` の引数の型を読む。使えない型は [recoveredErrors] に加え、残りの引数を続けて読めるようにする。 */
 	private fun parseArgsType(): TypeReference {
 		val start = index
 		val name = current
@@ -119,7 +123,7 @@ internal class StatementParser(
 		}
 		val text = tokens.subList(start, index).joinToString("") { it.text }
 		if (type !in ARGS_TYPES || index > start + 1) {
-			typeErrors += SyntaxException(name.line, ErrorKind.UNSUPPORTED_ARGS_TYPE, text)
+			recoveredErrors += SyntaxException(name.line, ErrorKind.UNSUPPORTED_ARGS_TYPE, text)
 		}
 		return TypeReference(name.line, text, isNullable = false)
 	}
@@ -252,14 +256,87 @@ internal class StatementParser(
 		}
 	}
 
-	/** `fun` の後が、まだ対応していない書き方の始まりではないことを確かめる。 */
-	fun checkFunctionStart() {
+	/** `class` の行を、行末の `:` まで読み、修飾子を返す。 */
+	fun parseClassStart(): Set<Modifier> {
+		parseModifiers(unsupported = setOf(Modifier.ABSTRACT)) { true }
+		if (current is Token.End) throw missingBlockColon()
+		// `<` は、型引数の始まり。
+		if (!accept(":")) fail(setOf("<"))
+		return modifiers
+	}
+
+	/** フィールドの宣言を、[line] の行頭の語の次から行の終わりまで読む。修飾子は [modifiers] に入る。 */
+	fun parseField(line: SourceLine): Statement.Declare {
+		val kind = DeclarationKind.of(line.head) ?: error("${line.head} is not a field")
+		parseModifiers(UNSUPPORTED_FIELD_MODIFIERS) { it is Token.Name }
+		return parseSingleDeclare(line.number, kind).also { expectEnd() }
+	}
+
+	/** コンストラクターの行を、修飾子から行末の `:` まで読む。 */
+	fun parseConstructorStart(): List<Parameter> {
+		parseModifiers(unsupported = emptySet()) { true }
+		expect("(")
+		val parameters = parseParameters { parseType() }
+		if (current is Token.End) throw missingBlockColon()
+		if (!accept(":")) fail(emptySet())
+		return parameters
+	}
+
+	/** `get` か `set` の行から読んだ内容。[parameter] は、`set` の引数の名前。[value] は、`get -> 式` の式。 */
+	class AccessorStart(val parameter: String?, val value: Expression?, val hasBlock: Boolean)
+
+	/** `get` か `set` の行を、修飾子から、行の終わりまで読む。 */
+	fun parseAccessorStart(kind: AccessorKind): AccessorStart {
+		parseModifiers(unsupported = emptySet()) { true }
+		var parameter: String? = null
+		if (kind == AccessorKind.GET) {
+			if (accept("->")) return AccessorStart(parameter = null, parseExpression(), hasBlock = false)
+		} else {
+			if (modifiers.isNotEmpty() && current is Token.End) return AccessorStart(parameter = null, value = null, hasBlock = false)
+			expect("(")
+			val name = current
+			if (name !is Token.Name) fail(emptySet())
+			checkName(name)
+			parameter = name.text
+			index++
+			expect(")")
+		}
+		if (current is Token.End) throw missingBlockColon()
+		expect(":")
+		return AccessorStart(parameter, value = null, hasBlock = true)
+	}
+
+	/**
+	 * 順番によらず書ける修飾子を [modifiers] に読む。重複と、2 つ以上のアクセス修飾子は、[recoveredErrors] に加える。
+	 *
+	 * 修飾子は名前にも使えるので、次のトークンから [isModifier] で見分ける。[unsupported] は、まだ対応していない修飾子。
+	 */
+	private fun parseModifiers(unsupported: Set<Modifier>, isModifier: (next: Token) -> Boolean) {
+		val read = linkedSetOf<Modifier>()
+		while (true) {
+			val token = current
+			val modifier = if (token is Token.Name) Modifier.of(token.text) else null
+			if (modifier == null || !isModifier(tokens[index + 1])) break
+			if (modifier in unsupported) unsupported(token)
+			index++
+			val otherAccess = read.find { it.access != null && modifier.access != null }
+			when {
+				modifier in read -> recoveredErrors += SyntaxException(token.line, ErrorKind.DUPLICATE_MODIFIER, modifier.keyword)
+				otherAccess != null -> recoveredErrors +=
+					SyntaxException(token.line, ErrorKind.CONFLICTING_MODIFIERS, otherAccess.keyword, modifier.keyword)
+				else -> read += modifier
+			}
+		}
+		modifiers = read
+	}
+
+	/** `fun` の後の修飾子を読み、その後が、まだ対応していない書き方の始まりではないことを確かめる。 */
+	fun checkFunctionStart(isMember: Boolean) {
+		parseModifiers(if (isMember) UNSUPPORTED_METHOD_MODIFIERS else UNSUPPORTED_FUNCTION_MODIFIERS) { it is Token.Name }
 		val name = current
 		if (name.text in UNSUPPORTED_FUNCTION_STARTS) unsupported(name)
 		if (name !is Token.Name) return
 		val next = tokens[index + 1]
-		// 修飾子は、関数の名前にも使える。
-		if (name.text in MODIFIERS && next.text != "(") unsupported(name)
 		// 拡張関数。
 		if (next.text in UNSUPPORTED_RECEIVER_SUFFIXES) unsupported(next)
 	}
@@ -375,21 +452,27 @@ internal class StatementParser(
 
 	private fun parseDeclare(line: Int, kind: DeclarationKind): Statement {
 		val isConst = kind == DeclarationKind.CONST
+		parseModifiers(unsupported = emptySet()) { it is Token.Name }
+		for (modifier in modifiers) {
+			recoveredErrors += SyntaxException(line, ErrorKind.MISPLACED_MODIFIER, modifier.keyword, kind.keyword)
+		}
 		val name = current
 		if (name !is Token.Name) {
 			// クラスの分解。定数にはできない。
 			if (name.text == "(" && !isConst) unsupported(name)
 			fail(emptySet())
 		}
-		// 修飾子は、変数の名前にも使える。
-		if (name.text in MODIFIERS && tokens[index + 1] is Token.Name) unsupported(name)
+		// 関数の結果は、定数にはできない。
+		return if (tokens[index + 1].text == "," && !isConst) parseReceive(line, kind) else parseSingleDeclare(line, kind)
+	}
+
+	/** 1 つの変数か定数の宣言を、名前から読む。 */
+	private fun parseSingleDeclare(line: Int, kind: DeclarationKind): Statement.Declare {
+		val isConst = kind == DeclarationKind.CONST
+		val name = current
+		if (name !is Token.Name) fail(emptySet())
 		index++
-		if (current.text == ",") {
-			// 関数の結果は、定数にはできない。
-			if (isConst) fail(emptySet())
-			index--
-			return parseReceive(line, kind)
-		}
+		if (current.text == ",") fail(emptySet())
 		checkName(name)
 
 		val type = if (accept(":")) parseType() else null
@@ -507,11 +590,10 @@ internal class StatementParser(
 		}
 	}
 
-	/** [operator] で値を変える対象の [expression] が変数なら、その変数を返す。 */
-	private fun checkTarget(expression: Expression, operator: Token): Expression.Variable = when (expression) {
-		is Expression.Variable -> expression
-		is Expression.Member -> throw SyntaxException(expression.line, ErrorKind.UNSUPPORTED_SYNTAX, ".")
-		else -> throw SyntaxException(operator.line, ErrorKind.INVALID_ASSIGNMENT_TARGET, operator.text)
+	/** [operator] で値を変える対象の [expression] が、変数かメンバーであることを確かめ、そのまま返す。 */
+	private fun checkTarget(expression: Expression, operator: Token): Expression {
+		if (expression is Expression.Variable || expression is Expression.Member) return expression
+		throw SyntaxException(operator.line, ErrorKind.INVALID_ASSIGNMENT_TARGET, operator.text)
 	}
 
 	/** 前置と後置の演算子とキャストも含めて、二項演算子の片側を読む。 */
@@ -697,6 +779,8 @@ internal class StatementParser(
 			return parseChoices(name, condition, "else")
 		}
 		if (name.text == "when") return parseWhen(name)
+		if (name.text == "this") return Expression.This(name.line)
+		if (name.text == "new") return parseNew(name.line)
 		if (name.text in UNSUPPORTED_KEYWORDS) unsupported(name)
 		checkName(name)
 		if (current.text == "<" && startsTypeArguments(index)) unsupported(current)
@@ -705,6 +789,19 @@ internal class StatementParser(
 		} else {
 			Expression.Variable(name.line, name.text)
 		}
+	}
+
+	/** `new` の次から、引数の `)` までを読む。 */
+	private fun parseNew(line: Int): Expression {
+		val start = index
+		val name = current
+		if (name !is Token.Name) fail(emptySet())
+		checkName(name)
+		index = qualifiedNameEnd(start)
+		val className = tokens.subList(start, index).joinToString("") { it.text }
+		// 型引数と、配列の作成。
+		if (!accept("(")) fail(setOf("<", "["))
+		return Expression.New(line, className, parseArguments("new"))
 	}
 
 	/** 値としての `when` の、[name] の次から、`case` の最後までを読む。 */
@@ -825,11 +922,16 @@ internal class StatementParser(
 		/** 戻り値の型の後に続くもののうち、まだ対応していないものの最初の記号。`?:` は、nullable 型とブロックの始まり。 */
 		val UNSUPPORTED_RETURN_SUFFIXES = UNSUPPORTED_TYPE_SUFFIXES + "?:"
 
-		/** 関数や変数の名前の前に書く修飾子。まだ対応していない。 */
-		val MODIFIERS = setOf(
-			"public", "protected", "private", "static", "abstract", "override", "open", "operator", "infix",
-			"source", "native", "literal",
-		)
+		/** `fun` に書ける修飾子のうち、まだ対応していないもの。 */
+		val UNSUPPORTED_FUNCTION_MODIFIERS =
+			setOf(Modifier.OPERATOR, Modifier.INFIX, Modifier.SOURCE, Modifier.NATIVE, Modifier.LITERAL)
+
+		/** クラスの `fun` に書ける修飾子のうち、まだ対応していないもの。 */
+		val UNSUPPORTED_METHOD_MODIFIERS =
+			UNSUPPORTED_FUNCTION_MODIFIERS + setOf(Modifier.STATIC, Modifier.ABSTRACT, Modifier.OVERRIDE)
+
+		/** フィールドに書ける修飾子のうち、まだ対応していないもの。 */
+		val UNSUPPORTED_FIELD_MODIFIERS = setOf(Modifier.STATIC, Modifier.OVERRIDE)
 
 		/** クラスへキャストする値を始める記号。ほかの記号は、括弧で囲んだ変数の後にも続くことがある。 */
 		val CAST_VALUE_START = setOf("(", "~", "!", "#")
@@ -838,9 +940,9 @@ internal class StatementParser(
 		val SIGNS = setOf("-", "+")
 
 		/** まだ対応していない式を始める語。 */
-		val UNSUPPORTED_KEYWORDS = setOf("new", "this", "super", "instance", "null")
+		val UNSUPPORTED_KEYWORDS = setOf("super", "instance", "null")
 
 		/** 式を始める語のうち、対応しているもの。 */
-		val VALUE_KEYWORDS = setOf("if", "when", "true", "false")
+		val VALUE_KEYWORDS = setOf("if", "when", "true", "false", "new", "this")
 	}
 }

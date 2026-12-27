@@ -6,13 +6,25 @@ package net.waclap.langmc.compiler
 /**
  * 1 つのファイルの宣言を調べた結果。
  *
- * @property functions `fun` の宣言と、その関数。書かれた順に並ぶ。
+ * @property functions トップレベルとクラスの `fun` の宣言と、その関数。書かれた順に並ぶ。
  * @property callableFunctions 名前だけで呼び出せる関数。間違いがあって呼び出し方が分からないものは null。
+ * @property fields 読み取れたフィールドの宣言。名前が重複したものも含み、書かれた順に並ぶ。
+ * @property constructors コンストラクターの宣言と、その関数。クラスの定義があって、コンストラクターが書かれていなければ、宣言は null。
  */
 internal class Declarations(
 	val main: Function,
 	val functions: List<Pair<FunctionDeclaration, Function>>,
 	val callableFunctions: Map<String, Function?>,
+	val fields: List<DeclaredField>,
+	val constructors: List<Pair<ConstructorDeclaration?, Function>>,
+)
+
+/** フィールドの宣言と、そのうち検査する `get` と `set`。無ければ null。 */
+internal data class DeclaredField(
+	val declaration: FieldDeclaration,
+	val symbol: FieldSymbol,
+	val getter: AccessorDeclaration?,
+	val setter: AccessorDeclaration?,
 )
 
 /** [scope] のファイルの宣言を調べ、ほかのファイルからも使えるようにする。関数の中身は [Checker] が調べる。 */
@@ -22,11 +34,120 @@ internal class ClassChecker(private val scope: FileScope) {
 	fun check(): Declarations {
 		val script = scope.script.script
 		checkPackage(script.packageDeclaration)
-		val declared = script.functions.map { it to declareFunction(it) }
+		val definition = script.classDeclaration
+		if (definition != null) checkClassModifiers(definition)
+		val methods = definition?.functions.orEmpty().toSet()
+		val declared = (script.functions + methods).sortedBy { it.line }.map { declaration ->
+			val isMethod = declaration in methods
+			checkFunctionModifiers(declaration, definition.takeIf { isMethod })
+			declaration to declareFunction(declaration, isMethod)
+		}
 		val main = createFunction("main", script.parameters, listOf(Type.INT))
 		val isCallable = checkParameters(script.parameters)
 		scope.file.main = main.takeIf { isCallable && !scope.file.hasUnknownMembers }
-		return Declarations(main, declared, functions)
+		val methodNames = methods.flatMap { it.header.otherNames + it.header.name }.toSet()
+		scope.file.functions = functions.filterKeys { it in methodNames }
+		val fields = declareFields(definition?.fields.orEmpty())
+		return Declarations(main, declared, functions, fields, definition?.let(::declareConstructors).orEmpty())
+	}
+
+	private fun checkClassModifiers(definition: ClassDeclaration) {
+		val allowed = setOf(Modifier.PUBLIC, Modifier.PRIVATE, Modifier.OPEN)
+		reportMisplaced(definition.line, definition.modifiers.orEmpty() - allowed, "class")
+	}
+
+	/** [definition] は、関数を定義したクラス。トップレベルの `fun` では null。 */
+	private fun checkFunctionModifiers(declaration: FunctionDeclaration, definition: ClassDeclaration?) {
+		val modifiers = declaration.modifiers
+		val classModifiers = definition?.modifiers
+		val misplaced = when {
+			definition == null -> modifiers
+			// 子クラスから見えない関数は、上書きできない。
+			modifiers.access == Access.PRIVATE -> modifiers.filter { it == Modifier.OPEN }
+			classModifiers != null && Modifier.OPEN !in classModifiers -> modifiers.filter { it == Modifier.OPEN }
+			else -> emptyList()
+		}
+		reportMisplaced(declaration.line, misplaced, "fun")
+	}
+
+	private fun reportMisplaced(line: Int, modifiers: Collection<Modifier>, target: String) {
+		for (modifier in modifiers) scope.report(line, ErrorKind.MISPLACED_MODIFIER, modifier.keyword, target)
+	}
+
+	/** [declarations] のフィールドを決め、名前で使えるようにする。省略された型は、[inferFieldTypes] が決める。 */
+	private fun declareFields(declarations: List<FieldDeclaration>): List<DeclaredField> {
+		val fields = mutableMapOf<String, FieldSymbol>()
+		val declared = mutableListOf<DeclaredField>()
+		for (declaration in declarations) {
+			val name = declaration.name
+			if (!declaration.isValid) {
+				fields.putIfAbsent(name, createUnknownField(name))
+				continue
+			}
+			val field = declareField(declaration)
+			declared += field
+			if (name in fields) scope.report(declaration.line, ErrorKind.DUPLICATE_MEMBER, name)
+			// どの宣言のつもりか分からないので、使う場所の間違いを報告しない。
+			fields[name] = if (name in fields) createUnknownField(name) else field.symbol
+		}
+		scope.file.fields = fields
+		return declared
+	}
+
+	private fun createUnknownField(name: String) =
+		FieldSymbol(scope.file, name, Access.PUBLIC, Access.PUBLIC, isReadOnly = false).apply { knownType = Type.UNKNOWN }
+
+	private fun declareField(declaration: FieldDeclaration): DeclaredField {
+		val isReadOnly = declaration.kind == DeclarationKind.VAL
+		reportMisplaced(declaration.line, declaration.modifiers.filter { it.access == null }, declaration.kind.keyword)
+
+		val accessors = mutableMapOf<AccessorKind, AccessorDeclaration>()
+		for (accessor in declaration.accessors) {
+			val kind = accessor.kind
+			// 読み取りだけを制限することはできない。
+			val misplaced = accessor.modifiers.filter { it.access == null || kind == AccessorKind.GET }
+			reportMisplaced(accessor.line, misplaced, kind.keyword)
+			if (kind in accessors || kind == AccessorKind.SET && isReadOnly) {
+				scope.report(accessor.line, ErrorKind.INVALID_ACCESSOR, kind.keyword)
+			}
+			accessors.putIfAbsent(kind, accessor)
+		}
+
+		val access = declaration.modifiers.access ?: Access.PUBLIC
+		val setterAccess = maxOf(access, accessors[AccessorKind.SET]?.modifiers?.access ?: access)
+		val getter = accessors[AccessorKind.GET]?.takeIf { it.body != null }
+		val setter = accessors[AccessorKind.SET]?.takeIf { it.body != null }
+		val symbol = FieldSymbol(
+			scope.file,
+			declaration.name,
+			access,
+			setterAccess,
+			isReadOnly,
+			getter?.let { access.methodKind },
+			setter?.let { setterAccess.methodKind },
+			setter?.parameter,
+		)
+		if (declaration.type != null) symbol.knownType = scope.resolveType(declaration.type)
+		symbol.isStored = getter == null || declaration.value != null
+		return DeclaredField(declaration, symbol, getter, setter)
+	}
+
+	/** [definition] のコンストラクターを決め、`new` で使えるようにする。 */
+	private fun declareConstructors(definition: ClassDeclaration): List<Pair<ConstructorDeclaration?, Function>> {
+		if (definition.constructors.isEmpty()) {
+			val function = createFunction(CONSTRUCTOR_NAME, emptyList(), emptyList(), FunctionKind.CONSTRUCTOR)
+			scope.file.constructor = function
+			return listOf(null to function)
+		}
+		return definition.constructors.mapIndexed { index, declaration ->
+			if (index > 0) scope.report(declaration.line, ErrorKind.MULTIPLE_CONSTRUCTORS)
+			reportMisplaced(declaration.line, declaration.modifiers, CONSTRUCTOR_NAME)
+			val function = createFunction(CONSTRUCTOR_NAME, declaration.parameters, emptyList(), FunctionKind.CONSTRUCTOR)
+			val hasValidParameters = checkParameters(declaration.parameters)
+			// どのコンストラクターのつもりか分からないときは、`new` の間違いを報告しない。
+			if (hasValidParameters && definition.constructors.size == 1) scope.file.constructor = function
+			declaration to function
+		}
 	}
 
 	/** スクリプト名が名前の規則に合い、[declaration] がフォルダの構成と一致することを確かめる。 */
@@ -48,10 +169,12 @@ internal class ClassChecker(private val scope: FileScope) {
 	}
 
 	/** [declaration] の引数と戻り値の型を決め、名前で呼び出せるようにする。 */
-	private fun declareFunction(declaration: FunctionDeclaration): Function {
+	private fun declareFunction(declaration: FunctionDeclaration, isMethod: Boolean): Function {
 		val header = declaration.header
 		val returnTypes = header.returnTypes?.map(scope::resolveType) ?: listOf(Type.UNKNOWN)
-		val function = createFunction(header.name.orEmpty(), header.parameters, returnTypes)
+		val access = declaration.modifiers.access ?: Access.PUBLIC
+		val kind = if (isMethod) access.methodKind else FunctionKind.STATIC
+		val function = createFunction(header.name.orEmpty(), header.parameters, returnTypes, kind, access)
 		// どの名前のつもりか分からないので、どれを呼び出してもエラーを追加しない。
 		for (name in header.otherNames) functions.putIfAbsent(name, null)
 		val name = header.name ?: return function
@@ -78,13 +201,26 @@ internal class ClassChecker(private val scope: FileScope) {
 		return false
 	}
 
-	private fun createFunction(name: String, declarations: List<Parameter>, returnTypes: List<Type>): Function {
+	private fun createFunction(
+		name: String,
+		declarations: List<Parameter>,
+		returnTypes: List<Type>,
+		kind: FunctionKind = FunctionKind.STATIC,
+		access: Access = Access.PUBLIC,
+	): Function {
 		val parameters = declarations.map { parameter ->
 			val type = scope.resolveType(parameter.type)
 			// `:` は言語の名前に使えないので、スクリプトの関数と重ならない。
 			val default = parameter.default?.let { Function(scope.file, "$name:${parameter.name}", emptyList(), listOf(type)) }
 			FunctionParameter(parameter.name, type, default)
 		}
-		return Function(scope.file, name, parameters, returnTypes)
+		return Function(scope.file, name, parameters, returnTypes, kind, access)
 	}
 }
+
+/** このアクセス修飾子が付いた、インスタンスの関数の種類。 */
+private val Access.methodKind: FunctionKind
+	get() = if (this == Access.PRIVATE) FunctionKind.PRIVATE else FunctionKind.VIRTUAL
+
+/** コンストラクターの、エラーに表示する名前。 */
+private const val CONSTRUCTOR_NAME = "constructor"

@@ -44,11 +44,9 @@ class LineTest {
 			"finally:" to "finally",
 			"throw new Exception()" to "throw",
 			"command public log:" to "command",
-			"class Counter" to "class",
 			"struct Message" to "struct",
 			"enum Type" to "enum",
 			"interface Vector3" to "interface",
-			"constructor():" to "constructor",
 			"L" to "L",
 			"^ x" to "^",
 			"data(message: string)" to "data",
@@ -67,7 +65,8 @@ class LineTest {
 			"1..2" to ".",
 			"{1, 2}" to "{",
 			"{ a, b -> a + b }" to "{",
-			"new Int(1)" to "new",
+			"new Int[1]" to "[",
+			"new Box<Int>()" to "<",
 			"\"1\".toInt()" to ".",
 			// 前置詞付き引数。
 			"f(at \"0 70 0\")" to "at",
@@ -197,7 +196,7 @@ class LineTest {
 	@Test
 	fun `対応していない構文のブロックを飛ばし、その後の行を続けて調べる`() {
 		val source = """
-			class Counter:
+			struct Counter:
 			    val count = 0
 
 			# コメント
@@ -212,7 +211,7 @@ class LineTest {
 		""".trimIndent()
 
 		assertEquals(
-			listOf(unsupported(1, "class"), unsupported(9, "try"), unsupported(12, "throw")),
+			listOf(unsupported(1, "struct"), unsupported(9, "try"), unsupported(12, "throw")),
 			compileErrors(source),
 		)
 	}
@@ -498,7 +497,7 @@ class LineTest {
 		assertErrors("\$ print(1]\n\$ 1 2", unclosed(1, "("), unexpected(2, "2"))
 		assertErrors("\$ print([1)\n\$ 1 2", unclosed(1, "["), unexpected(2, "2"))
 		assertErrors("\$ print({\n1)\n\$ 1 2", unclosed(1, "{"), unexpected(3, "2"))
-		assertErrors("class A(\n    val b = (\nval c = 1 2", unsupported(1, "class"), unexpected(3, "2"))
+		assertErrors("class A(\n    val b = (\nval c = 1 2", unclosed(1, "("), unclosed(2, "("), unexpected(3, "2"))
 
 		val quotes = "\"\"\""
 		assertErrors("\$ f($quotes\nfor\n$quotes, 1\n\$ 1 2", unclosed(1, "("), unexpected(4, "2"))

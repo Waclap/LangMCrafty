@@ -3,7 +3,7 @@
 
 package net.waclap.langmc.compiler
 
-/** 検査済みの関数。[line] は定義の行。[locals] は、引数の値を入れる [parameters] も含む。 */
+/** 検査済みの関数。[line] は定義の行。[parameters] は、`this` があれば最初に含む。[locals] は、引数の値を入れる [parameters] も含む。 */
 internal class CheckedFunction(
 	val line: Int,
 	val function: Function,
@@ -35,6 +35,8 @@ internal class Locals {
 		private set
 	var stringCount = 0
 		private set
+	var objectCount = 0
+		private set
 
 	/**
 	 * 実行する直前のコマンドと、適用する直前の修飾を置く一時変数。
@@ -47,6 +49,7 @@ internal class Locals {
 		val holder = when (type) {
 			Type.LONG, Type.DOUBLE -> longCount++
 			Type.STRING -> stringCount++
+			is Type.Reference -> objectCount++
 			else -> 0
 		}
 		return LocalVariable(type, isReadOnly, hasInitialValue, variableCount++, holder)
@@ -211,6 +214,30 @@ internal sealed interface CheckedExpression {
 		override val type = variable.type
 	}
 
+	/** インスタンス [receiver] に保存されている、[field] の値。`get` は通さない。 */
+	class Field(override val line: Int, val receiver: CheckedExpression, val field: FieldSymbol) : CheckedExpression {
+		override val type = field.type
+	}
+
+	/**
+	 * インスタンス [receiver] に保存する [field] の値の変更。`set` は通さない。[value] の型は、[field] の型と同じ。
+	 *
+	 * [line] は、代入先が書かれた行。[receiver] は [value] より後に読み出すので、[value] の計算で変わらない変数にする。
+	 */
+	class AssignField(
+		override val line: Int,
+		val receiver: Variable,
+		val field: FieldSymbol,
+		val value: CheckedExpression,
+	) : CheckedExpression {
+		override val type = field.type
+	}
+
+	/** [constructor] のクラスのインスタンスの作成。[arguments] の型は、[Function.parameters] と同じ。 */
+	class New(override val line: Int, val constructor: Function, val arguments: List<CheckedExpression>) : CheckedExpression {
+		override val type = Type.Reference(constructor.owner)
+	}
+
 	/** [value] を [type] に変換する。 */
 	class Convert(
 		override val line: Int,
@@ -228,7 +255,7 @@ internal sealed interface CheckedExpression {
 		override val type = Type.STRING
 	}
 
-	/** [function] の呼び出し。[arguments] の型は、[Function.parameters] と同じ。 */
+	/** [function] の呼び出し。[arguments] の型は、[Function.parameters] と同じ。インスタンスの関数では、その前に `this` の値を加える。 */
 	class Call(
 		override val line: Int,
 		val function: Function,
@@ -242,10 +269,10 @@ internal sealed interface CheckedExpression {
 		}
 	}
 
-	/** [temporaries] を順に計算して一時変数に入れてから、それを使う [value] を計算する。値が無いことも、複数のこともある。 */
+	/** 一時変数への代入などの [steps] を順に実行して、その値を捨ててから、[value] を計算する。値が無いことも、複数のこともある。 */
 	class WithTemporaries(
 		override val line: Int,
-		val temporaries: List<Assign>,
+		val steps: List<CheckedExpression>,
 		val value: CheckedExpression,
 	) : CheckedExpression {
 		override val type = value.type

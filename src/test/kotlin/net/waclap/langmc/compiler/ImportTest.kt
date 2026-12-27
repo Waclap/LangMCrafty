@@ -110,8 +110,8 @@ class ImportTest {
 	}
 
 	@Test
-	fun `クラスの定義の無いファイルのクラスは、まだ型として使えない`() = assertEquals(
-		listOf(error("User", 1, ErrorKind.UNSUPPORTED_SYNTAX, "Foo"), error("User", 2, ErrorKind.UNSUPPORTED_SYNTAX, "a.Bar")),
+	fun `クラスの定義の無いファイルのクラスは、型として使えない`() = assertEquals(
+		listOf(error("User", 1, ErrorKind.MISSING_CLASS_DEFINITION, "Foo"), error("User", 2, ErrorKind.MISSING_CLASS_DEFINITION, "a.Bar")),
 		compileErrors("User" to "val x: Foo = 1\nfun f(y: a.Bar?) -> int:\n    return y", "Foo" to "", "a.Bar" to "package a"),
 	)
 

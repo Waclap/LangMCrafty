@@ -1035,7 +1035,7 @@ class FunctionTest {
 			"fun int[].f():" to "[",
 			"fun Box<int>.f():" to "<",
 			"fun infix f(a: int) -> int:" to "infix",
-			"fun public static f():" to "public",
+			"fun native f():" to "native",
 			"fun operator f(a: int):" to "operator",
 		)
 		for ((header, text) in headers) {

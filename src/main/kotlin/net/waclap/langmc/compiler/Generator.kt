@@ -55,7 +55,7 @@ internal fun findTooLarge(config: McvmConfig, source: SourceFile, functions: Lis
 		try {
 			scriptClass.appendFunction(function, output)
 			locals.variableCount > config.varListSize || locals.longCount > config.longHolderSize ||
-				locals.stringCount > config.stringHolderSize || output.stack.exceeds(config)
+				locals.stringCount > config.stringHolderSize || locals.objectCount > config.objectHolderSize || output.stack.exceeds(config)
 		} catch (e: McvmDefinitionException) {
 			if (e.error != DefinitionError.POOL_LIMIT_EXCEEDED && e.error != DefinitionError.OPERAND_OUT_OF_RANGE) throw e
 			true
@@ -69,6 +69,7 @@ private fun McvmClass.appendFunction(function: CheckedFunction, output: Output):
 		varSize = function.locals.variableCount,
 		longHolderSize = function.locals.longCount,
 		stringHolderSize = function.locals.stringCount,
+		objectHolderSize = function.locals.objectCount,
 	)
 	return image.apply {
 		output.lines.mark(codeSize, function.line)
@@ -139,6 +140,7 @@ private val Type.stackType: StackType
 	get() = when (this) {
 		Type.LONG, Type.DOUBLE -> StackType.LONG
 		Type.STRING -> StackType.STRING
+		is Type.Reference -> StackType.OBJECT
 		else -> StackType.INT
 	}
 
@@ -245,17 +247,7 @@ private fun FrameImage.appendStatement(statement: CheckedStatement, output: Outp
 			}
 		}
 		is CheckedStatement.InvalidConstant -> error("Line ${statement.line} has a compile error")
-		is CheckedStatement.Evaluate -> {
-			val expression = statement.expression
-			if (expression is CheckedExpression.Assign) {
-				// 値を使わないので、スタックに残さない。
-				appendExpression(expression.value, output)
-				appendStore(expression.variable, output.stack)
-			} else {
-				appendExpression(expression, output)
-				for (type in expression.valueTypes.asReversed()) appendDrop(type)
-			}
-		}
+		is CheckedStatement.Evaluate -> appendDiscarded(statement.expression, output)
 		is CheckedStatement.Receive -> {
 			appendExpression(statement.value, output)
 			appendStoreAll(statement.variables, statement.value.valueTypes, output.stack)
@@ -368,6 +360,55 @@ private fun FrameImage.appendOperands(expressions: List<CheckedExpression>, outp
 	for (expression in expressions) expression.valueTypes.forEach(output.stack::release)
 }
 
+/** [expression] を計算し、値をスタックに残さない。 */
+private fun FrameImage.appendDiscarded(expression: CheckedExpression, output: Output) {
+	when (expression) {
+		is CheckedExpression.Assign -> {
+			appendExpression(expression.value, output)
+			appendStore(expression.variable, output.stack)
+		}
+		is CheckedExpression.AssignField -> appendAssignField(expression, output, isValueUsed = false)
+		is CheckedExpression.WithTemporaries -> {
+			for (step in expression.steps) appendDiscarded(step, output)
+			appendDiscarded(expression.value, output)
+		}
+		is CheckedExpression.Variable -> {}
+		else -> {
+			appendExpression(expression, output)
+			for (type in expression.valueTypes.asReversed()) appendDrop(type)
+		}
+	}
+}
+
+/** [assign] の値を保存する。[isValueUsed] なら、式の値として、保存した値をスタックに残す。 */
+private fun FrameImage.appendAssignField(assign: CheckedExpression.AssignField, output: Output, isValueUsed: Boolean) {
+	val stack = output.stack
+	val type = assign.type
+	appendExpression(assign.value, output)
+	if (isValueUsed) {
+		appendDuplicate(type)
+		stack.push(listOf(type, type))
+		stack.hold(type)
+	}
+	val index = assign.field.index
+	if (index == null) {
+		// 保存しない値は、読み取られることが無い。
+		appendDrop(type)
+	} else {
+		stack.holding(type) { appendExpression(assign.receiver, output) }
+		append(
+			when (type.stackType) {
+				StackType.LONG -> I.OSET_L
+				StackType.STRING -> I.OSET_T
+				StackType.OBJECT -> I.OSET_O
+				else -> I.OSET_I
+			},
+		)
+		appendIndex(index)
+	}
+	if (isValueUsed) stack.release(type)
+}
+
 /** [expression] を計算し、値があればスタックに積む。後に続くコードの行は、呼び出す前の行に戻る。 */
 private fun FrameImage.appendExpression(expression: CheckedExpression, output: Output) {
 	val lines = output.lines
@@ -424,14 +465,38 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 			}
 		}
 		is CheckedExpression.Call -> {
+			val function = expression.function
 			appendOperands(expression.arguments, output)
-			appendCall(expression.function.owner.name, expression.function.signature)
+			if (function.kind == FunctionKind.VIRTUAL) {
+				append(I.METHOD)
+				appendIndex(addSignaturePool(function.signature))
+			} else {
+				appendCall(function.owner.name, function.signature)
+			}
+		}
+		is CheckedExpression.Field -> {
+			appendExpression(expression.receiver, output)
+			append(
+				when (expression.type.stackType) {
+					StackType.LONG -> I.OGET_L
+					StackType.STRING -> I.OGET_T
+					StackType.OBJECT -> I.OGET_O
+					else -> I.OGET_I
+				},
+			)
+			appendIndex(expression.field.index ?: error("${expression.field.name} is not stored"))
+		}
+		is CheckedExpression.AssignField -> appendAssignField(expression, output, isValueUsed = true)
+		is CheckedExpression.New -> {
+			appendOperands(expression.arguments, output)
+			// `init` は、引数のほかに、コンストラクターの `this` と、式の値になるインスタンスを積む。
+			output.stack.push(expression.arguments.map { it.type } + expression.type + expression.type)
+			append(I.INIT)
+			appendIndex(addClassPool("^${expression.constructor.owner.name}"))
+			appendIndex(addSignaturePool(expression.constructor.signature))
 		}
 		is CheckedExpression.WithTemporaries -> {
-			for (temporary in expression.temporaries) {
-				appendExpression(temporary.value, output)
-				appendStore(temporary.variable, output.stack)
-			}
+			for (step in expression.steps) appendDiscarded(step, output)
 			appendExpression(expression.value, output)
 		}
 		is CheckedExpression.Run -> {
@@ -498,6 +563,7 @@ private fun FrameImage.appendLoad(variable: LocalVariable) {
 		when (variable.type) {
 			Type.LONG, Type.DOUBLE -> I.PUSH_L
 			Type.STRING -> I.PUSH_T
+			is Type.Reference -> I.PUSH_O
 			else -> I.LOAD
 		},
 	)
@@ -519,6 +585,7 @@ private fun FrameImage.appendStore(variable: LocalVariable, stack: StackUsage) {
 	val pop = when (variable.type) {
 		Type.LONG, Type.DOUBLE -> I.POP_L
 		Type.STRING -> I.POP_T
+		is Type.Reference -> I.POP_O
 		else -> null
 	}
 	if (pop != null) {
@@ -692,7 +759,7 @@ private fun FrameImage.appendToText(type: Type) {
 		Type.LONG -> append(I.L2T)
 		Type.FLOAT, Type.DOUBLE -> appendCall(RUNTIME_CLASS, "text(${type.signature})T")
 		Type.STRING -> {}
-		is Type.Reference -> error("$type is not supported yet")
+		is Type.Reference -> error("${type.sourceName} is not supported yet")
 		Type.NONE, Type.MULTIPLE, Type.UNKNOWN -> error("$type is not a single value")
 	}
 }
@@ -703,6 +770,7 @@ private fun FrameImage.appendDuplicate(type: Type) {
 		when (type) {
 			Type.LONG, Type.DOUBLE -> I.DUP_L
 			Type.STRING -> I.DUP_T
+			is Type.Reference -> I.DUP_O
 			else -> I.DUP_I
 		},
 	)
@@ -713,7 +781,7 @@ private fun FrameImage.appendDrop(type: Type) {
 		Type.BOOL, Type.CHAR, Type.BYTE, Type.SHORT, Type.INT, Type.FLOAT -> append(I.DROP_I)
 		Type.LONG, Type.DOUBLE -> append(I.DROP_L)
 		Type.STRING -> append(I.DROP_T)
-		is Type.Reference -> error("$type is not supported yet")
+		is Type.Reference -> append(I.DROP_O)
 		Type.NONE, Type.MULTIPLE, Type.UNKNOWN -> error("$type is not a single value")
 	}
 }

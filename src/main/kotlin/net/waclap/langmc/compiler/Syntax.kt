@@ -4,7 +4,7 @@
 package net.waclap.langmc.compiler
 
 /**
- * 1 つのファイル。[statements] は、トップレベルのコード。
+ * 1 つのファイル。[statements] は、トップレベルのコード。[functions] は、トップレベルの `fun`。[classDeclaration] は、最初の `class` の定義で、無ければ null。
  *
  * [packageDeclaration] は、書かれていなければ null。[imports] は、書かれた順に並ぶ。[parameters] は `args` の引数で、`args` が無いか、間違いがあれば空。
  */
@@ -14,6 +14,7 @@ internal class Script(
 	val parameters: List<Parameter>,
 	val statements: List<Statement>,
 	val functions: List<FunctionDeclaration>,
+	val classDeclaration: ClassDeclaration?,
 )
 
 /** ファイルの `package`。[name] は、間違いがあって読み取れなければ null。 */
@@ -26,9 +27,100 @@ internal class PackageDeclaration(val line: Int, val name: String?)
  */
 internal class ImportDeclaration(val line: Int, val name: String?, val isPackage: Boolean)
 
+/**
+ * `class` の定義。[fields]、[constructors]、[functions] は、それぞれ書かれた順に並ぶ。
+ *
+ * [modifiers] は、間違いがあって読み取れなければ null。
+ */
+internal class ClassDeclaration(
+	val line: Int,
+	val modifiers: Set<Modifier>?,
+	val fields: List<FieldDeclaration>,
+	val constructors: List<ConstructorDeclaration>,
+	val functions: List<FunctionDeclaration>,
+)
+
+/**
+ * フィールドの宣言。[type] と [value] は、省略されていれば null。
+ *
+ * [isValid] が false なら、間違いがあって読み取れなかった宣言で、[name] を使う場所でエラーを追加しないために残す。
+ */
+internal class FieldDeclaration(
+	val line: Int,
+	val name: String,
+	val kind: DeclarationKind,
+	val modifiers: Set<Modifier>,
+	val type: TypeReference?,
+	val value: Expression?,
+	val accessors: List<AccessorDeclaration>,
+	val isValid: Boolean = true,
+)
+
+/**
+ * フィールドの `get` か `set`。[parameter] は、`set` の引数の名前。
+ *
+ * [body] は、`set private` のように、処理が書かれていなければ null。[hasSyntaxError] は、[FunctionDeclaration.hasSyntaxError] と同じ。
+ */
+internal class AccessorDeclaration(
+	val line: Int,
+	val kind: AccessorKind,
+	val modifiers: Set<Modifier>,
+	val parameter: String?,
+	val body: List<Statement>?,
+	val hasSyntaxError: Boolean,
+)
+
+/** [keyword] は、ソースでの行頭の語。 */
+internal enum class AccessorKind(val keyword: String) {
+	GET("get"),
+	SET("set");
+
+	companion object {
+		/** 行頭の語が [head] の種類。`get` でも `set` でもなければ null。 */
+		fun of(head: String): AccessorKind? = entries.find { it.keyword == head }
+	}
+}
+
+/** コンストラクター。[hasSyntaxError] は、[FunctionDeclaration.hasSyntaxError] と同じ。 */
+internal class ConstructorDeclaration(
+	val line: Int,
+	val modifiers: Set<Modifier>,
+	val parameters: List<Parameter>,
+	val body: List<Statement>,
+	val hasSyntaxError: Boolean,
+)
+
+/** 定義の名前の前に書く修飾子。[access] は、アクセス修飾子でなければ null。 */
+internal enum class Modifier(val keyword: String, val access: Access? = null) {
+	PUBLIC("public", Access.PUBLIC),
+	PROTECTED("protected", Access.PROTECTED),
+	PRIVATE("private", Access.PRIVATE),
+	STATIC("static"),
+	ABSTRACT("abstract"),
+	OVERRIDE("override"),
+	OPEN("open"),
+	OPERATOR("operator"),
+	INFIX("infix"),
+	SOURCE("source"),
+	NATIVE("native"),
+	LITERAL("literal");
+
+	companion object {
+		fun of(keyword: String): Modifier? = entries.find { it.keyword == keyword }
+	}
+}
+
+/** 使える範囲。 */
+internal enum class Access { PUBLIC, PROTECTED, PRIVATE }
+
+/** アクセス修飾子で指定された範囲。書かれていなければ null。 */
+internal val Set<Modifier>.access: Access?
+	get() = firstNotNullOfOrNull { it.access }
+
 /** `fun` で定義した関数。[hasSyntaxError] なら、[body] に書かれていた `return` が、構文木に残っているとは限らない。 */
 internal class FunctionDeclaration(
 	val line: Int,
+	val modifiers: Set<Modifier>,
 	val header: FunctionHeader,
 	val body: List<Statement>,
 	val hasSyntaxError: Boolean,
@@ -179,6 +271,11 @@ internal sealed interface Expression {
 
 	class Variable(override val line: Int, val name: String) : Expression
 
+	class This(override val line: Int) : Expression
+
+	/** インスタンスの作成。[className] は、短い名前か、パッケージから書いた名前。 */
+	class New(override val line: Int, val className: String, val arguments: List<Argument>) : Expression
+
 	/** `a.b` のような、値かクラスのメンバー。[line] は、[name] のある行。 */
 	class Member(override val line: Int, val receiver: Expression, val name: String) : Expression
 
@@ -214,18 +311,18 @@ internal sealed interface Expression {
 
 	class Cast(override val line: Int, val type: TypeReference, val value: Expression) : Expression
 
-	/** [operator] は、複合代入で計算に使う演算子。`=` では null。[line] は、`=` や `+=` のある行。 */
+	/** [target] は、[Variable] か [Member]。[operator] は、複合代入で計算に使う演算子。`=` では null。[line] は、`=` や `+=` のある行。 */
 	class Assign(
 		override val line: Int,
-		val target: Variable,
+		val target: Expression,
 		val operator: BinaryOperator?,
 		val value: Expression,
 	) : Expression
 
-	/** `++` と `--`。[operator] は、`++` なら [BinaryOperator.ADD]、`--` なら [BinaryOperator.SUBTRACT]。 */
+	/** `++` と `--`。[target] は、[Variable] か [Member]。[operator] は、`++` なら [BinaryOperator.ADD]、`--` なら [BinaryOperator.SUBTRACT]。 */
 	class Increment(
 		override val line: Int,
-		val target: Variable,
+		val target: Expression,
 		val operator: BinaryOperator,
 		val isPostfix: Boolean,
 	) : Expression

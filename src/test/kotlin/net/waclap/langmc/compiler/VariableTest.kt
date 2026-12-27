@@ -276,17 +276,10 @@ class VariableTest {
 			"val j: int[] = [1]" to "[",
 			"val k: (int): int = 1" to "(",
 			"val l2 = null" to "null",
-			"val m = this" to "this",
 			"val n = (Player) 1" to "(Player)",
-			"val static o: int = 1" to "static",
-			"var private static q = 1" to "private",
-			"const private S = 1" to "private",
 			"\$ r === 1" to "===",
-			"\$ r.x = 1" to ".",
-			"\$ ++r.x" to ".",
 			"\$ r[0]++" to "[",
-			"\$ this.x += 1" to "this",
-			"\$ (o + q + S) is y" to "is",
+			"\$ 1 is y" to "is",
 		)
 
 		assertErrors(
@@ -295,6 +288,24 @@ class VariableTest {
 				.toTypedArray(),
 		)
 	}
+
+	@Test
+	fun `クラスの外の変数と定数に付けた修飾子を、エラーにする`() = assertErrors(
+		"val static o: int = 1\nvar private public q = 1\nconst private S = 1\nfun f():\n    val open p: string = q + o + S\nval public = 1",
+		error(1, ErrorKind.MISPLACED_MODIFIER, "static", "val"),
+		error(2, ErrorKind.CONFLICTING_MODIFIERS, "private", "public"),
+		error(2, ErrorKind.MISPLACED_MODIFIER, "private", "var"),
+		error(3, ErrorKind.MISPLACED_MODIFIER, "private", "const"),
+		error(5, ErrorKind.MISPLACED_MODIFIER, "open", "val"),
+		error(5, ErrorKind.TOP_LEVEL_VARIABLE, "q"),
+		error(5, ErrorKind.TOP_LEVEL_VARIABLE, "o"),
+	)
+
+	@Test
+	fun `プリミティブ型の値のメンバーへの代入には、まだ対応していない`() = assertErrors(
+		"val r = 1\n\$ r.x = 1\n\$ ++r.x",
+		error(2, ErrorKind.UNSUPPORTED_SYNTAX, "."), error(3, ErrorKind.UNSUPPORTED_SYNTAX, "."),
+	)
 
 	@Test
 	fun `存在しない型名を、書かれた行のエラーにする`() {

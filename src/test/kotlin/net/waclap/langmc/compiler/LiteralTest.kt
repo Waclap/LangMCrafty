@@ -410,11 +410,11 @@ class LiteralTest {
 		assertEquals(
 			listOf(
 				error(1, ErrorKind.UNSUPPORTED_LINE, "throw"),
-				error(4, ErrorKind.UNSUPPORTED_LINE, "class"),
+				error(4, ErrorKind.UNSUPPORTED_LINE, "struct"),
 				error(8, ErrorKind.UNSUPPORTED_LINE, "for"),
 			),
 			compileErrors(
-				"throw f($QUOTES\nfor\n$QUOTES)\nclass A:\n    throw f($QUOTES\nfor\n$QUOTES)\nfor 0..<10: (i)",
+				"throw f($QUOTES\nfor\n$QUOTES)\nstruct A:\n    throw f($QUOTES\nfor\n$QUOTES)\nfor 0..<10: (i)",
 			),
 		)
 	}

@@ -19,8 +19,10 @@ internal class Parser(private val source: SourceFile) {
 	/** 最後に読んだ `if` か `elif` に、ブロックの中身が無かったか。 */
 	private var isBranchEmpty = false
 
-	/** 読み終えた関数。ブロックの中で定義されたものも含む。 */
-	private val functions = mutableListOf<FunctionDeclaration>()
+	/** 読み終えた関数。ブロックの中で定義されたものも含む。クラスの中を読んでいる間は、クラスの関数だけを集める。 */
+	private var functions = mutableListOf<FunctionDeclaration>()
+
+	private var classDeclaration: ClassDeclaration? = null
 
 	private var packageDeclaration: PackageDeclaration? = null
 
@@ -37,7 +39,7 @@ internal class Parser(private val source: SourceFile) {
 
 	fun parse(): Script {
 		val statements = parseBlock(owner = null)
-		return Script(packageDeclaration, imports, parameters, statements, functions)
+		return Script(packageDeclaration, imports, parameters, statements, functions, classDeclaration)
 	}
 
 	/** [owner] のブロックの中身を読む。[owner] が null なら、ファイルの最後まで読む。 */
@@ -60,6 +62,10 @@ internal class Parser(private val source: SourceFile) {
 					functions += parseFunction(line, isTopLevel = owner == null)
 					null
 				}
+				line.head == "class" -> {
+					parseClass(line, isTopLevel = owner == null)
+					null
+				}
 				line.head == "package" -> {
 					parsePackage(line, isAllowed)
 					null
@@ -75,8 +81,8 @@ internal class Parser(private val source: SourceFile) {
 				}
 				else -> parseLine(line)
 			}
-			// 関数の中の間違いは、外側の代入や `break` に影響しない。
-			if (errors.size > errorCount && line.head != "fun" || !isAligned) statements += Statement.Invalid(line.number)
+			// 関数とクラスの中の間違いは、外側の代入や `break` に影響しない。
+			if (errors.size > errorCount && line.head !in DEFINITION_HEADS || !isAligned) statements += Statement.Invalid(line.number)
 			if (statement != null) statements += statement
 		}
 		return statements
@@ -169,7 +175,7 @@ internal class Parser(private val source: SourceFile) {
 		val lexer = createLexer(line)
 		val parser = StatementParser(lexer.tokenize(), depth)
 		val declared = parseHeader(line, lexer, parser) { parseArgs() }
-		parser.typeErrors.forEach(::report)
+		parser.recoveredErrors.forEach(::report)
 		if (declared == null || errors.size > errorCount) {
 			return Statement.InvalidDeclare(line.number, parser.readableHeader(line.number).parameters.map { it.name })
 		}
@@ -187,18 +193,144 @@ internal class Parser(private val source: SourceFile) {
 		null
 	}
 
-	/** `fun` と、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。 */
-	private fun parseFunction(line: SourceLine, isTopLevel: Boolean): FunctionDeclaration {
+	/** `class` と、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。 */
+	private fun parseClass(line: SourceLine, isTopLevel: Boolean) {
+		if (!isTopLevel || classDeclaration != null) {
+			if (isTopLevel) report(line.number, ErrorKind.MULTIPLE_CLASSES) else report(line.number, ErrorKind.UNEXPECTED_TOKEN, line.head)
+			skipStatement(line)
+			return
+		}
 		val errorCount = errors.size
 		val lexer = createLexer(line)
 		val parser = StatementParser(lexer.tokenize(), depth)
-		val header = parseBlockStart(line, lexer, parser, { checkFunctionStart() }) { parseFunctionStart() }
+		val modifiers = parseBlockStart(line, lexer, parser) { parseClassStart() }
+		// 対応していない種類のクラスの中身は、書かれたとおりには調べられない。
+		if (modifiers == null && errors.last().kind == ErrorKind.UNSUPPORTED_SYNTAX) skipBlock(line)
+		if (!hasContent(line) && errors.size == errorCount) report(line.number, ErrorKind.EMPTY_BLOCK)
+
+		val fields = mutableListOf<FieldDeclaration>()
+		val constructors = mutableListOf<ConstructorDeclaration>()
+		val topLevelFunctions = functions
+		functions = mutableListOf()
+		nest(line, line.number) {
+			parseMembers(line, fields, constructors)
+			emptyList<Nothing>()
+		}
+		classDeclaration = ClassDeclaration(line.number, modifiers, fields, constructors, functions)
+		functions = topLevelFunctions
+	}
+
+	/** [owner] のクラスのブロックを読み、フィールドを [fields]、コンストラクターを [constructors]、関数を [functions] に加える。 */
+	private fun parseMembers(
+		owner: SourceLine,
+		fields: MutableList<FieldDeclaration>,
+		constructors: MutableList<ConstructorDeclaration>,
+	) {
+		var isAfterBranch = false
+		readBlock(owner) { line, _ ->
+			// `if` に続く `elif` と `else` は、同じ間違いとみなす。
+			val isContinued = isAfterBranch && line.head in BRANCH_HEADS
+			when (line.head) {
+				"val", "var" -> fields += parseField(line)
+				"constructor" -> constructors += parseConstructor(line)
+				"fun" -> functions += parseFunction(line, isTopLevel = true, isMember = true)
+				"pass" -> parseLine(line)
+				"L", "const" -> {
+					val names = unreadableFields(line, StatementParser(createLexer(line).tokenize(), depth))
+					// 定数を使う場所に、エラーを追加しない。
+					if (line.head == "const") fields += names
+					report(line.number, ErrorKind.UNSUPPORTED_LINE, line.head)
+					skipBlock(line)
+				}
+				else -> {
+					if (!isContinued) report(line.number, ErrorKind.INVALID_CLASS_LINE)
+					skipStatement(line)
+				}
+			}
+			isAfterBranch = line.head == "if" || isContinued
+		}
+	}
+
+	/** フィールドの宣言と、その `get` と `set` を読む。間違いがあれば、名前かもしれない語のすべてを、読み取れなかった宣言として返す。 */
+	private fun parseField(line: SourceLine): List<FieldDeclaration> {
+		val lexer = createLexer(line)
+		val parser = createParser(line, lexer.tokenize())
+		val statement = try {
+			checkErrors(lexer)
+			parser.parseField(line)
+		} catch (e: SyntaxException) {
+			report(e)
+			skipBlock(line)
+			return unreadableFields(line, parser)
+		}
+		parser.recoveredErrors.forEach(::report)
+		val accessors = nest(line, line.number) { parseAccessors(line) }
+		return listOf(
+			FieldDeclaration(line.number, statement.name, statement.kind, parser.modifiers, statement.type, statement.value, accessors),
+		)
+	}
+
+	private fun unreadableFields(line: SourceLine, parser: StatementParser): List<FieldDeclaration> = parser.declaredNames().map {
+		FieldDeclaration(line.number, it, DeclarationKind.VAR, emptySet(), type = null, value = null, emptyList(), isValid = false)
+	}
+
+	/** フィールドの宣言 [owner] のブロックにある `get` と `set` を読む。 */
+	private fun parseAccessors(owner: SourceLine): List<AccessorDeclaration> {
+		val accessors = mutableListOf<AccessorDeclaration>()
+		readBlock(owner) { line, _ ->
+			val kind = AccessorKind.of(line.head)
+			if (kind == null) {
+				report(line.number, ErrorKind.INVALID_CLASS_LINE)
+				skipStatement(line)
+			} else {
+				accessors += parseAccessor(line, kind)
+			}
+		}
+		return accessors
+	}
+
+	private fun parseAccessor(line: SourceLine, kind: AccessorKind): AccessorDeclaration {
+		val errorCount = errors.size
+		val lexer = createLexer(line)
+		val parser = createParser(line, lexer.tokenize())
+		val start = parseBlockStart(line, lexer, parser) { parseAccessorStart(kind) }
+		val value = start?.value
+		val body = when {
+			start == null || start.hasBlock -> parseContent(line, errorCount)
+			value != null -> listOf(Statement.Return(value.line, listOf(value)))
+			else -> null
+		}
+		return AccessorDeclaration(line.number, kind, parser.modifiers, start?.parameter, body, errors.size > errorCount)
+	}
+
+	/** コンストラクターと、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。 */
+	private fun parseConstructor(line: SourceLine): ConstructorDeclaration {
+		val errorCount = errors.size
+		val lexer = createLexer(line)
+		val parser = StatementParser(lexer.tokenize(), depth)
+		val parameters = parseBlockStart(line, lexer, parser) { parseConstructorStart() }
+		val body = parseContent(line, errorCount)
+		return ConstructorDeclaration(
+			line.number,
+			parser.modifiers,
+			parameters ?: parser.readableHeader(line.number).parameters,
+			body,
+			hasSyntaxError = errors.size > errorCount,
+		)
+	}
+
+	/** `fun` と、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。[isMember] は、クラスの関数なら true。 */
+	private fun parseFunction(line: SourceLine, isTopLevel: Boolean, isMember: Boolean = false): FunctionDeclaration {
+		val errorCount = errors.size
+		val lexer = createLexer(line)
+		val parser = StatementParser(lexer.tokenize(), depth)
+		val header = parseBlockStart(line, lexer, parser, { checkFunctionStart(isMember) }) { parseFunctionStart() }
 		// 対応していない書き方の関数の中身は、書かれたとおりには調べられない。
 		if (header == null && errors.last().kind == ErrorKind.UNSUPPORTED_SYNTAX) skipBlock(line)
 		val body = parseContent(line, errorCount)
 		val hasSyntaxError = errors.size > errorCount
 		if (header != null && !isTopLevel) report(line.number, ErrorKind.NESTED_FUNCTION, header.name.orEmpty())
-		return FunctionDeclaration(line.number, header ?: parser.readableHeader(line.number), body, hasSyntaxError)
+		return FunctionDeclaration(line.number, parser.modifiers, header ?: parser.readableHeader(line.number), body, hasSyntaxError)
 	}
 
 	/** [first] の行から、それに続く `elif` と `else` のブロックまでを読む。[isOrphan] は、[first] に対応する `if` が無ければ true。 */
@@ -265,8 +397,12 @@ internal class Parser(private val source: SourceFile) {
 			parser.check()
 			parser.checkBlockContent()
 			checkErrors(lexer)
-			parser.parse().also { parser.expectEnd() }
+			parser.parse().also {
+				parser.expectEnd()
+				parser.recoveredErrors.forEach(::report)
+			}
 		} catch (e: SyntaxException) {
+			parser.recoveredErrors.forEach(::report)
 			report(e)
 			null
 		}
@@ -411,11 +547,12 @@ internal class Parser(private val source: SourceFile) {
 		val lexer = createLexer(line)
 		val parser = createParser(line, lexer.tokenize())
 		return try {
+			if (line.head == "constructor") throw SyntaxException(line.number, ErrorKind.UNEXPECTED_TOKEN, line.head)
 			if (line.head !in SUPPORTED_HEADS) {
 				throw SyntaxException(line.number, ErrorKind.UNSUPPORTED_LINE, line.head)
 			}
 			checkErrors(lexer)
-			parser.parseStatement(line)
+			parser.parseStatement(line).also { parser.recoveredErrors.forEach(::report) }
 		} catch (e: SyntaxException) {
 			report(e)
 			skipBlock(line)
@@ -485,6 +622,7 @@ internal class Parser(private val source: SourceFile) {
 		val CLOSING_BRACKETS = setOf(")", "]", "}")
 		val BRANCH_HEADS = setOf("elif", "else")
 		val CASE_HEADS = setOf("case", "else")
+		val DEFINITION_HEADS = setOf("fun", "class")
 
 		/** [parseContent] で、中身が無いことを報告しないときに渡す間違いの数。 */
 		const val NO_EMPTY_CHECK = -1

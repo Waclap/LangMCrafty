@@ -6,20 +6,20 @@ package net.waclap.langmc.compiler
 import java.util.BitSet
 
 /**
- * 初期値の無い変数の、ある場所まで来たときの状態。変数を宣言する前は、どちらの集合にも入らない。
+ * 初期値の無い変数とフィールドの、ある場所まで来たときの状態。変数を宣言する前は、どちらの集合にも入らない。
  *
- * 集合の要素は [LocalVariable.index]。変数が多くても複製に時間がかからないように、ビットで表す。作った後は変更しない。
+ * 集合の要素は、[LocalVariable.index] か、[ConstructorFields] が割り当てた番号。変数が多くても複製に時間がかからないように、ビットで表す。作った後は変更しない。
  *
  * @property unassigned 値が入っていない可能性のある変数。ほかの変数には、必ず値が入っている。
  * @property assigned 値が入っている可能性のある変数。
  */
 private class Assignments(val unassigned: BitSet, val assigned: BitSet)
 
-private operator fun BitSet.contains(variable: LocalVariable): Boolean = this[variable.index]
+private operator fun BitSet.contains(index: Int): Boolean = this[index]
 
-private operator fun BitSet.plus(variable: LocalVariable): BitSet = copy().apply { set(variable.index) }
+private operator fun BitSet.plus(index: Int): BitSet = copy().apply { set(index) }
 
-private operator fun BitSet.minus(variable: LocalVariable): BitSet = copy().apply { clear(variable.index) }
+private operator fun BitSet.minus(index: Int): BitSet = copy().apply { clear(index) }
 
 private operator fun BitSet.plus(other: BitSet): BitSet = copy().apply { or(other) }
 
@@ -33,15 +33,42 @@ private infix fun Assignments?.or(other: Assignments?): Assignments? = when {
 }
 
 /**
+ * 調べるコンストラクターで値を入れるフィールド。
+ *
+ * @param fields 値を保存するフィールド。
+ * @param firstIndex [fields] に順に割り当てる番号の最初のもの。ローカル変数の番号と重ならないようにする。
+ * @property self `this` の値を入れた変数。
+ * @property required 初期値の無いフィールドと、値を入れ忘れたときに報告する行。
+ */
+internal class ConstructorFields(
+	val self: LocalVariable,
+	fields: List<FieldSymbol>,
+	val required: Map<FieldSymbol, Int>,
+	firstIndex: Int,
+) {
+	private val indices = fields.withIndex().associate { (index, field) -> field to firstIndex + index }
+
+	/** [field] に割り当てた番号。このコンストラクターで調べないフィールドでは null。 */
+	operator fun get(field: FieldSymbol): Int? = indices[field]
+
+	/** すべてのフィールドの番号。 */
+	val all: BitSet = BitSet().apply { for (index in indices.values) set(index) }
+}
+
+/**
  * 1 つの関数の中身を実行する順にたどり、値が入っていない可能性のある変数の使用と、`val` への 2 回目の代入を調べる。
  *
+ * コンストラクターでは、[fields] のフィールドも変数と同じように調べる。
  * [Checker] はリテラルの型を決めるために実行と違う順で式を調べることがあるので、検査済みの木を別にたどる。
  */
-internal class AssignmentChecker(private val report: (line: Int, kind: ErrorKind, name: String) -> Unit) {
+internal class AssignmentChecker(
+	private val report: (line: Int, kind: ErrorKind, args: Array<out String>) -> Unit,
+	private val fields: ConstructorFields? = null,
+) {
 	/** 今の場所の状態。到達しない場所では null で、間違いを報告しない。 */
-	private var state: Assignments? = NOTHING_DECLARED
+	private var state: Assignments? = if (fields == null) NOTHING_DECLARED else Assignments(fields.all, BitSet())
 
-	/** 一番内側の `while` か execute 的構文の外で宣言された変数。ブロックの中で代入すると、2 回以上実行される可能性がある。 */
+	/** 一番内側の `while` か execute 的構文の外で宣言された変数と、フィールド。ブロックの中で代入すると、2 回以上実行される可能性がある。 */
 	private var outerVariables = BitSet()
 
 	/** `while` か execute 的構文を `break` で抜けるときの状態。 */
@@ -60,6 +87,17 @@ internal class AssignmentChecker(private val report: (line: Int, kind: ErrorKind
 		for (statement in statements) checkStatement(statement)
 	}
 
+	/** コンストラクターがここで終わるとき、値を入れていない可能性のあるフィールドを報告する。 */
+	fun checkMissingFields() {
+		for ((field, line) in fields?.required.orEmpty()) {
+			if (!isUnassigned(field)) continue
+			reportError(line, ErrorKind.MISSING_FIELD_VALUE, field.name)
+			markReported(field)
+		}
+	}
+
+	private fun reportError(line: Int, kind: ErrorKind, vararg args: String) = report(line, kind, args)
+
 	private fun checkStatement(statement: CheckedStatement) {
 		when (statement) {
 			is CheckedStatement.Command -> checkExpression(statement.command)
@@ -72,7 +110,7 @@ internal class AssignmentChecker(private val report: (line: Int, kind: ErrorKind
 			is CheckedStatement.Receive -> checkExpression(statement.value)
 			is CheckedStatement.Declare -> {
 				names[statement.variable] = statement.name
-				state = state?.let { Assignments(it.unassigned + statement.variable, it.assigned) }
+				state = state?.let { Assignments(it.unassigned + statement.variable.index, it.assigned) }
 			}
 			is CheckedStatement.If -> {
 				var end: Assignments? = null
@@ -99,6 +137,7 @@ internal class AssignmentChecker(private val report: (line: Int, kind: ErrorKind
 			}
 			is CheckedStatement.Return -> {
 				for (value in statement.values) checkExpression(value)
+				checkMissingFields()
 				state = null
 			}
 		}
@@ -167,14 +206,28 @@ internal class AssignmentChecker(private val report: (line: Int, kind: ErrorKind
 			is CheckedExpression.When -> checkSelection(expression.selection) { checkExpression(it) }
 			is CheckedExpression.Assign -> {
 				checkExpression(expression.value)
-				assign(expression)
+				val variable = expression.variable
+				assign(expression.line, variable.index, variable.isReadOnly) { names.getValue(variable) }
 			}
+			is CheckedExpression.Field -> if (isSelf(expression.receiver)) checkFieldUse(expression) else checkExpression(expression.receiver)
+			is CheckedExpression.AssignField -> {
+				val field = expression.field
+				val isOwnField = isSelf(expression.receiver)
+				if (!isOwnField) checkExpression(expression.receiver)
+				checkExpression(expression.value)
+				if (isOwnField) assignField(expression.line, field)
+			}
+			is CheckedExpression.New -> for (argument in expression.arguments) checkExpression(argument)
 			is CheckedExpression.Convert -> checkExpression(expression.value)
 			is CheckedExpression.ToText -> checkExpression(expression.value)
 			is CheckedExpression.Template -> for (part in expression.parts) checkExpression(part)
-			is CheckedExpression.Call -> for (argument in expression.arguments) checkExpression(argument)
+			is CheckedExpression.Call -> {
+				val isOwnMethod = expression.function.kind != FunctionKind.STATIC && isSelf(expression.arguments.first())
+				for (argument in if (isOwnMethod) expression.arguments.drop(1) else expression.arguments) checkExpression(argument)
+				if (isOwnMethod) checkSelfUse(expression.line, expression.function.sourceName)
+			}
 			is CheckedExpression.WithTemporaries -> {
-				for (temporary in expression.temporaries) checkExpression(temporary)
+				for (step in expression.steps) checkExpression(step)
 				checkExpression(expression.value)
 			}
 			is CheckedExpression.Run -> checkExpression(expression.command)
@@ -201,22 +254,62 @@ internal class AssignmentChecker(private val report: (line: Int, kind: ErrorKind
 	}
 
 	private fun checkUse(use: CheckedExpression.Variable) {
+		if (isSelf(use)) return checkSelfUse(use.line, "this")
 		val current = state ?: return
 		val variable = use.variable
-		if (variable !in current.unassigned || isInInvalidConstant) return
-		report(use.line, ErrorKind.UNASSIGNED_VARIABLE, names.getValue(variable))
+		if (variable.index !in current.unassigned || isInInvalidConstant) return
+		reportError(use.line, ErrorKind.UNASSIGNED_VARIABLE, names.getValue(variable))
 		// 同じ原因の間違いを、後の行で繰り返さない。
-		state = Assignments(current.unassigned - variable, current.assigned)
+		state = Assignments(current.unassigned - variable.index, current.assigned)
 	}
 
-	private fun assign(assign: CheckedExpression.Assign) {
-		val current = state ?: return
-		val variable = assign.variable
-		if (variable !in current.unassigned && variable !in current.assigned) return
-		if (variable.isReadOnly && (variable in current.assigned || variable in outerVariables)) {
-			report(assign.line, ErrorKind.READ_ONLY_VARIABLE, names.getValue(variable))
+	/** 調べているコンストラクターの `this` か。 */
+	private fun isSelf(expression: CheckedExpression): Boolean =
+		expression is CheckedExpression.Variable && expression.variable === fields?.self
+
+	private fun isUnassigned(field: FieldSymbol): Boolean {
+		val index = fields?.get(field)
+		if (index == null || isInInvalidConstant) return false
+		return state?.let { index in it.unassigned } == true
+	}
+
+	/** 同じ原因の間違いを繰り返さないように、報告した [field] を、値が入っているものとして扱う。 */
+	private fun markReported(field: FieldSymbol) {
+		val index = fields?.get(field) ?: return
+		state = state?.let { Assignments(it.unassigned - index, it.assigned) }
+	}
+
+	private fun checkFieldUse(use: CheckedExpression.Field) {
+		if (!isUnassigned(use.field)) return
+		reportError(use.line, ErrorKind.UNASSIGNED_FIELD, use.field.name)
+		markReported(use.field)
+	}
+
+	/** 自分のフィールドを読み取るかもしれない [name] の使用の前に、初期値の無いフィールドのすべてに値が入っていることを確かめる。 */
+	private fun checkSelfUse(line: Int, name: String) {
+		val field = fields?.required?.keys?.find(::isUnassigned) ?: return
+		reportError(line, ErrorKind.USE_BEFORE_ASSIGNED, name, field.name)
+		markReported(field)
+	}
+
+	private fun assignField(line: Int, field: FieldSymbol) {
+		val index = fields?.get(field)
+		if (index != null) {
+			assign(line, index, field.isReadOnly) { field.name }
+		} else if (field.isReadOnly && !field.isStored && state != null) {
+			// 値を保存しない `val` に、値を入れる方法は無い。
+			reportError(line, ErrorKind.READ_ONLY_VARIABLE, field.name)
 		}
-		state = Assignments(current.unassigned - variable, current.assigned + variable)
+	}
+
+	/** [index] の番号の変数かフィールドに、[line] の行で値を入れる。 */
+	private inline fun assign(line: Int, index: Int, isReadOnly: Boolean, name: () -> String) {
+		val current = state ?: return
+		if (index !in current.unassigned && index !in current.assigned) return
+		if (isReadOnly && (index in current.assigned || index in outerVariables)) {
+			reportError(line, ErrorKind.READ_ONLY_VARIABLE, name())
+		}
+		state = Assignments(current.unassigned - index, current.assigned + index)
 	}
 
 	private companion object {

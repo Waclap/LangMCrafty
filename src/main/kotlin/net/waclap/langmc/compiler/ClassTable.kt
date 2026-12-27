@@ -7,7 +7,7 @@ package net.waclap.langmc.compiler
 internal class ClassTable(projects: List<SourceProject>) {
 	/** 検査するファイルと、そのクラス。渡された順に並ぶ。 */
 	val files: Map<ParsedScript, ClassSymbol> = projects.flatMap { project ->
-		project.scripts.map { it to ClassSymbol(it.source.className, project, it.hasErrors) }
+		project.scripts.map { it to createSymbol(it, project) }
 	}.toMap()
 
 	private val classes: Map<String, ClassSymbol>
@@ -18,9 +18,21 @@ internal class ClassTable(projects: List<SourceProject>) {
 		// 重複したファイルは、複数のプロジェクトにあることもある。どれを使っても、渡された順によらず同じ結果になるようにする。
 		val unknownClasses = projects
 			.sortedWith(compareBy({ !it.isShared }, { it.path }))
-			.flatMap { project -> project.unknownScripts.map { ClassSymbol(it, project, hasUnknownMembers = true) } }
+			.flatMap { project -> project.unknownScripts.map { ClassSymbol(it, project, ClassKind.NONE, Access.PUBLIC, hasUnknownMembers = true) } }
 		classes = (unknownClasses.asReversed() + files.values).associateBy { it.name }
 		packages = classes.values.map { it.packageName }.toSet()
+	}
+
+	private fun createSymbol(script: ParsedScript, project: SourceProject): ClassSymbol {
+		val declaration = script.script.classDeclaration
+		return ClassSymbol(
+			script.source.className,
+			project,
+			if (declaration == null) ClassKind.NONE else ClassKind.CLASS,
+			// クラスの `protected` は書けない。
+			if (declaration?.modifiers?.access == Access.PRIVATE) Access.PRIVATE else Access.PUBLIC,
+			script.hasErrors,
+		)
 	}
 
 	/** パッケージから書いた [name] のクラス。無ければ null。 */
@@ -107,31 +119,44 @@ internal class FileScope(private val table: ClassTable, val script: ParsedScript
 	private fun findCandidates(name: String): List<ClassSymbol> {
 		if ('.' in name) return listOfNotNull(table[name])
 		return sequenceOf(setOf(file.packageName), importedPackages, setOf("lmc.lang"))
-			.map { packages -> packages.mapNotNull { table[if (it.isEmpty()) name else "$it.$name"] } }
+			.map { packages -> packages.mapNotNull { table[if (it.isEmpty()) name else "$it.$name"] }.filter { it.isAccessible } }
 			.firstOrNull { it.isNotEmpty() }
 			.orEmpty()
 	}
 
-	/** [symbol] を、[line] の行で使ったことを記録する。使えないプロジェクトのクラスなら、報告して null を返す。 */
+	/** このファイルから使えるアクセス修飾子が付いているか。 */
+	private val ClassSymbol.isAccessible: Boolean
+		get() = access == Access.PUBLIC || packageName == file.packageName
+
+	/** [symbol] を、[line] の行で使ったことを記録する。使えないプロジェクトかパッケージのクラスなら、報告して null を返す。 */
 	private fun use(line: Int, symbol: ClassSymbol): ClassSymbol? {
 		if (file.project.isShared && !symbol.project.isShared) {
 			report(line, ErrorKind.SHARED_USES_WORLD, symbol.name)
+			return null
+		}
+		if (!symbol.isAccessible) {
+			report(line, ErrorKind.INACCESSIBLE_CLASS, symbol.name)
 			return null
 		}
 		uses += ClassUse(line, symbol)
 		return symbol
 	}
 
+	/** [resolve] と同じようにクラスを使う。クラスの定義が無ければ報告し、定義に構文エラーがあって内容が分からないときも null を返す。 */
+	fun resolveDefinedClass(line: Int, name: String): ClassSymbol? {
+		val symbol = resolve(line, name)
+		if (symbol == null || symbol.hasUnknownMembers) return null
+		if (symbol.kind == ClassKind.CLASS) return symbol
+		report(line, ErrorKind.MISSING_CLASS_DEFINITION, name)
+		return null
+	}
+
 	/** ソースに書かれた [reference] の型。使えない型なら、エラーを報告する。[reference] が null なら、報告済みとみなす。 */
 	fun resolveType(reference: TypeReference?): Type {
 		if (reference == null) return Type.UNKNOWN
 		val type = findBuiltInType(reference.name)
-		if (type == null) {
-			val symbol = resolve(reference.line, reference.name)
-			// クラスの型には、まだ対応していない。
-			if (symbol != null && !symbol.hasUnknownMembers) report(reference.line, ErrorKind.UNSUPPORTED_SYNTAX, reference.name)
-			return Type.UNKNOWN
-		}
+			?: resolveDefinedClass(reference.line, reference.name)?.let { Type.Reference(it) }
+			?: return Type.UNKNOWN
 		if (!reference.isNullable) return type
 		report(reference.line, ErrorKind.UNSUPPORTED_SYNTAX, "?")
 		return Type.UNKNOWN

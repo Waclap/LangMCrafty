@@ -88,6 +88,14 @@ enum class ErrorKind {
 	CASE_AFTER_ELSE,
 	WRONG_CASE_SEPARATOR,
 	WHEN_NOT_AT_LINE_END,
+	INVALID_CLASS_LINE,
+	MULTIPLE_CLASSES,
+	MULTIPLE_CONSTRUCTORS,
+	DUPLICATE_MEMBER,
+	DUPLICATE_MODIFIER,
+	CONFLICTING_MODIFIERS,
+	MISPLACED_MODIFIER,
+	INVALID_ACCESSOR,
 	JUMP_OUTSIDE_LOOP,
 	SPACED_LABEL,
 	UNKNOWN_LABEL,
@@ -135,6 +143,14 @@ enum class ErrorKind {
 	AMBIGUOUS_CLASS,
 	DUPLICATE_IMPORT,
 	UNKNOWN_MEMBER,
+	MISSING_CLASS_DEFINITION,
+	INSTANCE_IN_STATIC,
+	INACCESSIBLE_CLASS,
+	INACCESSIBLE_MEMBER,
+	UNKNOWN_FIELD_TYPE,
+	MISSING_FIELD_VALUE,
+	UNASSIGNED_FIELD,
+	USE_BEFORE_ASSIGNED,
 	SHARED_USES_WORLD,
 	PROJECT_STOPPED,
 	INVALID_NAME,
@@ -221,13 +237,14 @@ class Compiler internal constructor(
 		val table = ClassTable(listOf(libraryProject) + projects)
 		val scopes = table.files.map { (script, file) -> FileScope(table, script, file) }
 		// ほかのファイルの `main` も呼び出せるように、すべてのファイルの宣言を調べてから、中身を調べる。
-		val declarations = scopes.map { ClassChecker(it).check() }
-		val files = scopes.zip(declarations, ::check).groupBy { it.project }
+		val declarations = scopes.associateWith { ClassChecker(it).check() }
+		inferFieldTypes(declarations) { scope, declared -> Checker(FileScope(table, scope.script, scope.file), declared, host) }
+		val files = checkSizes(declarations.map { (scope, declared) -> check(scope, declared) }).groupBy { it.project }
 		val checked = (listOf(libraryProject) + projects).associateWith { files[it].orEmpty() }
 
 		val causes = findStopCauses(checked)
 		val running = (checked - causes.keys).values.flatten()
-		val classes = running.map { vm.createClass(it.source.className) }
+		val classes = running.map { vm.createClass(it.source.className, fieldSize = it.symbol.storedFieldCount) }
 		for ((file, scriptClass) in running.zip(classes)) lineTables += generate(scriptClass, file.source, file.functions)
 		val errors = checked.mapValues { (project, files) ->
 			val isStoppedByOther = causes.getOrDefault(project, project) != project
@@ -271,33 +288,48 @@ class Compiler internal constructor(
 
 	/** 検査を終えたファイル。[errors] が空でなければ、[functions] は出力できない。 */
 	private class CheckedFile(
-		val project: SourceProject,
+		val symbol: ClassSymbol,
 		val source: SourceFile,
 		val uses: List<ClassUse>,
 		val functions: List<CheckedFunction>,
 		val errors: List<CompileError>,
-	)
+	) {
+		val project: SourceProject
+			get() = symbol.project
+	}
 
 	private fun check(scope: FileScope, declarations: Declarations): CheckedFile {
 		val source = scope.script.source
 		val functions = Checker(scope, declarations, host).check()
 		// 1 つの行の複数の場所で同じ間違いが見つかったときは、1 件にまとめる。
 		val errors = (scope.script.errors + scope.errors).distinct().sortedBy { it.line }
-		// ほかのファイルの間違いのために調べられなかった式は、出力できない。
-		val canGenerate = errors.isEmpty() && scope.uses.all { it.symbol.main != null }
-		return CheckedFile(
-			scope.file.project,
-			source,
-			scope.uses,
-			functions,
-			if (canGenerate) findSizeErrors(source, functions) else errors,
-		)
+		return CheckedFile(scope.file, source, scope.uses, functions, errors)
+	}
+
+	/** 間違いの無いファイルに、大きすぎて実行できない関数のエラーを加える。 */
+	private fun checkSizes(files: List<CheckedFile>): List<CheckedFile> {
+		val users = mutableMapOf<ClassSymbol, MutableList<ClassSymbol>>()
+		for (file in files) for (use in file.uses) users.getOrPut(use.symbol, ::mutableListOf) += file.symbol
+		// ほかのファイルの間違いのために調べられなかった式は、出力できない。使っているクラスが使うクラスの間違いも影響する。
+		val broken = files.filter { it.errors.isNotEmpty() }.map { it.symbol }.toMutableSet()
+		broken += users.keys.filter { it.main == null }
+		val queue = ArrayDeque(broken)
+		while (queue.isNotEmpty()) {
+			for (user in users[queue.removeFirst()].orEmpty()) if (broken.add(user)) queue += user
+		}
+		return files.map { file ->
+			if (file.symbol in broken) return@map file
+			CheckedFile(file.symbol, file.source, file.uses, file.functions, findSizeErrors(file.source, file.functions))
+		}
 	}
 
 	/** [functions] のうち、大きすぎて実行できない関数のエラー。 */
 	private fun findSizeErrors(source: SourceFile, functions: List<CheckedFunction>): List<CompileError> {
 		// デフォルト値を計算する関数の名前は、`関数名:引数名`。これだけが大きすぎるときも、元の関数の行のエラーにする。
-		val largeNames = findTooLarge(vm.config, source, functions).map { it.function.name.substringBefore(':') }.toSet()
+		val largeNames = findTooLarge(vm.config, source, functions).map { large ->
+			val name = large.function.name
+			if (name == large.function.sourceName) name.substringBefore(':') else name
+		}.toSet()
 		// 省略できる引数の数ごとの `main` も、1 件にまとめる。
 		return functions.filter { it.function.name in largeNames }
 			.distinctBy { it.function.name }
@@ -306,7 +338,7 @@ class Compiler internal constructor(
 	}
 
 	private fun sizeError(source: SourceFile, large: CheckedFunction): CompileError {
-		val name = large.function.name
+		val name = large.function.sourceName
 		return if (name == "main") {
 			CompileError(source.path, large.line, ErrorKind.TOP_LEVEL_TOO_LARGE)
 		} else {
