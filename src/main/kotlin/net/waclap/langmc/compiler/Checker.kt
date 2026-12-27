@@ -497,7 +497,8 @@ internal class Checker(
 
 		val topLevelVariable = topLevelVariables[name]
 		// 間違いのある宣言は、関数の中でも使える定数のつもりだったかもしれない。
-		if (topLevelVariable?.type == Type.UNKNOWN) return topLevelVariable
+		// トップレベルの変数の番号は、この関数の変数の番号と重なるので、そのままでは返さない。
+		if (topLevelVariable?.type == Type.UNKNOWN) return locals.add(Type.UNKNOWN, isReadOnly = false)
 		report(line, if (topLevelVariable == null) ErrorKind.UNKNOWN_VARIABLE else ErrorKind.TOP_LEVEL_VARIABLE, name)
 		return null
 	}

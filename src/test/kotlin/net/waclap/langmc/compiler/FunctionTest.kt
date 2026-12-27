@@ -1020,6 +1020,15 @@ class FunctionTest {
 	)
 
 	@Test
+	fun `型の決まらないトップレベルの変数を関数の中で使っても、ローカル変数の検査に影響しない`() {
+		val unknown = error(2, ErrorKind.UNKNOWN_VARIABLE, "none")
+		// 関数の中の変数 `y` と、トップレベルの変数 `b` は、どちらも 2 番目に宣言されている。
+		fun source(body: String) = "val a = 1\nval b = none\nfun f():\n    val x: int\n    val y: int\n$body"
+		assertErrors(source("    § print(b)\n    § y = 1"), unknown)
+		assertErrors(source("    § b = 1\n    § print(y)"), unknown, error(7, ErrorKind.UNASSIGNED_VARIABLE, "y"))
+	}
+
+	@Test
 	fun `まだ対応していない関数の書き方を、呼び出しや中身にエラーを追加せずに報告する`() {
 		val headers = mapOf(
 			"fun f() -> int, List<int>:" to "<",

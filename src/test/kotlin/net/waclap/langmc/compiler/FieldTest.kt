@@ -158,6 +158,17 @@ class FieldTest : ClassTestKit() {
 	}
 
 	@Test
+	fun `型の決まらないトップレベルの変数をクラスの中で使っても、フィールドの検査に影響しない`() {
+		// `this` に続く最初のフィールドと、トップレベルの変数 `b` は、どちらも 2 番目の番号になる。
+		val unknown = error(2, ErrorKind.UNKNOWN_VARIABLE, "none")
+		assertErrors("val a = 1\nval b = none\nclass:\n    var before = b\n    var after = 1", unknown)
+		assertErrors(
+			"val a = 1\nval b = none\nclass:\n    var c: int\n    constructor():\n        § b = 1",
+			unknown, error(5, ErrorKind.MISSING_FIELD_VALUE, "c"),
+		)
+	}
+
+	@Test
 	fun `get と set を、クラスの中と外の読み書きで呼び出す`() = assertCommands(
 		"""
 			class:
