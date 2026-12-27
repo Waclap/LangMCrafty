@@ -124,6 +124,7 @@ class LoadedScriptsTest {
 		val host = CompilerHost(
 			commandExists = { true },
 			findCommandError = { null },
+			findModifierError = { null },
 			print = {
 				printed += it
 				printSources += vm.currentSource
