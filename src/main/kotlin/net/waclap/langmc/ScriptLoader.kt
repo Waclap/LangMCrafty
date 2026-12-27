@@ -30,6 +30,7 @@ fun loadScripts(server: MinecraftServer): LoadedScripts {
 	val repeatFilter = RepeatFilter { System.nanoTime() / 1_000_000 }
 	return compileProjects(projects, vm, createHost(server, vm, repeatFilter), repeatFilter) { message ->
 		LangMCrafty.logger.error(LangMCrafty.languages.translate(message))
+		sendErrorToOperators(server.playerList.players) { LangMCrafty.languages.translate(message, it) }
 	}
 }
 

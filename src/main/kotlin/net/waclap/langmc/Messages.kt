@@ -7,6 +7,10 @@ import java.nio.file.Path
 import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.nameWithoutExtension
 import kotlin.io.path.readText
+import net.minecraft.ChatFormatting
+import net.minecraft.network.chat.Component
+import net.minecraft.server.level.ServerPlayer
+import net.minecraft.server.permissions.Permissions
 import net.minecraft.util.StrictJsonParser
 
 private const val DEFAULT_LANGUAGE = "en_us"
@@ -37,6 +41,18 @@ fun readLanguages(folder: Path): Languages = Languages(
 		file.nameWithoutExtension to texts.asMap().mapValues { it.value.asString }
 	},
 )
+
+/**
+ * [players] のうち、権限レベル 2 以上のプレイヤーのチャットに、[translate] の結果をエラーとして赤い文字で表示する。
+ *
+ * mod の無いクライアントでも読めるように、プレイヤーの言語を [translate] に渡し、翻訳済みの文字列を送る。
+ */
+fun sendErrorToOperators(players: List<ServerPlayer>, translate: (language: String) -> String) {
+	for (player in players) {
+		if (!player.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER)) continue
+		player.sendSystemMessage(Component.literal(translate(player.clientInformation().language())).withStyle(ChatFormatting.RED))
+	}
+}
 
 /** 同じ内容を、1 分に 1 回だけ通す。[currentMillis] は、戻ることのない時刻を返す。 */
 class RepeatFilter(private val currentMillis: () -> Long) {
