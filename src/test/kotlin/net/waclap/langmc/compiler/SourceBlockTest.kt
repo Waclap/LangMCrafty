@@ -563,6 +563,79 @@ class SourceBlockTest {
 		}
 	}
 
+	@Test
+	fun `修飾の適用に失敗したら、ブロックを実行せずに元の文脈で次へ進み、使えない修飾だけを警告する`() {
+		// 固定の修飾は、1 つずつでは正しく、つなぐと失敗するものにする。
+		val headers = mapOf(
+			"as(\"@a\") on(\"x\"):" to "as @a on x",
+			"as(text):" to "as bad",
+			"as(\"@a\") on(text):" to "as @a on bad",
+		)
+		for ((header, modifiers) in headers) {
+			for (expansion in listOf(Expansion.Invalid("bad modifier"), Expansion.Failed("not loaded"))) {
+				val kit = createKit().apply { expansions[modifiers] = expansion }
+				kit.load(
+					"""
+					var text = "bad"
+					at("@s"):
+					    var i = 0
+					    while i < 2:
+					        § i++
+					        $header
+					            say never
+					            break
+					        say §i
+					say end
+					""".trimIndent().withDollars(),
+				)
+				kit.run()
+
+				val warning = Warning("Test.lmc", 6, "command failed: $modifiers: bad modifier")
+				assertEquals(if (expansion is Expansion.Invalid) listOf(warning, warning) else emptyList(), kit.warnings, header)
+				assertEquals(
+					listOf("server/here" to "say 1", "server/here" to "say 2", "server" to "say end"),
+					kit.sourcedEvents,
+					header,
+				)
+				assertEquals(listOf("at @s", modifiers, modifiers), kit.expandedModifiers)
+				assertEquals(0, kit.sourceDepth)
+			}
+		}
+	}
+
+	@Test
+	fun `引数の計算中とブロックの中の例外は、修飾の失敗として扱わずにそのまま伝える`() {
+		val sources = mapOf(
+			"as(\"§{runOrThrow(\"fail\")}\"):\n    say never" to ("CommandException" to 1),
+			"as(\"@a\"):\n    § runOrThrow(\"fail\")" to ("CommandException" to 2),
+			"as(\"@a\"):\n    at(\"@s\"):\n        § runOrThrow(\"invalid\")" to ("CommandException" to 3),
+			"as(\"@a\"):\n    crash" to ("ArithmeticException" to 2),
+		)
+		for ((source, expected) in sources) {
+			val kit = createKit()
+			kit.load("$source\nsay never".withDollars())
+
+			assertEquals(expected, kit.runError().run { kind to line }, source)
+			assertEquals(1, kit.commands.size, source)
+			assertEquals(emptyList(), kit.warnings, source)
+			assertEquals(0, kit.sourceDepth, source)
+		}
+	}
+
+	@Test
+	fun `ブロックの中でコマンドが失敗しても、残りの処理と対象を続ける`() {
+		val kit = createKit()
+		kit.load("as(\"@a\"):\n    fail\n    invalid\n    say a\nsay b")
+		kit.run()
+
+		assertEquals(
+			listOf("alice", "bob").flatMap { name -> listOf("fail", "invalid", "say a").map { "server/$name" to it } } +
+				("server" to "say b"),
+			kit.sourcedEvents,
+		)
+		assertEquals(listOf(3, 3), kit.warnings.map { it.line })
+	}
+
 	/** それぞれの行を間違いとし、続くブロックの中の間違いも報告することを確かめる。 */
 	private fun assertHeaderErrors(headers: Map<String, CompileError>) {
 		for ((header, expected) in headers) {
