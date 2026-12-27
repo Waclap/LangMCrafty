@@ -157,6 +157,12 @@ enum class ErrorKind {
 	OVERRIDE_MISMATCH,
 	OVERRIDE_DEFAULT_VALUE,
 	NARROWER_ACCESS,
+	ABSTRACT_INSTANCE,
+	NOT_IMPLEMENTED,
+	ABSTRACT_IN_CONCRETE_CLASS,
+	UNEXPECTED_BODY,
+	MISSING_BODY,
+	ABSTRACT_SUPER_CALL,
 	INSTANCE_IN_STATIC,
 	INACCESSIBLE_CLASS,
 	INACCESSIBLE_MEMBER,
@@ -253,6 +259,7 @@ class Compiler internal constructor(
 		val parentsFirst = resolveParents(scopes)
 		val declarations = parentsFirst.associateWith { ClassChecker(it).check() }
 		inferFieldTypes(declarations) { scope, declared -> Checker(FileScope(table, scope.script, scope.file), declared, host) }
+		for (scope in scopes) checkImplemented(scope)
 		val checkedFiles = scopes.map { check(it, declarations.getValue(it)) }
 		for (scope in parentsFirst) scope.file.indexFields()
 		val files = checkSizes(checkedFiles).associateBy { it.symbol }

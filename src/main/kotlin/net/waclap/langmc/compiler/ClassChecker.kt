@@ -104,22 +104,33 @@ internal class ClassChecker(private val scope: FileScope) {
 	}
 
 	private fun checkClassModifiers(definition: ClassDeclaration) {
-		val allowed = setOf(Modifier.PUBLIC, Modifier.PRIVATE, Modifier.OPEN)
-		reportMisplaced(definition.line, definition.modifiers.orEmpty() - allowed, "class")
+		val modifiers = definition.modifiers.orEmpty()
+		val kind = if (Modifier.ABSTRACT in modifiers) Modifier.ABSTRACT else Modifier.OPEN
+		reportMisplaced(definition.line, modifiers - setOf(Modifier.PUBLIC, Modifier.PRIVATE, kind), "class")
 	}
 
 	/** [definition] は、関数を定義したクラス。トップレベルの `fun` では null。 */
 	private fun checkFunctionModifiers(declaration: FunctionDeclaration, definition: ClassDeclaration?) {
 		val modifiers = declaration.modifiers
-		val classModifiers = definition?.modifiers
-		val misplaced = when {
-			definition == null -> modifiers
-			// 子クラスから見えない関数は、上書きできない。
-			modifiers.access == Access.PRIVATE -> modifiers.filter { it == Modifier.OPEN }
-			classModifiers != null && Modifier.OPEN !in classModifiers -> modifiers.filter { it == Modifier.OPEN }
-			else -> emptyList()
-		}
+		if (definition == null) return reportMisplaced(declaration.line, modifiers, "fun")
+
+		val isAbstract = Modifier.ABSTRACT in modifiers
+		val isPrivate = modifiers.access == Access.PRIVATE
+		// クラスの修飾子を読み取れなければ、どの種類のクラスか分からない。
+		val canBeAbstract = scope.file.isAbstract || definition.modifiers == null
+		val canBeOpen = scope.file.isOpen || definition.modifiers == null
+		val misplaced = mutableListOf<Modifier>()
+		// 子クラスから見えない関数は、上書きできない。
+		if (Modifier.OPEN in modifiers && (isAbstract || isPrivate || !canBeOpen)) misplaced += Modifier.OPEN
+		if (isAbstract && isPrivate && canBeAbstract) misplaced += Modifier.ABSTRACT
 		reportMisplaced(declaration.line, misplaced, "fun")
+
+		val name = declaration.header.name.orEmpty()
+		if (isAbstract && !canBeAbstract) scope.report(declaration.line, ErrorKind.ABSTRACT_IN_CONCRETE_CLASS, name)
+		// 読み取れなかった行では、本体の有無も分からない。
+		if (declaration.header.returnTypes == null) return
+		if (isAbstract && declaration.body != null) scope.report(declaration.line, ErrorKind.UNEXPECTED_BODY, name)
+		if (!isAbstract && declaration.body == null) scope.report(declaration.line, ErrorKind.MISSING_BODY, name)
 	}
 
 	private fun reportMisplaced(line: Int, modifiers: Collection<Modifier>, target: String) {
@@ -232,8 +243,7 @@ internal class ClassChecker(private val scope: FileScope) {
 		val access = declaration.modifiers.access ?: Access.PUBLIC
 		val kind = if (isMethod) access.methodKind else FunctionKind.STATIC
 		val overridden = if (isMethod) findOverridden(header.name.orEmpty()) else emptyList()
-		val isOpen = Modifier.OPEN in declaration.modifiers
-		val function = createFunction(header.name.orEmpty(), header.parameters, returnTypes, kind, access, isOpen, overridden)
+		val function = createFunction(header.name.orEmpty(), header.parameters, returnTypes, kind, declaration.modifiers, overridden)
 		// どの名前のつもりか分からないので、どれを呼び出してもエラーを追加しない。
 		for (name in header.otherNames) functions.putIfAbsent(name, null)
 		val name = header.name ?: return function
@@ -298,8 +308,7 @@ internal class ClassChecker(private val scope: FileScope) {
 		declarations: List<Parameter>,
 		returnTypes: List<Type>,
 		kind: FunctionKind = FunctionKind.STATIC,
-		access: Access = Access.PUBLIC,
-		isOpen: Boolean = false,
+		modifiers: Set<Modifier> = emptySet(),
 		overridden: List<Function> = emptyList(),
 	): Function {
 		val parameters = declarations.mapIndexed { index, parameter ->
@@ -309,7 +318,9 @@ internal class ClassChecker(private val scope: FileScope) {
 			val originalDefault = overridden.firstNotNullOfOrNull { it.parameters.getOrNull(index)?.default }
 			FunctionParameter(parameter.name, type, originalDefault ?: default)
 		}
-		return Function(scope.file, name, parameters, returnTypes, kind, access, isOpen)
+		val isAbstract = Modifier.ABSTRACT in modifiers
+		val isOpen = isAbstract || Modifier.OPEN in modifiers
+		return Function(scope.file, name, parameters, returnTypes, kind, modifiers.access ?: Access.PUBLIC, isOpen, isAbstract)
 	}
 }
 

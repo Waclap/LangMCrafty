@@ -121,12 +121,16 @@ internal enum class Access { PUBLIC, PROTECTED, PRIVATE }
 internal val Set<Modifier>.access: Access?
 	get() = firstNotNullOfOrNull { it.access }
 
-/** `fun` で定義した関数。[hasSyntaxError] なら、[body] に書かれていた `return` が、構文木に残っているとは限らない。 */
+/**
+ * `fun` で定義した関数。[body] は、本体が書かれていなければ null。
+ *
+ * [hasSyntaxError] なら、[body] に書かれていた `return` が、構文木に残っているとは限らない。
+ */
 internal class FunctionDeclaration(
 	val line: Int,
 	val modifiers: Set<Modifier>,
 	val header: FunctionHeader,
-	val body: List<Statement>,
+	val body: List<Statement>?,
 	val hasSyntaxError: Boolean,
 )
 
@@ -138,12 +142,14 @@ internal class TypeReference(val line: Int, val name: String, val isNullable: Bo
  *
  * [name] と [returnTypes] は、間違いがあって読み取れなければ null。
  * [otherNames] は、間違いがあって、[name] のほかに関数の名前かもしれない語。
+ * [hasBlock] は、行末に `:` があり、本体が続くか。
  */
 internal class FunctionHeader(
 	val name: String?,
 	val parameters: List<Parameter>,
 	val returnTypes: List<TypeReference>?,
 	val otherNames: List<String> = emptyList(),
+	val hasBlock: Boolean = true,
 )
 
 /** 関数か `args` の引数。[default] は、デフォルト値が無ければ null。間違いがあって型を読み取れなければ、[type] は null。 */

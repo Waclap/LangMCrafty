@@ -18,10 +18,13 @@ internal class ClassTable(projects: List<SourceProject>) {
 		// 重複したファイルは、複数のプロジェクトにあることもある。どれを使っても、渡された順によらず同じ結果になるようにする。
 		val unknownClasses = projects
 			.sortedWith(compareBy({ !it.isShared }, { it.path }))
-			.flatMap { project -> project.unknownScripts.map { ClassSymbol(it, project, ClassKind.NONE, Access.PUBLIC, isOpen = false, isUnreadable = true) } }
+			.flatMap { project -> project.unknownScripts.map { createUnknownSymbol(it, project) } }
 		classes = (unknownClasses.asReversed() + files.values).associateBy { it.name }
 		packages = classes.values.map { it.packageName }.toSet()
 	}
+
+	private fun createUnknownSymbol(name: String, project: SourceProject) =
+		ClassSymbol(name, project, ClassKind.NONE, Access.PUBLIC, isOpen = false, isAbstract = false, isUnreadable = true)
 
 	private fun createSymbol(script: ParsedScript, project: SourceProject): ClassSymbol {
 		val declaration = script.script.classDeclaration
@@ -32,7 +35,8 @@ internal class ClassTable(projects: List<SourceProject>) {
 			if (declaration == null) ClassKind.NONE else ClassKind.CLASS,
 			// クラスの `protected` は書けない。
 			if (modifiers.access == Access.PRIVATE) Access.PRIVATE else Access.PUBLIC,
-			isOpen = Modifier.OPEN in modifiers,
+			isOpen = Modifier.OPEN in modifiers || Modifier.ABSTRACT in modifiers,
+			isAbstract = Modifier.ABSTRACT in modifiers,
 			script.hasErrors,
 		)
 	}

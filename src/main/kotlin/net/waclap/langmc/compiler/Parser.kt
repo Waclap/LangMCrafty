@@ -326,15 +326,21 @@ internal class Parser(private val source: SourceFile) {
 		)
 	}
 
-	/** `fun` と、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。[isMember] は、クラスの関数なら true。 */
+	/** `fun` と、あればそのブロックを読む。[line] に間違いがあっても、ブロックは読む。[isMember] は、クラスの関数なら true。 */
 	private fun parseFunction(line: SourceLine, isTopLevel: Boolean, isMember: Boolean = false): FunctionDeclaration {
 		val errorCount = errors.size
 		val lexer = createLexer(line)
 		val parser = StatementParser(lexer.tokenize(), depth)
-		val header = parseBlockStart(line, lexer, parser, { checkFunctionStart(isMember) }) { parseFunctionStart() }
+		val hasContent = hasContent(line)
+		val header = parseBlockStart(line, lexer, parser, { checkFunctionStart(isMember) }) {
+			// 本体を書けない関数なら、`:` ではなく本体の間違いとみなす。
+			parseFunctionStart(canOmitBody = isMember && (!hasContent || Modifier.ABSTRACT in modifiers))
+		}
 		// 対応していない書き方の関数の中身は、書かれたとおりには調べられない。
 		if (header == null && errors.last().kind == ErrorKind.UNSUPPORTED_SYNTAX) skipBlock(line)
-		val body = parseContent(line, errorCount)
+		// 書けない本体なら、中身を書くように求めない。
+		val emptyCheck = if (Modifier.ABSTRACT in parser.modifiers) NO_EMPTY_CHECK else errorCount
+		val body = if (header?.hasBlock == false && !hasContent) null else parseContent(line, emptyCheck)
 		val hasSyntaxError = errors.size > errorCount
 		if (header != null && !isTopLevel) report(line.number, ErrorKind.NESTED_FUNCTION, header.name.orEmpty())
 		return FunctionDeclaration(line.number, parser.modifiers, header ?: parser.readableHeader(line.number), body, hasSyntaxError)

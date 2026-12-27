@@ -190,7 +190,6 @@ class ClassTest : ClassTestKit() {
 			"const x = 1" to error(2, ErrorKind.UNSUPPORTED_LINE, "const"),
 			"val static x: int = 1" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "static"),
 			"fun static x() -> int:\n        return 1" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "static"),
-			"fun abstract x()" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "abstract"),
 			"fun operator x():\n        § 1 2" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "operator"),
 			"fun native x() -> int" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "native"),
 		)
@@ -198,10 +197,6 @@ class ClassTest : ClassTestKit() {
 			val use = if (line.startsWith("fun")) "x()" else "x"
 			assertErrors("class:\n    $line\n    fun f():\n        § $use\n§ new Test().$use\n§ Test.$use", expected)
 		}
-		assertErrors(
-			"class abstract:\n    fun abstract f()\nval x = new Test().f()",
-			error(1, ErrorKind.UNSUPPORTED_SYNTAX, "abstract"),
-		)
 		assertErrors("interface:\n    fun f()", error(1, ErrorKind.UNSUPPORTED_LINE, "interface"))
 	}
 

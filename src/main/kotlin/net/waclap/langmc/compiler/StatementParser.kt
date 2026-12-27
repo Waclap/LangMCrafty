@@ -258,7 +258,7 @@ internal class StatementParser(
 
 	/** `class` の行を、行末の `:` まで読み、修飾子を返す。 */
 	fun parseClassStart(): Set<Modifier> {
-		parseModifiers(unsupported = setOf(Modifier.ABSTRACT)) { true }
+		parseModifiers(unsupported = emptySet()) { true }
 		if (current is Token.End) throw missingBlockColon()
 		// `<` は、型引数の始まり。
 		if (!accept(":")) fail(setOf("<"))
@@ -355,8 +355,8 @@ internal class StatementParser(
 		if (next.text in UNSUPPORTED_RECEIVER_SUFFIXES) unsupported(next)
 	}
 
-	/** `fun` の行を、関数の名前から行末の `:` まで読む。 */
-	fun parseFunctionStart(): FunctionHeader {
+	/** `fun` の行を、関数の名前から行末の `:` まで読む。[canOmitBody] なら、`:` が無ければ本体の無い関数とみなす。 */
+	fun parseFunctionStart(canOmitBody: Boolean): FunctionHeader {
 		val name = current
 		if (name !is Token.Name) fail(emptySet())
 		index++
@@ -367,7 +367,10 @@ internal class StatementParser(
 		if (accept("->")) {
 			do returnTypes += parseType() while (accept(","))
 		}
-		if (current is Token.End) throw missingBlockColon()
+		if (current is Token.End) {
+			if (!canOmitBody) throw missingBlockColon()
+			return FunctionHeader(name.text, parameters, returnTypes, hasBlock = false)
+		}
 		if (!accept(":")) fail(if (returnTypes.isEmpty()) emptySet() else UNSUPPORTED_RETURN_SUFFIXES)
 		return FunctionHeader(name.text, parameters, returnTypes)
 	}
@@ -960,7 +963,7 @@ internal class StatementParser(
 
 		/** クラスの `fun` に書ける修飾子のうち、まだ対応していないもの。 */
 		val UNSUPPORTED_METHOD_MODIFIERS =
-			UNSUPPORTED_FUNCTION_MODIFIERS + setOf(Modifier.STATIC, Modifier.ABSTRACT)
+			UNSUPPORTED_FUNCTION_MODIFIERS + Modifier.STATIC
 
 		/** フィールドに書ける修飾子のうち、まだ対応していないもの。 */
 		val UNSUPPORTED_FIELD_MODIFIERS = setOf(Modifier.STATIC, Modifier.OVERRIDE)

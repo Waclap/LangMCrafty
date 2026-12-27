@@ -11,7 +11,8 @@ internal enum class ClassKind { CLASS, NONE }
  *
  * @property name パッケージから書いた名前。
  * @property access `private` なら、同じパッケージの中だけで使える。
- * @property isOpen 継承できるか。
+ * @property isOpen 継承できるか。`abstract` でも true。
+ * @property isAbstract `new` で作れないか。
  * @property isUnreadable 構文エラーがあるか、内容が分からず、このファイルに書かれているメンバーがすべて分かるとは限らないか。
  */
 internal class ClassSymbol(
@@ -20,6 +21,7 @@ internal class ClassSymbol(
 	val kind: ClassKind,
 	val access: Access,
 	val isOpen: Boolean,
+	val isAbstract: Boolean,
 	val isUnreadable: Boolean,
 ) {
 	val packageName: String
@@ -137,7 +139,8 @@ internal enum class FunctionKind { STATIC, VIRTUAL, PRIVATE, CONSTRUCTOR }
  * @property owner 関数を登録するクラス。
  * @property parameters 引数。`this` は含まない。
  * @property returnTypes 戻り値の型を返す順に並べたもの。戻り値が無ければ空。
- * @property isOpen 子クラスで上書きできるか。
+ * @property isOpen 子クラスで上書きできるか。`abstract` でも true。
+ * @property isAbstract 本体が無く、子クラスで上書きする必要があるか。
  */
 internal class Function(
 	val owner: ClassSymbol,
@@ -147,6 +150,7 @@ internal class Function(
 	val kind: FunctionKind = FunctionKind.STATIC,
 	val access: Access = Access.PUBLIC,
 	val isOpen: Boolean = false,
+	val isAbstract: Boolean = false,
 ) {
 	/** VM に登録するシグネチャ。 */
 	val signature = (if (kind == FunctionKind.CONSTRUCTOR) "" else name) +

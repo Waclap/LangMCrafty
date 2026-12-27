@@ -134,7 +134,12 @@ internal class Checker(
 		val parameters = declaration.header.parameters
 		val defaults = checkDefaults(parameters, checked)
 		enter(checked.kind, isInClass = checked.kind != FunctionKind.STATIC)
-		return defaults + checkBody(declaration.line, checked, parameters, declaration.body, declaration.hasSyntaxError)
+		val body = declaration.body
+		if (body == null || checked.isAbstract) {
+			addParameters(parameters, checked)
+			return defaults
+		}
+		return defaults + checkBody(declaration.line, checked, parameters, body, declaration.hasSyntaxError)
 	}
 
 	/** [enter] の後に、[line] の行で定義された関数 [checked] の引数と中身を調べる。 */
@@ -1065,6 +1070,7 @@ internal class Checker(
 		val line = expression.line
 		val symbol = scope.resolveDefinedClass(line, expression.className)
 		val constructor = symbol?.constructor
+		if (symbol?.isAbstract == true) report(line, ErrorKind.ABSTRACT_INSTANCE, symbol.name)
 		val call = Expression.Call(line, symbol?.name.orEmpty(), expression.arguments)
 		if (constructor == null) return CheckedExpression.Invalid(line, checkUnknownArguments(call))
 		return checkArguments(call, constructor.parameters) { CheckedExpression.New(line, constructor, it) }
@@ -1139,6 +1145,7 @@ internal class Checker(
 		if (owner == null && !isUnknownInherited) report(line, ErrorKind.UNKNOWN_MEMBER, scope.file.parent?.name ?: "super", name)
 		val function = owner?.functions?.get(name) ?: return CheckedExpression.Invalid(line, checkUnknownArguments(call))
 		checkAccess(line, function.owner, name, function.access)
+		if (function.isAbstract) report(line, ErrorKind.ABSTRACT_SUPER_CALL, name)
 		return checkArguments(call, function.parameters, CheckedExpression.Variable(line, self)) {
 			CheckedExpression.Call(line, function, it, isSuper = true)
 		}
