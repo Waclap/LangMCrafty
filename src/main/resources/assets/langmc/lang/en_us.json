@@ -58,6 +58,8 @@
   "langmc.error.ambiguous_class": "There are several classes named `%s`: %s. Choose one with an `import` that names the class, or write the name from its package",
   "langmc.error.duplicate_import": "Another class named `%s` is already imported. Remove one of the two, and write the name of that class from its package",
   "langmc.error.unknown_member": "`%s` has no member `%s` that can be used here. The top-level `fun`, `const`, and variables of a file cannot be used from other files",
+  "langmc.error.shared_uses_world": "A shared project cannot use `%s`, because it is in a project of the world",
+  "langmc.error.project_stopped": "`%s` cannot be used because of the errors in the project `%s`. This project is stopped until they are fixed",
   "langmc.error.invalid_name": "`%s` cannot be used as a name",
   "langmc.error.unknown_variable": "There is no variable `%s` that can be used here. Declare it before this line, in this block or an outer one",
   "langmc.error.top_level_variable": "`%s` is a top-level variable, so it cannot be used inside a function. Pass it as an argument, or declare it with `const`",

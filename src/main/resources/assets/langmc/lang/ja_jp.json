@@ -58,6 +58,8 @@
   "langmc.error.ambiguous_class": "`%s` という名前のクラスが複数あります: %s。クラスの名前を指定した `import` で 1 つを選ぶか、パッケージから書いてください",
   "langmc.error.duplicate_import": "`%s` という名前の別のクラスが、すでに `import` されています。片方の `import` を消し、そのクラスはパッケージから書いてください",
   "langmc.error.unknown_member": "`%s` に、ここで使えるメンバー `%s` はありません。ほかのファイルのトップレベルの `fun`、`const`、変数は使えません",
+  "langmc.error.shared_uses_world": "共通のプロジェクトから、ワールドのプロジェクトにある `%s` は使えません",
+  "langmc.error.project_stopped": "プロジェクト `%2$s` にエラーがあるため、`%1$s` を使えません。エラーを直すまで、このプロジェクトも止まります",
   "langmc.error.invalid_name": "`%s` は、名前に使えません",
   "langmc.error.unknown_variable": "ここで使える変数 `%s` がありません。この行より前の、同じブロックか外側のブロックで宣言してください",
   "langmc.error.top_level_variable": "`%s` はトップレベルの変数なので、関数の中では使えません。引数で渡すか、`const` で宣言してください",

@@ -135,6 +135,8 @@ enum class ErrorKind {
 	AMBIGUOUS_CLASS,
 	DUPLICATE_IMPORT,
 	UNKNOWN_MEMBER,
+	SHARED_USES_WORLD,
+	PROJECT_STOPPED,
 	INVALID_NAME,
 	UNKNOWN_VARIABLE,
 	TOP_LEVEL_VARIABLE,
@@ -223,17 +225,55 @@ class Compiler internal constructor(
 		val files = scopes.zip(declarations, ::check).groupBy { it.project }
 		val checked = (listOf(libraryProject) + projects).associateWith { files[it].orEmpty() }
 
-		val running = checked.filter { (project, files) -> !project.hasErrors && files.all { it.errors.isEmpty() } }.values.flatten()
+		val causes = findStopCauses(checked)
+		val running = (checked - causes.keys).values.flatten()
 		val classes = running.map { vm.createClass(it.source.className) }
 		for ((file, scriptClass) in running.zip(classes)) lineTables += generate(scriptClass, file.source, file.functions)
-		val errors = checked.mapValues { (_, files) -> files.flatMap { it.errors } }
+		val errors = checked.mapValues { (project, files) ->
+			val isStoppedByOther = causes.getOrDefault(project, project) != project
+			files.flatMap { file -> if (isStoppedByOther) findStoppedUse(file, causes) else file.errors }
+		}
 		return CompileResult(errors - libraryProject, errors[libraryProject].orEmpty())
+	}
+
+	/**
+	 * 止めるプロジェクトと、その原因の、最初にエラーがあったプロジェクト。
+	 *
+	 * エラーのあるプロジェクトと、そのクラスを使うプロジェクトを、間に別のプロジェクトを挟む場合も含めて止める。
+	 */
+	private fun findStopCauses(checked: Map<SourceProject, List<CheckedFile>>): Map<SourceProject, SourceProject> {
+		val users = mutableMapOf<SourceProject, MutableSet<SourceProject>>()
+		// 原因が複数あるときも、渡された順によらず同じ結果になるように、パスの順に調べる。
+		for (project in checked.keys.sortedBy { it.path }) {
+			for (use in checked.getValue(project).flatMap { it.uses }) users.getOrPut(use.symbol.project, ::mutableSetOf) += project
+		}
+		val broken = checked.filter { (project, files) -> project.hasErrors || files.any { it.errors.isNotEmpty() } }.keys
+		val causes = broken.associateWith { it }.toMutableMap()
+		val queue = ArrayDeque(broken.sortedBy { it.path })
+		while (queue.isNotEmpty()) {
+			val stopped = queue.removeFirst()
+			for (user in users[stopped].orEmpty()) {
+				if (user in causes) continue
+				causes[user] = causes.getValue(stopped)
+				queue += user
+			}
+		}
+		return causes
+	}
+
+	/** [file] が、ほかの止めるプロジェクトのクラスを使っていれば、最初の 1 か所のエラー。 */
+	private fun findStoppedUse(file: CheckedFile, causes: Map<SourceProject, SourceProject>): List<CompileError> {
+		val use = file.uses.filter { it.symbol.project != file.project && it.symbol.project in causes }.minByOrNull { it.line }
+			?: return emptyList()
+		val cause = causes.getValue(use.symbol.project)
+		return listOf(CompileError(file.source.path, use.line, ErrorKind.PROJECT_STOPPED, listOf(use.symbol.name, cause.path)))
 	}
 
 	/** 検査を終えたファイル。[errors] が空でなければ、[functions] は出力できない。 */
 	private class CheckedFile(
 		val project: SourceProject,
 		val source: SourceFile,
+		val uses: List<ClassUse>,
 		val functions: List<CheckedFunction>,
 		val errors: List<CompileError>,
 	)
@@ -248,6 +288,7 @@ class Compiler internal constructor(
 		return CheckedFile(
 			scope.file.project,
 			source,
+			scope.uses,
 			functions,
 			if (canGenerate) findSizeErrors(source, functions) else errors,
 		)

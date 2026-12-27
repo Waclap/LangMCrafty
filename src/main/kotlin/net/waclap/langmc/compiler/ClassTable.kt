@@ -112,7 +112,12 @@ internal class FileScope(private val table: ClassTable, val script: ParsedScript
 			.orEmpty()
 	}
 
-	private fun use(line: Int, symbol: ClassSymbol): ClassSymbol {
+	/** [symbol] を、[line] の行で使ったことを記録する。使えないプロジェクトのクラスなら、報告して null を返す。 */
+	private fun use(line: Int, symbol: ClassSymbol): ClassSymbol? {
+		if (file.project.isShared && !symbol.project.isShared) {
+			report(line, ErrorKind.SHARED_USES_WORLD, symbol.name)
+			return null
+		}
 		uses += ClassUse(line, symbol)
 		return symbol
 	}
