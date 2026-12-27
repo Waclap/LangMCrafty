@@ -26,7 +26,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 
 	private val constantEvaluator = ConstantEvaluator()
 
-	/** コマンド行に埋め込んだ定数の式を計算する。間違いを報告しないので、[constantEvaluator] とは分ける。 */
+	/** コマンド行と修飾に埋め込んだ定数の式を計算する。間違いを報告しないので、[constantEvaluator] とは分ける。 */
 	private val commandEvaluator = ConstantEvaluator()
 
 	/** 関数の中から使えない、トップレベルの変数。トップレベルのコードを調べ終わるまでは空。 */
@@ -38,7 +38,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	/** 今の行で使える定数。[variables] と同じ名前は入らない。 */
 	private var constants = mutableMapOf<String, CheckedExpression.Constant>()
 
-	/** 今の行を囲むループ。内側のものほど後に並ぶ。 */
+	/** 今の行を囲む `while` と execute 的構文。内側のものほど後に並ぶ。 */
 	private val loops = mutableListOf<Loop>()
 
 	/** 最初の要素は、トップレベルのコードを持つ `main`。 */
@@ -210,6 +210,7 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		is Statement.When ->
 			CheckedStatement.When(statement.line, checkSelection(statement.subject, statement.cases) { checkBlock(it) })
 		is Statement.While -> checkWhile(statement)
+		is Statement.SourceBlock -> checkSourceBlock(statement)
 		is Statement.Jump -> checkJump(statement)
 		is Statement.Return -> checkReturn(statement)
 		is Statement.Pass -> null
@@ -234,6 +235,27 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 		val body = checkBlock(statement.body)
 		loops.removeLast()
 		return CheckedStatement.While(line, loop, condition, body)
+	}
+
+	private fun checkSourceBlock(statement: Statement.SourceBlock): CheckedStatement {
+		val line = statement.line
+		val parts = statement.modifiers.flatMapIndexed { index, modifier ->
+			val argument = checkValue(modifier.argument, Type.STRING)
+			val constant = evaluateOrNull(argument)
+			if (constant != null) {
+				host.findModifierError("${modifier.keyword} ${constant.value}")
+					?.let { report(constant.line, ErrorKind.INVALID_MODIFIER, it) }
+			}
+			val separator = if (index == 0) "" else " "
+			val keyword = CheckedExpression.Constant(modifier.line, Type.STRING, "$separator${modifier.keyword} ")
+			listOf(keyword, constant ?: argument)
+		}
+		val modifiers = foldConstants(CheckedExpression.Template(line, parts))
+		val loop = Loop(emptyList())
+		loops += loop
+		val body = checkBlock(statement.body)
+		loops.removeLast()
+		return CheckedStatement.SourceBlock(line, loop, modifiers, locals.commandText, body)
 	}
 
 	private fun checkJump(statement: Statement.Jump): CheckedStatement {
@@ -301,14 +323,14 @@ internal class Checker(private val source: SourceFile, private val host: Compile
 	}
 
 	/**
-	 * [command] に埋め込んだ式のうち、`const` の値として書けるものを計算する。
+	 * [text] に埋め込んだ式のうち、`const` の値として書けるものを計算する。
 	 *
 	 * 0 での割り算のように計算できない式は、実行時に例外にするため、そのまま残す。
 	 */
-	private fun foldConstants(command: CheckedExpression): CheckedExpression {
-		if (command !is CheckedExpression.Template) return command
+	private fun foldConstants(text: CheckedExpression): CheckedExpression {
+		if (text !is CheckedExpression.Template) return text
 
-		val folded = CheckedExpression.Template(command.line, command.parts.map { evaluateOrNull(it) ?: it })
+		val folded = CheckedExpression.Template(text.line, text.parts.map { evaluateOrNull(it) ?: it })
 		return evaluateOrNull(folded) ?: folded
 	}
 
@@ -900,10 +922,10 @@ private class AssignmentChecker(private val report: (line: Int, kind: ErrorKind,
 	/** 今の場所の状態。到達しない場所では null で、間違いを報告しない。 */
 	private var state: Assignments? = NOTHING_DECLARED
 
-	/** 一番内側のループの外で宣言された変数。ループの中で代入すると、2 回以上実行される可能性がある。 */
+	/** 一番内側の `while` か execute 的構文の外で宣言された変数。ブロックの中で代入すると、2 回以上実行される可能性がある。 */
 	private var outerVariables = BitSet()
 
-	/** ループを `break` で抜けるときの状態。 */
+	/** `while` か execute 的構文を `break` で抜けるときの状態。 */
 	private val breakStates = mutableMapOf<Loop, Assignments?>()
 
 	private val names = mutableMapOf<LocalVariable, String>()
@@ -946,6 +968,12 @@ private class AssignmentChecker(private val report: (line: Int, kind: ErrorKind,
 			}
 			is CheckedStatement.When -> checkSelection(statement.selection) { checkBlock(it) }
 			is CheckedStatement.While -> checkWhile(statement)
+			is CheckedStatement.SourceBlock -> {
+				checkExpression(statement.modifiers)
+				val end = state
+				checkRepeated { checkBlock(statement.body) }
+				state = end or breakStates[statement.loop]
+			}
 			is CheckedStatement.Jump -> {
 				if (statement.kind == JumpKind.BREAK) breakStates[statement.loop] = breakStates[statement.loop] or state
 				state = null
@@ -958,16 +986,24 @@ private class AssignmentChecker(private val report: (line: Int, kind: ErrorKind,
 	}
 
 	private fun checkWhile(statement: CheckedStatement.While) {
+		var end: Assignments? = null
+		checkRepeated {
+			val condition = statement.condition
+			checkExpression(condition)
+			// 条件が定数の true なら、`break` でしか抜けない。条件に間違いがあれば、true のつもりだったかもしれない。
+			val isEndless = condition is CheckedExpression.Constant && condition.value == true
+			end = state.takeUnless { isEndless || condition.type == Type.UNKNOWN }
+			checkBlock(statement.body)
+		}
+		state = end or breakStates[statement.loop]
+	}
+
+	/** 2 回以上実行される可能性のある部分を、[check] で調べる。 */
+	private inline fun checkRepeated(check: () -> Unit) {
 		val previousOuterVariables = outerVariables
 		outerVariables = state?.let { it.unassigned + it.assigned } ?: BitSet()
-		val condition = statement.condition
-		checkExpression(condition)
-		// 条件が定数の true なら、`break` でしか抜けない。条件に間違いがあれば、true のつもりだったかもしれない。
-		val isEndless = condition is CheckedExpression.Constant && condition.value == true
-		val end = state.takeUnless { isEndless || condition.type == Type.UNKNOWN }
-		checkBlock(statement.body)
+		check()
 		outerVariables = previousOuterVariables
-		state = end or breakStates[statement.loop]
 	}
 
 	private fun <T> checkSelection(selection: Selection<T>, checkContent: (T) -> Unit) {

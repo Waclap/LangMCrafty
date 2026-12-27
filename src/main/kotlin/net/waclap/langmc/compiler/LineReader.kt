@@ -39,13 +39,13 @@ internal class SourceLine(val number: Int, val source: String) {
 		)
 
 		val STATEMENT_KEYWORDS = setOf("$", "const", "val", "var", "fun", "return")
-
-		/** 実行者や位置を変える構文。同じ名前のコマンドと区別するため、直後が `(` のときだけキーワードになる。 */
-		val SOURCE_KEYWORDS = setOf(
-			"as", "at", "positioned", "rotated", "facing", "anchored", "in", "align", "on", "summon",
-		)
 	}
 }
+
+/** 実行者や位置を変える構文。同じ名前のコマンドと区別するため、直後が `(` のときだけキーワードになる。 */
+internal val SOURCE_KEYWORDS = setOf(
+	"as", "at", "positioned", "rotated", "facing", "anchored", "in", "align", "on", "summon",
+)
 
 /** 名前に使える文字か。 */
 internal val Char.isNameChar: Boolean

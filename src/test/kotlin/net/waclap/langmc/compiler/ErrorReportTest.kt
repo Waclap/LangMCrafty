@@ -305,7 +305,6 @@ class ErrorReportTest {
 	fun `まだ対応していない構文は、コマンドとして実行せずにエラーにする`() {
 		val expectedKinds = mapOf(
 			"\$ count === 1" to ErrorKind.UNSUPPORTED_SYNTAX,
-			"as(\"@a\"):" to ErrorKind.UNSUPPORTED_LINE,
 			"data(message: string)" to ErrorKind.UNSUPPORTED_LINE,
 		)
 
@@ -560,7 +559,7 @@ class ErrorReportTest {
 		fun nest(header: String, depth: Int, last: String) =
 			(0..<depth).joinToString("") { " ".repeat(it) + header + "\n" } + " ".repeat(depth) + last
 
-		for (header in listOf("if true:", "while false:")) {
+		for (header in listOf("if true:", "while false:", "as(\"@a\"):")) {
 			onSmallStack(header) { ScriptTestKit().load(nest(header, 256, "say a")) }
 			for (depth in listOf(257, 1000)) {
 				onSmallStack(header) {
@@ -855,6 +854,9 @@ class ErrorReportTest {
 			  §text \§x §{run("say 1")}
 			*if a
 			§ print(!(true && x != 2) || test("a"))
+			as("@a") positioned("~ §x ~"):
+			    at("@s"):
+			        say a
 		""".trimIndent().withDollars()
 	}
 }

@@ -52,7 +52,7 @@ internal class Locals {
 		private set
 
 	/**
-	 * 実行する直前のコマンドを置く一時変数。
+	 * 実行する直前のコマンドと、適用する直前の修飾を置く一時変数。
 	 *
 	 * 入れた値はすぐに読み出すので、`run("${run("a")}")` のような入れ子も含め、関数ごとに 1 つを共用できる。
 	 */
@@ -108,14 +108,27 @@ internal sealed interface CheckedStatement {
 		val body: List<CheckedStatement>,
 	) : CheckedStatement
 
-	/** [loop] を抜けるか、[loop] の条件の確認に進む。[loop] は、この文を囲むループのどれか。 */
+	/** [modifiers] の修飾を適用した対象ごとに、[body] を実行する。[text] は、定数ではない修飾の値を置く一時変数。 */
+	class SourceBlock(
+		override val line: Int,
+		val loop: Loop,
+		val modifiers: CheckedExpression,
+		val text: LocalVariable,
+		val body: List<CheckedStatement>,
+	) : CheckedStatement
+
+	/** [loop] を抜けるか、[loop] の条件の確認か次の対象に進む。[loop] は、この文を囲むループのどれか。 */
 	class Jump(override val line: Int, val kind: JumpKind, val loop: Loop) : CheckedStatement
 
 	/** 関数から戻る。[values] の型は、[Function.returnTypes] と同じ。 */
 	class Return(override val line: Int, val values: List<CheckedExpression>) : CheckedStatement
 }
 
-/** 1 つのループを表し、[CheckedStatement.Jump] の対象を示す。[labels] は、間違いのあるループを除いて 1 つ以下。 */
+/**
+ * `while` か execute 的構文を表し、[CheckedStatement.Jump] の対象を示す。
+ *
+ * [labels] は、execute 的構文では空で、`while` でも間違いのあるものを除いて 1 つ以下。
+ */
 internal class Loop(val labels: List<String>)
 
 /** `bool` の [condition] が true のときに実行するブロック。`else` では、[condition] が null。 */

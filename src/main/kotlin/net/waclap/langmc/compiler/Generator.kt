@@ -89,8 +89,8 @@ private class Output(source: SourceFile) {
 	/** 関数の末尾に出力する、コマンドの失敗の処理。 */
 	val failureHandlers = mutableListOf<FailureHandler>()
 
-	/** ループの、アンカーの番号。 */
-	val loopAnchors = mutableMapOf<Loop, LoopAnchors>()
+	/** 出力中の文を囲む `while` と execute 的構文。内側のものほど後に並ぶ。 */
+	val activeLoops = mutableListOf<ActiveLoop>()
 
 	val stack = StackUsage()
 }
@@ -144,8 +144,27 @@ private val Type.stackType: StackType
 		else -> StackType.INT
 	}
 
-/** [start] は条件の確認を始める位置、[end] はループの次の位置。 */
-private class LoopAnchors(val start: Int, val end: Int)
+/**
+ * 中身を出力している [loop]。
+ *
+ * [start] は、条件の確認を始めるか、次の対象へ進む位置のアンカー、[end] は、[loop] の次の位置のアンカー。
+ */
+private class ActiveLoop(val loop: Loop, val start: Int, val end: Int, val isSourceBlock: Boolean)
+
+/** [body] を出力した後、[loop] の始まりに戻る。 */
+private fun FrameImage.appendLoopBody(loop: ActiveLoop, body: List<CheckedStatement>, output: Output) {
+	output.activeLoops += loop
+	for (child in body) appendStatement(child, output)
+	output.activeLoops.removeLast()
+	append(I.JMP)
+	appendIndex(loop.start)
+	placeAnchor(loop.end)
+}
+
+/** [loops] の execute 的構文を途中で抜け、元の文脈に戻す。 */
+private fun FrameImage.appendSourcePops(loops: List<ActiveLoop>) {
+	repeat(loops.count { it.isSourceBlock }) { append(I.SRC_POP) }
+}
 
 /**
  * [line] の行のコマンドを実行中に起きた例外の処理。[start] のアンカーに置く。
@@ -245,24 +264,42 @@ private fun FrameImage.appendStatement(statement: CheckedStatement, output: Outp
 			for (child in content) appendStatement(child, output)
 		}
 		is CheckedStatement.While -> {
-			val anchors = LoopAnchors(start = createAnchor(), end = createAnchor())
-			output.loopAnchors[statement.loop] = anchors
-			placeAnchor(anchors.start)
+			val loop = ActiveLoop(statement.loop, start = createAnchor(), end = createAnchor(), isSourceBlock = false)
+			placeAnchor(loop.start)
 			appendExpression(statement.condition, output)
 			append(I.SETF, I.JEL)
-			appendIndex(anchors.end)
-			for (child in statement.body) appendStatement(child, output)
-			append(I.JMP)
-			appendIndex(anchors.start)
-			placeAnchor(anchors.end)
+			appendIndex(loop.end)
+			appendLoopBody(loop, statement.body, output)
+		}
+		is CheckedStatement.SourceBlock -> {
+			val modifiers = statement.modifiers
+			if (modifiers is CheckedExpression.Constant) {
+				append(I.SRC_WITHD)
+				appendIndex(addStringPool(toText(modifiers.value)))
+			} else {
+				appendExpression(modifiers, output)
+				appendStore(statement.text, output.stack)
+				appendLoad(statement.text)
+				append(I.SRC_WITH)
+			}
+			val loop = ActiveLoop(statement.loop, start = createAnchor(), end = createAnchor(), isSourceBlock = true)
+			placeAnchor(loop.start)
+			append(I.SRC_NEXT)
+			appendIndex(loop.end)
+			appendLoopBody(loop, statement.body, output)
 		}
 		is CheckedStatement.Jump -> {
-			val anchors = output.loopAnchors.getValue(statement.loop)
+			val isBreak = statement.kind == JumpKind.BREAK
+			val inner = output.activeLoops.takeLastWhile { it.loop != statement.loop }
+			val target = output.activeLoops[output.activeLoops.lastIndex - inner.size]
+			// `continue` では、対象の `src_next` が続きの対象へ進むので、対象は抜けない。
+			appendSourcePops(if (isBreak) inner + target else inner)
 			append(I.JMP)
-			appendIndex(if (statement.kind == JumpKind.BREAK) anchors.end else anchors.start)
+			appendIndex(if (isBreak) target.end else target.start)
 		}
 		is CheckedStatement.Return -> {
 			appendOperands(statement.values, output)
+			appendSourcePops(output.activeLoops)
 			append(I.RET)
 		}
 	}
