@@ -25,12 +25,19 @@ import net.waclap.mcvm.interpreter.Mcvm
 import net.waclap.mcvm.minecraft.currentSource
 
 /**
+ * 1 ティックに実行できる命令数の上限。
+ *
+ * 計算だけの処理なら数ミリ秒、コマンドを繰り返す処理でも、軽いものならおよそ 1 ティック（50 ms）に収まる。
+ */
+internal const val MAX_INSTRUCTIONS = 262_144
+
+/**
  * すべてのプロジェクトを読み込み、`/lmc` の構文を [command] で差し替えて、参加中のプレイヤーに送る。`load` の項目は実行しない。
  *
  * サーバースレッドから、スクリプトの実行中でないときに呼ぶ。間違いは、例外にせずに [LoadedScripts.errors] に入れる。
  */
 fun loadScripts(server: MinecraftServer, command: LmcCommand): LoadedScripts {
-	val vm = Mcvm.create()
+	val vm = Mcvm.create(maxInstruction = MAX_INSTRUCTIONS)
 	val projects = findProjects(FabricLoader.getInstance().gameDir, server.getWorldPath(LevelResource.ROOT))
 	val repeatFilter = RepeatFilter { System.nanoTime() / 1_000_000 }
 	val loaded = compileProjects(

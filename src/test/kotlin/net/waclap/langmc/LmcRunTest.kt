@@ -210,7 +210,7 @@ class LmcRunTest {
 		assertEquals(listOf("langmc.run.exception", "langmc.run.instruction_limit"), logged.map { it.key })
 		val limitText = languages.getValue("ja_jp.json").getValue("langmc.run.instruction_limit")
 		assertEquals(
-			listOf("[lmc] ArithmeticException: division by zero\n  lmc/a/Error.lmc:2", limitText.format("Loop", "65536")),
+			listOf("[lmc] ArithmeticException: division by zero\n  lmc/a/Error.lmc:2", limitText.format("Loop", "262144")),
 			shown,
 		)
 	}
@@ -289,7 +289,7 @@ class LmcRunTest {
 
 		assertEquals(emptyList(), printed)
 		assertEquals(listOf<Int?>(null), results)
-		assertEquals(listOf(listOf("Outer", "65536")), logged.map { it.args })
+		assertEquals(listOf(listOf("Outer", "262144")), logged.map { it.args })
 		assertEquals(1, shown.size)
 	}
 
@@ -315,7 +315,7 @@ class LmcRunTest {
 	 * コマンド行の実行にはサーバーが必要なので、`/` で始まる値の `print` を、コマンドの実行の代わりにする。
 	 */
 	private fun load(vararg files: Pair<String, String>, settings: String? = null, allowErrors: Boolean = false) {
-		val vm = Mcvm.create()
+		val vm = Mcvm.create(maxInstruction = MAX_INSTRUCTIONS)
 		val host = CompilerHost(
 			commandExists = { true },
 			findCommandError = { null },
