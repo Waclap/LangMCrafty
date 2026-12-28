@@ -172,11 +172,10 @@ internal class FileScope(private val table: ClassTable, val script: ParsedScript
 	/** ソースに書かれた [reference] の型。使えない型なら、エラーを報告する。[reference] が null なら、報告済みとみなす。 */
 	fun resolveType(reference: TypeReference?): Type {
 		if (reference == null) return Type.UNKNOWN
-		val type = findBuiltInType(reference.name)
-			?: resolveDefinedClass(reference.line, reference.name)?.let { Type.Reference(it) }
-			?: return Type.UNKNOWN
-		if (!reference.isNullable) return type
-		report(reference.line, ErrorKind.UNSUPPORTED_SYNTAX, "?")
+		val builtIn = findBuiltInType(reference.name)
+			?: return resolveDefinedClass(reference.line, reference.name)?.let { Type.Reference(it, reference.isNullable) } ?: Type.UNKNOWN
+		if (!reference.isNullable) return builtIn
+		report(reference.line, ErrorKind.NULLABLE_PRIMITIVE, reference.name)
 		return Type.UNKNOWN
 	}
 

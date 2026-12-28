@@ -339,7 +339,6 @@ class ClassTest : ClassTestKit() {
 			§ -a
 			§ (int) a
 			§ a == 1
-			val b: Test? = a
 			class:
 			    pass
 		""",
@@ -353,7 +352,6 @@ class ClassTest : ClassTestKit() {
 		error(11, ErrorKind.INVALID_OPERAND, "-", "Test"),
 		error(12, ErrorKind.INVALID_CAST, "Test", "int"),
 		error(13, ErrorKind.INVALID_OPERANDS, "==", "Test", "int"),
-		error(14, ErrorKind.UNSUPPORTED_SYNTAX, "?"),
 	)
 
 	@Test

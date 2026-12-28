@@ -589,7 +589,7 @@ class StandardFunctionTest {
 		error(14, ErrorKind.UNKNOWN_FUNCTION, "format"),
 		error(15, ErrorKind.UNSUPPORTED_SYNTAX, "."),
 		error(16, ErrorKind.UNSUPPORTED_SYNTAX, "."),
-		error(17, ErrorKind.UNSUPPORTED_SYNTAX, "?."),
+		error(17, ErrorKind.INVALID_OPERAND, "?.", "float"),
 		error(18, ErrorKind.UNCLOSED_BRACKET, "("),
 		error(20, ErrorKind.MISSING_ARGUMENT, "format", "digits"),
 		error(23, ErrorKind.UNASSIGNED_VARIABLE, "b"),

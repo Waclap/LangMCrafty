@@ -313,14 +313,15 @@ class ImportTest {
 	}
 
 	@Test
-	fun `パッケージから書いたクラスへのキャストには、まだ対応していない`() = assertEquals(
-		listOf(
-			error("User", 1, ErrorKind.UNSUPPORTED_SYNTAX, "(a.b.C)"),
-			error("User", 2, ErrorKind.UNSUPPORTED_SYNTAX, "?"),
-			error("User", 3, ErrorKind.UNSUPPORTED_SYNTAX, "<"),
-		),
-		compileErrors("User" to "§ (a.b.C) 1\n§ (a.b.C?) 1\n§ a.b.C.f<Int>(1)"),
-	)
+	fun `パッケージから書いたクラスを、キャストと is に使う`() {
+		assertEquals(
+			listOf(error("User", 5, ErrorKind.INVALID_CAST, "int", "a.b.C"), error("User", 6, ErrorKind.UNSUPPORTED_SYNTAX, "<")),
+			compileErrors(
+				"User" to "val x: a.b.C? = null\n§ (a.b.C?) x\nif x is a.b.C:\n    § ((a.b.C) x).f()\n§ (a.b.C) 1\n§ a.b.C.f<Int>(1)",
+				"a.b.C" to "package a.b\nclass:\n    fun f():\n        pass",
+			),
+		)
+	}
 
 	@Test
 	fun `複数のファイルの間違いを、ファイルの順、行番号の順に、それぞれのパスで報告する`() = assertEquals(

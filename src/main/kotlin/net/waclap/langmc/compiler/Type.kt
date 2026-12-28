@@ -24,15 +24,41 @@ sealed class Type(val signature: String, val sourceName: String) {
 	/** 間違いがあって型を決められなかった式。この型が関わる検査では、エラーを追加しない。 */
 	data object UNKNOWN : Type("", "unknown")
 
-	/** クラスの値。同じ [symbol] なら等しい。子クラスの値は、親クラスの型にも変換できる。 */
+	/** `null` のリテラルのように、必ず null になる値。どの nullable 型の値にもなる。 */
+	data object NULL : Type("", "null") {
+		override val isNullable
+			get() = true
+	}
+
+	/** クラスかインターフェースの値。[symbol] と [isNullable] が同じなら等しい。子クラスの値は、親クラスの型にも変換できる。 */
 	@ConsistentCopyVisibility
-	data class Reference internal constructor(internal val symbol: ClassSymbol) : Type("^${symbol.name}", symbol.name)
+	data class Reference internal constructor(
+		internal val symbol: ClassSymbol,
+		override val isNullable: Boolean = false,
+	) : Type("^${symbol.name}", if (isNullable) "${symbol.name}?" else symbol.name)
+
+	/** null を入れられる型か。 */
+	open val isNullable: Boolean
+		get() = false
+
+	/** null か、オブジェクトを表す型か。 */
+	val isObject: Boolean
+		get() = this is Reference || this == NULL
+
+	/** クラスの型なら、null も入れられるようにした型。ほかの型は、そのまま返す。 */
+	val withNull: Type
+		get() = if (this is Reference) Reference(symbol, isNullable = true) else this
+
+	/** nullable 型なら、null を除いた型。ほかの型は、そのまま返す。 */
+	val withoutNull: Type
+		get() = if (this is Reference) Reference(symbol) else this
 
 	/** キャストを書かなくても、[target] の値に変換できるか。同じ型では false。 */
 	infix fun widensTo(target: Type): Boolean = when (this) {
 		INT -> target == FLOAT || target == DOUBLE
 		FLOAT -> target == DOUBLE
-		is Reference -> target is Reference && this != target && symbol isChildOf target.symbol
+		NULL -> target is Reference && target.isNullable
+		is Reference -> target is Reference && this != target && (target.isNullable || !isNullable) && symbol isChildOf target.symbol
 		else -> false
 	}
 
@@ -42,10 +68,11 @@ sealed class Type(val signature: String, val sourceName: String) {
 	val isNumber: Boolean
 		get() = isInteger || this == FLOAT || this == DOUBLE
 
-	/** 自動変換で [other] と揃えた型。揃えられなければ null。 */
+	/** 自動変換で [other] と揃えた型。どちらかが nullable 型なら、結果も nullable 型になる。揃えられなければ null。 */
 	infix fun commonWith(other: Type): Type? = when {
 		this == other || other widensTo this -> this
 		this widensTo other -> other
+		this != withNull || other != other.withNull -> withNull commonWith other.withNull
 		else -> null
 	}
 }

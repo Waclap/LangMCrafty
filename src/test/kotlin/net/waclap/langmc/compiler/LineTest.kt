@@ -74,7 +74,6 @@ class LineTest {
 			"f(at !b)" to "at",
 			"f(at {1, 2})" to "at",
 			"f(x !in y)" to "!",
-			"f(x !is Player)" to "!",
 			// infix 関数の呼び出し。
 			"a dot b" to "dot",
 			"1 + a dot -b * 2" to "dot",
@@ -476,7 +475,7 @@ class LineTest {
 			CompileError("Test.lmc", line, ErrorKind.UNSUPPORTED_SYNTAX, listOf(text))
 
 		assertErrors("val x = 1\n  .f()\n.g()\n\$ 1 2", error(2, "."), unexpected(4, "2"))
-		assertErrors("val x = 1 // a\n\n  # b\n    ?.f(\n1)\n\$ 1 2", error(4, "?."), unexpected(6, "2"))
+		assertErrors("val x = 1 // a\n\n  # b\n    ?.f(\n1)\n\$ 1 2", CompileError("Test.lmc", 4, ErrorKind.INVALID_OPERAND, listOf("?.", "int")), unexpected(6, "2"))
 		assertErrors("throw a\n.f(\n)\n\$ 1 2", unsupported(1, "throw"), unexpected(4, "2"))
 		assertEquals(listOf("say a", ".b"), run("say a\n.b"))
 	}

@@ -118,9 +118,7 @@ internal class StatementParser(
 
 		index = qualifiedNameEnd(start)
 		typeArgumentsEnd(index)?.let { index = it }
-		while (current.text in UNSUPPORTED_TYPE_SUFFIXES) {
-			if (accept("[")) expect("]") else index++
-		}
+		while (true) if (accept("[")) expect("]") else if (!accept("?")) break
 		val text = tokens.subList(start, index).joinToString("") { it.text }
 		if (type !in ARGS_TYPES || index > start + 1) {
 			recoveredErrors += SyntaxException(name.line, ErrorKind.UNSUPPORTED_ARGS_TYPE, text)
@@ -172,12 +170,18 @@ internal class StatementParser(
 			when (token.text) {
 				"(", "[", "{" -> depth++
 				")", "]", "}" -> depth = maxOf(depth - 1, 0)
-				"?" -> if (depth == 0) ternaryCount++
+				"?" -> if (depth == 0 && !isNullableMark(index)) ternaryCount++
 			}
 			val isAfterValue = index > start && tokens[index - 1].let { it !is Token.Symbol || it.text in VALUE_ENDS }
 			val startsValue = !isAfterValue && tokens.getOrNull(index + 1)?.text == "{"
 			depth == 0 && token.text in symbols && (token.text != ":" || !startsValue && ternaryCount-- == 0)
 		}
+	}
+
+	/** [index] 番目の `?` が、三項演算子ではなく、nullable 型の一部か。三項演算子の `?` の後には、値がある。 */
+	private fun isNullableMark(index: Int): Boolean {
+		val next = tokens[index + 1].text
+		return next == "," || next == "=" || next == ":" && tokens[index + 2].text != "{"
 	}
 
 	/** ブロックを始める `:` と同じ行に、中身が無いことを確かめる。 */
@@ -206,6 +210,11 @@ internal class StatementParser(
 		if (line.head == "case") {
 			do {
 				val token = current
+				if (token.text == "is") {
+					index++
+					values += Expression.TypePattern(token.line, parseCheckedType())
+					continue
+				}
 				val operator = if (token.text == "!") "!${tokens[index + 1].text}" else token.text
 				if (operator.removePrefix("!") in setOf("in", "is")) {
 					throw SyntaxException(token.line, ErrorKind.UNSUPPORTED_SYNTAX, "case $operator")
@@ -366,12 +375,19 @@ internal class StatementParser(
 		val returnTypes = mutableListOf<TypeReference>()
 		if (accept("->")) {
 			do returnTypes += parseType() while (accept(","))
+			// 字句解析では、`Foo?:` の `?:` が 1 つの記号になる。
+			if (accept("?:")) {
+				checkBlockContent(index - 1)
+				val last = returnTypes.removeLast()
+				returnTypes += TypeReference(last.line, last.name, isNullable = true)
+				return FunctionHeader(name.text, parameters, returnTypes)
+			}
 		}
 		if (current is Token.End) {
 			if (!canOmitBody) throw missingBlockColon()
 			return FunctionHeader(name.text, parameters, returnTypes, hasBlock = false)
 		}
-		if (!accept(":")) fail(if (returnTypes.isEmpty()) emptySet() else UNSUPPORTED_RETURN_SUFFIXES)
+		if (!accept(":")) fail(if (returnTypes.isEmpty()) emptySet() else UNSUPPORTED_TYPE_SUFFIXES)
 		return FunctionHeader(name.text, parameters, returnTypes)
 	}
 
@@ -553,7 +569,7 @@ internal class StatementParser(
 	private fun parseExpression(weakestRank: Int = ASSIGNMENT_RANK): Expression {
 		deepest = depth
 		var left = parseOperand()
-		var previous: BinaryOperator? = null
+		var previousRank: Int? = null
 		while (true) {
 			val token = current
 			if (token.text in ASSIGNMENTS && weakestRank >= ASSIGNMENT_RANK) {
@@ -568,21 +584,58 @@ internal class StatementParser(
 				left = parseChoices(token, left, ":")
 				continue
 			}
+			if (token.text == "??" && weakestRank >= NULL_CHECK_RANK) {
+				checkChain(token, NULL_CHECK_RANK, previousRank)
+				previousRank = NULL_CHECK_RANK
+				deepen(token)
+				index++
+				left = Expression.IsNull(token.line, left)
+				continue
+			}
+			val isNegatedCheck = token.text == "!" && tokens[index + 1].text == "is"
+			if ((token.text == "is" || isNegatedCheck) && weakestRank >= TYPE_CHECK_RANK) {
+				checkChain(token, TYPE_CHECK_RANK, previousRank, if (isNegatedCheck) "!is" else "is")
+				previousRank = TYPE_CHECK_RANK
+				deepen(token)
+				index += if (isNegatedCheck) 2 else 1
+				val check = Expression.Is(token.line, left, parseCheckedType())
+				left = if (isNegatedCheck) Expression.Unary(token.line, UnaryOperator.NOT, check) else check
+				continue
+			}
+			if (token.text == "?:" && weakestRank >= ELVIS_RANK) {
+				previousRank = ELVIS_RANK
+				deepen(token)
+				index++
+				left = Expression.Elvis(token.line, left, parseNested(ELVIS_RANK - 1))
+				continue
+			}
 			// infix 関数の呼び出し。
 			if (token is Token.Name && token.text !in INVALID_NAMES && (tokens[index + 1].text in SIGNS || startsValue(index + 1))) {
 				unsupported(token)
 			}
 			val operator = BinaryOperator.entries.find { it.symbol == token.text }
 			if (operator == null || operator.rank > weakestRank) return left
-			if (operator.isComparison && operator.rank == previous?.rank) {
-				throw SyntaxException(token.line, ErrorKind.CHAINED_COMPARISON, token.text)
-			}
-			previous = operator
+			if (operator.isComparison) checkChain(token, operator.rank, previousRank)
+			previousRank = operator.rank
 			deepen(token)
 			index++
 			val right = parseNested(if (operator.isRightAssociative) operator.rank else operator.rank - 1)
 			left = Expression.Binary(token.line, operator, left, right)
 		}
+	}
+
+	/** 続けて書けない [rank] の順位の [operator] が、同じ順位の演算子の後ではないことを確かめる。[text] は、演算子の表記。 */
+	private fun checkChain(operator: Token, rank: Int, previousRank: Int?, text: String = operator.text) {
+		if (rank == previousRank) throw SyntaxException(operator.line, ErrorKind.CHAINED_COMPARISON, text)
+	}
+
+	/** `is` の後の型を読む。`x is Foo ? a : b` の `?` は、三項演算子として残す。プリミティブ型は、[Checker] が報告する。 */
+	private fun parseCheckedType(): TypeReference {
+		val name = current
+		if (name !is Token.Name) fail(emptySet())
+		val typeName = if (findBuiltInType(name.text) == null) parseClassName(name) else name.text.also { index++ }
+		if (current.text == "<" && typeArgumentsEnd(index) != null) unsupported(current)
+		return TypeReference(name.line, typeName, isNullable = false)
 	}
 
 	/** [opener] の `if` か `?` で選ぶ 2 つの値を、間の [separator] も含めて読む。 */
@@ -607,9 +660,9 @@ internal class StatementParser(
 		}
 	}
 
-	/** [operator] で値を変える対象の [expression] が、変数かメンバーであることを確かめ、そのまま返す。 */
+	/** [operator] で値を変える対象の [expression] が、変数か、`.` の後のメンバーであることを確かめ、そのまま返す。 */
 	private fun checkTarget(expression: Expression, operator: Token): Expression {
-		if (expression is Expression.Variable || expression is Expression.Member) return expression
+		if (expression is Expression.Variable || expression is Expression.Member && !expression.isSafe) return expression
 		throw SyntaxException(operator.line, ErrorKind.INVALID_ASSIGNMENT_TARGET, operator.text)
 	}
 
@@ -630,9 +683,9 @@ internal class StatementParser(
 			if (operator != null) {
 				operand = Expression.Increment(postfix.line, checkTarget(operand, postfix), operator, isPostfix = true)
 				index++
-			} else if (postfix.text == "." && tokens[index + 1] is Token.Name) {
+			} else if ((postfix.text == "." || postfix.text == "?.") && tokens[index + 1] is Token.Name) {
 				index++
-				operand = parseMember(operand)
+				operand = parseMember(operand, isSafe = postfix.text == "?.")
 			} else if (postfix.text == "(" && operand is Expression.Call) {
 				// 関数の結果の呼び出し。
 				unsupported(postfix)
@@ -642,16 +695,16 @@ internal class StatementParser(
 		}
 	}
 
-	/** [receiver] のメンバーを、`.` の次の名前から読む。 */
-	private fun parseMember(receiver: Expression): Expression {
+	/** [receiver] のメンバーを、`.` か、[isSafe] なら `?.` の次の名前から読む。 */
+	private fun parseMember(receiver: Expression, isSafe: Boolean): Expression {
 		val name = current
 		deepen(name)
 		index++
 		if (current.text == "<" && startsTypeArguments(index)) unsupported(current)
 		return if (accept("(")) {
-			Expression.Call(name.line, name.text, parseArguments(name.text), receiver)
+			Expression.Call(name.line, name.text, parseArguments(name.text), receiver, isSafe)
 		} else {
-			Expression.Member(name.line, receiver, name.text)
+			Expression.Member(name.line, receiver, name.text, isSafe)
 		}
 	}
 
@@ -702,24 +755,22 @@ internal class StatementParser(
 		val next = tokens[nameEnd]
 		// 関数型へのキャスト。
 		if (name.text == "(") findClosing(index)?.let { tokens[it + 1] }?.takeIf { it.text == "->" }?.let { unsupported(it) }
-		if (name is Token.Name && next.text == ")") {
-			if (findBuiltInType(name.text) != null) {
-				index += 2
-				val type = TypeReference(name.line, name.text, isNullable = false)
-				return Expression.Cast(line, type, parseNested(CAST_RANK))
-			}
-			// クラスへのキャスト。`(x) - 1` は計算として読む。
-			if (name.text !in INVALID_NAMES && startsValue(nameEnd + 1)) {
-				val text = tokens.subList(index, nameEnd).joinToString("") { it.text }
-				throw SyntaxException(line, ErrorKind.UNSUPPORTED_SYNTAX, "($text)")
-			}
-		}
-		// 配列型、nullable 型、型引数の付いた型へのキャスト。`(a ? b : c)` は計算として読む。
-		if (findBuiltInType(name.text) != null && next.text in UNSUPPORTED_TYPE_SUFFIXES) unsupported(next)
 		if (name is Token.Name) {
-			if (next.text == "?" && tokens[nameEnd + 1].text in setOf(")", "[")) unsupported(next)
-			val end = typeArgumentsEnd(nameEnd)
-			if (end != null && tokens[end].text in setOf(")", "?", "[")) unsupported(next)
+			val isBuiltIn = findBuiltInType(name.text) != null
+			val isNullable = next.text == "?"
+			val end = if (isNullable) nameEnd + 1 else nameEnd
+			// `(x) - 1` は計算として読む。`(a ? b : c)` と違い、`(Foo?)` は型にしかならない。
+			val isCast = isBuiltIn || name.text !in INVALID_NAMES && (isNullable || startsValue(end + 1))
+			if (tokens[end].text == ")" && isCast) {
+				val typeName = tokens.subList(index, nameEnd).joinToString("") { it.text }
+				index = end + 1
+				return Expression.Cast(line, TypeReference(name.line, typeName, isNullable), parseNested(CAST_RANK))
+			}
+			// 配列型へのキャスト。
+			if (tokens[end].text == "[" && (isBuiltIn || isNullable)) unsupported(tokens[end])
+			// 型引数の付いた型へのキャスト。
+			val argumentsEnd = typeArgumentsEnd(nameEnd)
+			if (argumentsEnd != null && tokens[argumentsEnd].text in setOf(")", "?", "[")) unsupported(next)
 		}
 		return parseInParentheses(isInList = false) { parseNested() }.also { expect(")") }
 	}
@@ -770,7 +821,7 @@ internal class StatementParser(
 		}
 	}
 
-	/** `(名前)` の直後にあるとき、`(名前)` をクラスへのキャストとして読むトークンか。 */
+	/** `(名前)` の直後にあるとき、`(名前)` をクラスへのキャストとして読むトークンか。`!in` と `!is` は、[startsValue] で除く。 */
 	private val Token.startsCastValue: Boolean
 		get() = when (this) {
 			is Token.Name -> text !in INVALID_NAMES || text in UNSUPPORTED_KEYWORDS || text in VALUE_KEYWORDS
@@ -780,8 +831,15 @@ internal class StatementParser(
 		}
 
 	/** [index] 番目のトークンから、値が始まるか。`-` と `+` は、二項演算子としても読めるので含めない。 */
-	private fun startsValue(index: Int): Boolean =
-		tokens[index].startsCastValue || tokens[index].text == "{" || tokens[index].text == ":" && tokens[index + 1].text == "{"
+	private fun startsValue(index: Int): Boolean {
+		val token = tokens[index]
+		return when (token.text) {
+			"{" -> true
+			":" -> tokens[index + 1].text == "{"
+			"!" -> tokens[index + 1].text !in setOf("in", "is")
+			else -> token.startsCastValue
+		}
+	}
 
 	private fun parseName(name: Token.Name): Expression {
 		index++
@@ -789,6 +847,7 @@ internal class StatementParser(
 		if (name.text == "true" || name.text == "false") {
 			return Expression.BoolLiteral(name.line, name.text == "true")
 		}
+		if (name.text == "null") return Expression.Null(name.line)
 		if (name.text == "if") {
 			expect("(")
 			val condition = parseInParentheses(isInList = false) { parseNested() }
@@ -885,8 +944,7 @@ internal class StatementParser(
 	/** [current] が、引数の前置詞か。`at (x)` は関数の呼び出し、`x !in y` は計算として読む。 */
 	private fun isAtPreposition(): Boolean {
 		if (current !is Token.Name || current.text in INVALID_NAMES || tokens[index + 1].text == "(") return false
-		val isOperator = tokens[index + 1].text == "!" && tokens[index + 2].text in setOf("in", "is")
-		return !isOperator && startsValue(index + 1)
+		return startsValue(index + 1)
 	}
 
 	private fun parseArgument(): Argument {
@@ -913,7 +971,7 @@ internal class StatementParser(
 		val token = current
 		if (token is Token.End) throw SyntaxException(token.line, ErrorKind.UNEXPECTED_END)
 		if (token.text in unsupported) unsupported(token)
-		// `!in` と `!is`。
+		// `!in`。
 		if (token.text == "!" && tokens[index + 1].text in unsupported) unsupported(token)
 		throw SyntaxException(token.line, ErrorKind.UNEXPECTED_TOKEN, token.text)
 	}
@@ -928,8 +986,17 @@ internal class StatementParser(
 		/** 二項演算子より強く結び付く。 */
 		const val OPERAND_RANK = 0
 		const val CAST_RANK = 4
-		const val CONDITIONAL_RANK = 14
-		const val ASSIGNMENT_RANK = 15
+
+		/** `<` と同じ優先順位の `is` と `!is`。 */
+		val TYPE_CHECK_RANK = BinaryOperator.LESS.rank
+
+		/** `|` より弱く、`<` より強い `?:`。 */
+		const val ELVIS_RANK = 10
+
+		/** `==` と同じ優先順位の `??`。 */
+		val NULL_CHECK_RANK = BinaryOperator.EQUAL.rank
+		const val CONDITIONAL_RANK = 15
+		const val ASSIGNMENT_RANK = 16
 
 		val VALUE_ENDS = setOf(")", "]", "}", ",")
 
@@ -940,22 +1007,19 @@ internal class StatementParser(
 		val INCREMENTS = mapOf("++" to BinaryOperator.ADD, "--" to BinaryOperator.SUBTRACT)
 
 		/** 式の後に続くもののうち、まだ対応していないものの最初の記号または語。 */
-		val UNSUPPORTED_OPERATORS = setOf("===", "!==", "?.", "?:", "??", ".", "[", "{", "in", "is")
+		val UNSUPPORTED_OPERATORS = setOf("===", "!==", ".", "[", "{", "in")
 
 		/** 式を始めるもののうち、まだ対応していないものの最初の記号。 */
 		val UNSUPPORTED_PREFIXES = setOf("#", "[", "{", ":")
 
 		/** 型の名前の後に続くもののうち、まだ対応していないものの最初の記号。 */
-		val UNSUPPORTED_TYPE_SUFFIXES = setOf("?", "[")
+		val UNSUPPORTED_TYPE_SUFFIXES = setOf("[")
 
 		/** `fun` の後に続くもののうち、まだ対応していないものの最初の記号。型引数と、関数型の拡張関数。 */
 		val UNSUPPORTED_FUNCTION_STARTS = setOf("<", "(")
 
 		/** 拡張関数の型の名前の後に続く記号。 */
 		val UNSUPPORTED_RECEIVER_SUFFIXES = setOf(".", "?.", "?", "[", "<")
-
-		/** 戻り値の型の後に続くもののうち、まだ対応していないものの最初の記号。`?:` は、nullable 型とブロックの始まり。 */
-		val UNSUPPORTED_RETURN_SUFFIXES = UNSUPPORTED_TYPE_SUFFIXES + "?:"
 
 		/** `fun` に書ける修飾子のうち、まだ対応していないもの。 */
 		val UNSUPPORTED_FUNCTION_MODIFIERS =
@@ -975,9 +1039,9 @@ internal class StatementParser(
 		val SIGNS = setOf("-", "+")
 
 		/** まだ対応していない式を始める語。 */
-		val UNSUPPORTED_KEYWORDS = setOf("instance", "null")
+		val UNSUPPORTED_KEYWORDS = setOf("instance")
 
 		/** 式を始める語のうち、対応しているもの。 */
-		val VALUE_KEYWORDS = setOf("if", "when", "true", "false", "new", "this", "super")
+		val VALUE_KEYWORDS = setOf("if", "when", "true", "false", "null", "new", "this", "super")
 	}
 }
