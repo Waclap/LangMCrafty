@@ -188,7 +188,12 @@ internal class AssignmentChecker(
 			is CheckedExpression.Variable -> checkUse(expression)
 			is CheckedExpression.Unary -> checkExpression(expression.value)
 			is CheckedExpression.IsNull -> checkExpression(expression.value)
+			is CheckedExpression.IsSame -> {
+				checkExpression(expression.left)
+				checkExpression(expression.right)
+			}
 			is CheckedExpression.Is -> checkExpression(expression.value)
+			is CheckedExpression.CaseCondition -> checkExpression(expression.condition)
 			is CheckedExpression.Cast -> checkExpression(expression.value)
 			is CheckedExpression.Binary -> {
 				checkExpression(expression.left)

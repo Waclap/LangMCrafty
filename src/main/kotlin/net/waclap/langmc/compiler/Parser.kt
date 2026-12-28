@@ -351,12 +351,13 @@ internal class Parser(private val source: SourceFile) {
 		val hasContent = hasContent(line)
 		val header = parseBlockStart(line, lexer, parser, { checkFunctionStart(isMember) }) {
 			// 本体を書けない関数なら、`:` ではなく本体の間違いとみなす。
-			parseFunctionStart(canOmitBody = isMember && (isInterface || !hasContent || Modifier.ABSTRACT in modifiers))
+			parseFunctionStart(canOmitBody = Modifier.NATIVE in modifiers || isMember && (isInterface || !hasContent || Modifier.ABSTRACT in modifiers))
 		}
 		// 対応していない書き方の関数の中身は、書かれたとおりには調べられない。
 		if (header == null && errors.last().kind == ErrorKind.UNSUPPORTED_SYNTAX) skipBlock(line)
 		// 書けない本体なら、中身を書くように求めない。
-		val emptyCheck = if (isInterface || Modifier.ABSTRACT in parser.modifiers) NO_EMPTY_CHECK else errorCount
+		val hasNoBody = isInterface || Modifier.ABSTRACT in parser.modifiers || Modifier.NATIVE in parser.modifiers
+		val emptyCheck = if (hasNoBody) NO_EMPTY_CHECK else errorCount
 		val body = if (header?.hasBlock == false && !hasContent) null else parseContent(line, emptyCheck)
 		val hasSyntaxError = errors.size > errorCount
 		if (header != null && !isTopLevel) report(line.number, ErrorKind.NESTED_FUNCTION, header.name.orEmpty())

@@ -385,6 +385,8 @@ internal enum class BinaryOperator(val symbol: String, val rank: Int) {
 	GREATER_OR_EQUAL(">=", 11),
 	EQUAL("==", 12),
 	NOT_EQUAL("!=", 12),
+	SAME("===", 12),
+	NOT_SAME("!==", 12),
 	LOGICAL_AND("&&", 13),
 	LOGICAL_OR("||", 14);
 

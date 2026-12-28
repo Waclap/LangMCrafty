@@ -45,6 +45,10 @@ internal class ClassTable(projects: List<SourceProject>) {
 		)
 	}
 
+	/** [OBJECT_CLASS] のクラス。 */
+	val objectClass: ClassSymbol?
+		get() = classes[OBJECT_CLASS]
+
 	/** パッケージから書いた [name] のクラス。無ければ null。 */
 	operator fun get(name: String): ClassSymbol? = classes[name]
 
@@ -151,6 +155,13 @@ internal class FileScope(private val table: ClassTable, val script: ParsedScript
 		uses += ClassUse(line, symbol)
 		return symbol
 	}
+
+	/** すべてのクラスの親になるクラス。標準クラスに無ければ null。 */
+	val objectClass: ClassSymbol?
+		get() = table.objectClass
+
+	/** [line] の行で定義されたクラスの、書かれていない親として [objectClass] を使う。このファイルが [objectClass] なら null を返す。 */
+	fun useObjectClass(line: Int): ClassSymbol? = objectClass?.takeIf { it != file }?.let { use(line, it) }
 
 	/**
 	 * [resolve] と同じようにクラスを使う。クラスの定義が無ければ報告し、定義に構文エラーがあって内容が分からないときも null を返す。

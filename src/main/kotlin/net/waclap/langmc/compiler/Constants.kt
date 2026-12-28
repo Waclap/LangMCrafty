@@ -56,7 +56,7 @@ internal class ConstantEvaluator {
 		}
 		// `findNonConstant` で調べたので、間違いのある式だけが残っている。
 		is CheckedExpression.Null, is CheckedExpression.IsNull, is CheckedExpression.SafeAccess, is CheckedExpression.Elvis,
-		is CheckedExpression.Is, is CheckedExpression.CaseType, is CheckedExpression.Cast,
+		is CheckedExpression.IsSame, is CheckedExpression.CaseCondition, is CheckedExpression.Is, is CheckedExpression.CaseType, is CheckedExpression.Cast,
 		is CheckedExpression.Variable, is CheckedExpression.Assign, is CheckedExpression.Call,
 		is CheckedExpression.Field, is CheckedExpression.AssignField, is CheckedExpression.New,
 		is CheckedExpression.WithTemporaries, is CheckedExpression.Run, is CheckedExpression.RunOrThrow,
@@ -114,7 +114,7 @@ internal class ConstantEvaluator {
 private fun findNonConstant(expression: CheckedExpression): CheckedExpression? = when (expression) {
 	is CheckedExpression.Constant, is CheckedExpression.Invalid -> null
 	is CheckedExpression.Null, is CheckedExpression.IsNull, is CheckedExpression.SafeAccess, is CheckedExpression.Elvis,
-	is CheckedExpression.Is, is CheckedExpression.CaseType, is CheckedExpression.Cast,
+	is CheckedExpression.IsSame, is CheckedExpression.CaseCondition, is CheckedExpression.Is, is CheckedExpression.CaseType, is CheckedExpression.Cast,
 	is CheckedExpression.Variable, is CheckedExpression.Assign, is CheckedExpression.Call,
 	is CheckedExpression.Field, is CheckedExpression.AssignField, is CheckedExpression.New,
 	is CheckedExpression.WithTemporaries, is CheckedExpression.Run, is CheckedExpression.RunOrThrow,

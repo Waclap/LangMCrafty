@@ -273,7 +273,6 @@ class VariableTest {
 			"val h: a.Box<int>? = 1" to "<",
 			"val j: int[] = [1]" to "[",
 			"val k: (int): int = 1" to "(",
-			"\$ r === 1" to "===",
 			"\$ r[0]++" to "[",
 		)
 

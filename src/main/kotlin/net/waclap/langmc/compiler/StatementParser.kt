@@ -357,6 +357,10 @@ internal class StatementParser(
 	fun checkFunctionStart(isMember: Boolean) {
 		parseModifiers(if (isMember) UNSUPPORTED_METHOD_MODIFIERS else UNSUPPORTED_FUNCTION_MODIFIERS) { it is Token.Name }
 		val name = current
+		// 対応している演算子の関数は、`equals` だけ。
+		if (Modifier.OPERATOR in modifiers && name.text != EQUALS) {
+			throw SyntaxException(name.line, ErrorKind.UNSUPPORTED_SYNTAX, Modifier.OPERATOR.keyword)
+		}
 		if (name.text in UNSUPPORTED_FUNCTION_STARTS) unsupported(name)
 		if (name !is Token.Name) return
 		val next = tokens[index + 1]
@@ -1007,7 +1011,7 @@ internal class StatementParser(
 		val INCREMENTS = mapOf("++" to BinaryOperator.ADD, "--" to BinaryOperator.SUBTRACT)
 
 		/** 式の後に続くもののうち、まだ対応していないものの最初の記号または語。 */
-		val UNSUPPORTED_OPERATORS = setOf("===", "!==", ".", "[", "{", "in")
+		val UNSUPPORTED_OPERATORS = setOf(".", "[", "{", "in")
 
 		/** 式を始めるもののうち、まだ対応していないものの最初の記号。 */
 		val UNSUPPORTED_PREFIXES = setOf("#", "[", "{", ":")
@@ -1023,11 +1027,11 @@ internal class StatementParser(
 
 		/** `fun` に書ける修飾子のうち、まだ対応していないもの。 */
 		val UNSUPPORTED_FUNCTION_MODIFIERS =
-			setOf(Modifier.OPERATOR, Modifier.INFIX, Modifier.SOURCE, Modifier.NATIVE, Modifier.LITERAL)
+			setOf(Modifier.OPERATOR, Modifier.INFIX, Modifier.SOURCE, Modifier.LITERAL)
 
 		/** クラスの `fun` に書ける修飾子のうち、まだ対応していないもの。 */
 		val UNSUPPORTED_METHOD_MODIFIERS =
-			UNSUPPORTED_FUNCTION_MODIFIERS + Modifier.STATIC
+			UNSUPPORTED_FUNCTION_MODIFIERS - Modifier.OPERATOR + Modifier.STATIC
 
 		/** フィールドに書ける修飾子のうち、まだ対応していないもの。 */
 		val UNSUPPORTED_FIELD_MODIFIERS = setOf(Modifier.STATIC)

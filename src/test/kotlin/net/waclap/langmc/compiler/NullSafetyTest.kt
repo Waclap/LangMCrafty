@@ -69,7 +69,7 @@ class NullSafetyTest : ClassTestKit() {
 	fun `null と比べる書き方は、どれも equals を呼ばずに null かどうかを調べる`() = assertCommands(
 		"""
 			class:
-			    fun equals(other: Test) -> bool:
+			    fun override operator equals(other: Object) -> bool:
 			        say equals
 			        return true
 			val a: Test? = null

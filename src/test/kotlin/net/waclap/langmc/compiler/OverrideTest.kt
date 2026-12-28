@@ -284,7 +284,7 @@ class OverrideTest : ClassTestKit() {
 			fileError("B", 7, ErrorKind.UNKNOWN_MEMBER, "A", "h"),
 			fileError("B", 8, ErrorKind.MISSING_ARGUMENT, "g", "x"),
 			fileError("B", 9, ErrorKind.INSTANCE_IN_STATIC, "super"),
-			fileError("C", 3, ErrorKind.UNKNOWN_MEMBER, "super", "f"),
+			fileError("C", 3, ErrorKind.UNKNOWN_MEMBER, "lmc.lang.Object", "f"),
 			fileError("D", 3, ErrorKind.INSTANCE_IN_STATIC, "super"),
 			fileError("D", 4, ErrorKind.UNEXPECTED_TOKEN, "}"),
 			fileError("E", 5, ErrorKind.USE_BEFORE_ASSIGNED, "g", "y"),

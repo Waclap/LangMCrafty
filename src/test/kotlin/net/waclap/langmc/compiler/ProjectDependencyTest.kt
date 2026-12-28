@@ -173,7 +173,7 @@ class ProjectDependencyTest {
 
 	@Test
 	fun `標準クラスにエラーがあれば、使うプロジェクトだけを止める`() {
-		val kit = ScriptTestKit(librarySources = listOf(SourceFile("lmc.lang.L", "library/L.lmc", "package lmc.lang\n\$ x")))
+		val kit = ScriptTestKit(library = libraryWith(SourceFile("lmc.lang.L", "library/L.lmc", "package lmc.lang\n\$ x")))
 		val user = kit.project("lmc/a", "A" to "§ L.main()")
 		val other = kit.project("lmc/b", "B" to "say b")
 

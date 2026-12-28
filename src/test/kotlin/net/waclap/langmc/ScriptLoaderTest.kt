@@ -181,6 +181,20 @@ class ScriptLoaderTest {
 	}
 
 	@Test
+	fun `標準クラスと同じ名前のスクリプトをエラーにし、ほかのプロジェクトは標準クラスを使える`() {
+		val loaded = load(
+			project("a", "lmc.lang.Object" to "package lmc.lang\nsay ok"),
+			project("b", "B" to "val x: Object = new Object()", settings = """{"load": ["B"]}"""),
+		)
+
+		assertEquals(
+			listOf(LoadError("lmc/a/lmc/lang/Object.lmc", null, "langmc.file.reserved_script", listOf("lmc.lang.Object"))),
+			loaded.errors,
+		)
+		assertEquals(listOf("B"), loaded.load.map { it.name })
+	}
+
+	@Test
 	fun `必須の引数があるスクリプトは、load と tick に書けない`() {
 		val loaded = load(
 			project(

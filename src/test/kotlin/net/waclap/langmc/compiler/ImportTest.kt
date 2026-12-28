@@ -16,7 +16,7 @@ class ImportTest {
 		val x = "x.Foo" to "package x\nsay x"
 		val a = "a.Foo" to "package a\nsay a"
 		val b = "b.Foo" to "package b\nsay b"
-		val library = listOf(SourceFile("lmc.lang.Foo", "library/Foo.lmc", "package lmc.lang\nsay library"))
+		val library = libraryWith(SourceFile("lmc.lang.Foo", "library/Foo.lmc", "package lmc.lang\nsay library"))
 		val user = "a.User" to "package a\nimport b.*\nimport x.Foo\n§ Foo.main()"
 		val userWithoutName = "a.User" to "package a\nimport b.*\n§ Foo.main()"
 
@@ -337,10 +337,10 @@ class ImportTest {
 	/** 1 つのプロジェクトの [files] をコンパイルし、`User` という名前のファイルを実行して、実行したコマンドを返す。 */
 	private fun run(
 		vararg files: Pair<String, String>,
-		library: List<SourceFile> = emptyList(),
+		library: StandardLibrary = STANDARD_LIBRARY,
 		expectedResult: Int = 1,
 	): List<String> {
-		val kit = ScriptTestKit(librarySources = library)
+		val kit = ScriptTestKit(library = library)
 		assertEquals(emptyList(), kit.compile(kit.project("lmc/p", *files)).values.single())
 		kit.vm.confirm()
 		kit.vm.invokeStatic(files.map { it.first }.single { it.substringAfterLast('.') == "User" }, "main()I")

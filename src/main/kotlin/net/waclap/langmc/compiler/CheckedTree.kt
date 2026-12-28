@@ -140,6 +140,7 @@ internal class Selection<T>(val subject: CheckedExpression, val variable: LocalV
  * `when` の `case` か `else`。`else` では、[values] が null。
  *
  * 調べる値は、[values] のそれぞれの型に変換してから比べる。[CheckedExpression.Null] と [CheckedExpression.CaseType] では、変換せずに、null かどうかとクラスだけを調べる。
+ * [CheckedExpression.CaseCondition] では、条件だけを調べる。
  */
 internal class CheckedCase<T>(val values: List<CheckedExpression>?, val content: T)
 
@@ -198,6 +199,11 @@ internal sealed interface CheckedExpression {
 		override val type = Type.BOOL
 	}
 
+	/** オブジェクトの [left] と [right] が、同じインスタンスか、どちらも null か。 */
+	class IsSame(override val line: Int, val left: CheckedExpression, val right: CheckedExpression) : CheckedExpression {
+		override val type = Type.BOOL
+	}
+
 	/** オブジェクトの [value] が、[checkedType] のクラスか、その子クラスのインスタンスか。null なら false。 */
 	class Is(override val line: Int, val value: CheckedExpression, val checkedType: Type.Reference) : CheckedExpression {
 		override val type = Type.BOOL
@@ -205,6 +211,11 @@ internal sealed interface CheckedExpression {
 
 	/** [CheckedCase.values] にだけあり、調べる値が、[type] のクラスか、その子クラスのインスタンスのときに合う。 */
 	class CaseType(override val line: Int, override val type: Type.Reference) : CheckedExpression
+
+	/** [CheckedCase.values] にだけあり、`bool` の [condition] が true のときに合う。[condition] は、[Selection.variable] の値を使う。 */
+	class CaseCondition(override val line: Int, val condition: CheckedExpression) : CheckedExpression {
+		override val type = Type.BOOL
+	}
 
 	/** オブジェクトの [value] を、そのまま [type] の値として返す。null でも [type] のインスタンスでもなければ、例外になる。 */
 	class Cast(override val line: Int, override val type: Type.Reference, val value: CheckedExpression) : CheckedExpression
@@ -294,7 +305,7 @@ internal sealed interface CheckedExpression {
 		val value: CheckedExpression,
 	) : CheckedExpression
 
-	/** [value] を、埋め込みと同じ規則で文字列にする。 */
+	/** プリミティブ型の [value] を、埋め込みと同じ規則で文字列にする。オブジェクトでは、代わりに [TO_STRING] を呼び出す。 */
 	class ToText(override val line: Int, val value: CheckedExpression) : CheckedExpression {
 		override val type = Type.STRING
 	}

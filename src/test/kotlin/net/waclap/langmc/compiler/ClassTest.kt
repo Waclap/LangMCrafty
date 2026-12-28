@@ -191,7 +191,6 @@ class ClassTest : ClassTestKit() {
 			"val static x: int = 1" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "static"),
 			"fun static x() -> int:\n        return 1" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "static"),
 			"fun operator x():\n        § 1 2" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "operator"),
-			"fun native x() -> int" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "native"),
 		)
 		for ((line, expected) in lines) {
 			val use = if (line.startsWith("fun")) "x()" else "x"
@@ -324,16 +323,9 @@ class ClassTest : ClassTestKit() {
 	}
 
 	@Test
-	fun `まだ対応していないオブジェクトの演算を、エラーにする`() = assertErrors(
+	fun `オブジェクトに使えない演算を、エラーにする`() = assertErrors(
 		"""
 			val a = new Test()
-			§ a == a
-			§ a != a
-			say §a
-			§ print(a)
-			when a:
-			    case a:
-			        pass
 			§ a < a
 			§ a + a
 			§ -a
@@ -342,16 +334,11 @@ class ClassTest : ClassTestKit() {
 			class:
 			    pass
 		""",
-		error(2, ErrorKind.UNSUPPORTED_SYNTAX, "=="),
-		error(3, ErrorKind.UNSUPPORTED_SYNTAX, "!="),
-		error(4, ErrorKind.UNSUPPORTED_SYNTAX, "\${}"),
-		error(5, ErrorKind.UNSUPPORTED_SYNTAX, "print"),
-		error(7, ErrorKind.UNSUPPORTED_SYNTAX, "case"),
-		error(9, ErrorKind.INVALID_OPERANDS, "<", "Test", "Test"),
-		error(10, ErrorKind.INVALID_OPERANDS, "+", "Test", "Test"),
-		error(11, ErrorKind.INVALID_OPERAND, "-", "Test"),
-		error(12, ErrorKind.INVALID_CAST, "Test", "int"),
-		error(13, ErrorKind.INVALID_OPERANDS, "==", "Test", "int"),
+		error(2, ErrorKind.INVALID_OPERANDS, "<", "Test", "Test"),
+		error(3, ErrorKind.INVALID_OPERANDS, "+", "Test", "Test"),
+		error(4, ErrorKind.INVALID_OPERAND, "-", "Test"),
+		error(5, ErrorKind.INVALID_CAST, "Test", "int"),
+		error(6, ErrorKind.INVALID_OPERANDS, "==", "Test", "int"),
 	)
 
 	@Test

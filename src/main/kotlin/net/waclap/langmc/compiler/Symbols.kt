@@ -27,7 +27,7 @@ internal class ClassSymbol(
 	val packageName: String
 		get() = name.substringBeforeLast('.', "")
 
-	/** 親クラス。[resolveParents] が決める。書かれていないか、間違いがあって分からなければ null。 */
+	/** 親クラス。[resolveParents] が決める。書かれていないクラスと、インターフェースでは [OBJECT_CLASS]。[OBJECT_CLASS] とクラスの定義の無いファイルと、間違いがあって分からないときは null。 */
 	var parent: ClassSymbol? = null
 
 	/** 直接実装するインターフェース。[resolveParents] が決め、書かれた順に並べる。 */
@@ -152,6 +152,7 @@ internal enum class FunctionKind { STATIC, VIRTUAL, PRIVATE, CONSTRUCTOR }
  * @property returnTypes 戻り値の型を返す順に並べたもの。戻り値が無ければ空。
  * @property isOpen 子クラスで上書きできるか。`abstract` でも true。
  * @property isAbstract 本体が無く、子クラスで上書きする必要があるか。
+ * @property isNative 本体が無く、[StandardLibrary.natives] の処理を実行するか。
  */
 internal class Function(
 	val owner: ClassSymbol,
@@ -162,11 +163,16 @@ internal class Function(
 	val access: Access = Access.PUBLIC,
 	val isOpen: Boolean = false,
 	val isAbstract: Boolean = false,
+	val isNative: Boolean = false,
 ) {
 	/** VM に登録するシグネチャ。 */
 	val signature = (if (kind == FunctionKind.CONSTRUCTOR) "" else name) +
 		"(${parameters.joinToString(";") { it.type?.signature.orEmpty() }})" +
 		returnTypes.joinToString(";") { it.signature }
+
+	/** [StandardLibrary.natives] でのキー。 */
+	val nativeKey: String
+		get() = "${owner.name}.$signature"
 
 	/** エラーに表示する名前。`get` と `set` では、フィールドの名前。 */
 	val sourceName: String

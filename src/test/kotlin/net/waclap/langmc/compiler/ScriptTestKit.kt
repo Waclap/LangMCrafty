@@ -19,6 +19,7 @@ import net.waclap.mcvm.interpreter.McvmRuntimeException
 import net.waclap.mcvm.interpreter.throwException
 import net.waclap.mcvm.memory.pushDouble
 import net.waclap.mcvm.memory.pushFloat
+import net.waclap.mcvm.model.NativeProcess
 
 /** 実行時の警告。 */
 data class Warning(val path: String, val line: Int, val message: String)
@@ -42,6 +43,10 @@ fun placeholderNumbers(text: String): Set<Int> {
 /** `§` を `$` に置き換える。Kotlin の埋め込みと区別するため、テストのソースでは `$` の代わりに `§` と書く。 */
 fun String.withDollars(): String = replace('§', '$')
 
+/** mod に含まれる標準クラスに、[sources] と [natives] を加えたもの。 */
+internal fun libraryWith(vararg sources: SourceFile, natives: Map<String, NativeProcess> = emptyMap()) =
+	StandardLibrary(STANDARD_LIBRARY.sources + sources, STANDARD_LIBRARY.natives + natives)
+
 /** [ScriptTestKit] で失敗するコマンドと、`runOrThrow` で実行したときの例外のメッセージ。 */
 val COMMAND_FAILURES = mapOf(
 	"fail" to "command failed: fail: nothing changed",
@@ -60,15 +65,15 @@ val COMMAND_FAILURES = mapOf(
  *
  * コンパイル時のコマンドの検査は、[commandExists] と [findCommandError] で決める。省略すると、すべて正しいとみなす。
  *
- * 標準クラスは、[librarySources] のファイルにする。
+ * 標準クラスは、[library] のものにする。
  *
  * 修飾を展開した結果は、修飾の文字列ごとに [expansions] で決める。修飾の検査では、[Expansion.Invalid] だけを間違いとする。
  */
-class ScriptTestKit(
+class ScriptTestKit internal constructor(
 	commandExists: (name: String) -> Boolean = { true },
 	findCommandError: (command: String) -> String? = { null },
 	vm: Mcvm = Mcvm.create(),
-	librarySources: List<SourceFile> = STANDARD_LIBRARY.sources,
+	library: StandardLibrary = STANDARD_LIBRARY,
 ) {
 	val commands = mutableListOf<String>()
 	val printed = mutableListOf<String>()
@@ -134,7 +139,7 @@ class ScriptTestKit(
 				events += "warn $path:$line: $message"
 			},
 		),
-		StandardLibrary(librarySources),
+		library,
 	)
 
 	/** [source] をコンパイルし、[run] で実行できる状態にする。 */

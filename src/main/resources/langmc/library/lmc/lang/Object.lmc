@@ -1,0 +1,9 @@
+package lmc.lang
+
+class public open:
+    fun open operator equals(other: Object) -> bool:
+        return this === other
+
+    fun native open hash() -> int
+
+    fun native open toString() -> string

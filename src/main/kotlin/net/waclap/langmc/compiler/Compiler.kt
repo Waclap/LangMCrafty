@@ -157,6 +157,7 @@ enum class ErrorKind {
 	MISSING_SUPER_CALL,
 	MISPLACED_SUPER_CALL,
 	MISSING_OVERRIDE,
+	MISSING_MODIFIER,
 	NOTHING_TO_OVERRIDE,
 	OVERRIDE_NOT_OPEN,
 	OVERRIDE_MISMATCH,
@@ -168,6 +169,8 @@ enum class ErrorKind {
 	UNEXPECTED_BODY,
 	MISSING_BODY,
 	ABSTRACT_SUPER_CALL,
+	NATIVE_IN_SCRIPT,
+	MISSING_NATIVE,
 	INSTANCE_IN_STATIC,
 	INACCESSIBLE_CLASS,
 	INACCESSIBLE_MEMBER,
@@ -241,6 +244,10 @@ class Compiler internal constructor(
 		registerRuntime(vm, host)
 	}
 
+	/** [className] が、標準クラスか VM のクラスの名前で、スクリプト名には使えないか。[compile] より前に使う。 */
+	fun isReserved(className: String): Boolean =
+		vm.findClass(className) != null || library.sources.any { it.className == className }
+
 	/** [source] を構文木にする。VM は変更しない。 */
 	fun parse(source: SourceFile): ParsedScript {
 		val parser = Parser(source)
@@ -262,7 +269,9 @@ class Compiler internal constructor(
 		val scopes = table.files.map { (script, file) -> FileScope(table, script, file) }
 		// ほかのファイルの `main` も呼び出せるように、すべてのファイルの宣言を調べてから、中身を調べる。
 		val parentsFirst = resolveParents(scopes)
-		val declarations = parentsFirst.associateWith { ClassChecker(it).check() }
+		val declarations = parentsFirst.associateWith { scope ->
+			ClassChecker(scope, library.natives.keys.takeIf { scope.file.project == libraryProject }).check()
+		}
 		inferFieldTypes(declarations) { scope, declared -> Checker(FileScope(table, scope.script, scope.file), declared, host) }
 		val implementationCheckers = declarations.mapValues { (scope, declared) -> ImplementationChecker(scope, declared) }
 		for (checker in implementationCheckers.values) checker.check()
@@ -280,7 +289,11 @@ class Compiler internal constructor(
 			vm.createClass(symbol.name, symbol.parent?.let { vm.findClass(it.name) }, fieldSize = symbol.storedFields.size)
 		}
 		for ((file, scriptClass) in running.zip(classes)) {
-			val bridges = implementationCheckers.getValue(scopeOf.getValue(file.symbol)).createBridges()
+			val scope = scopeOf.getValue(file.symbol)
+			for ((_, function) in declarations.getValue(scope).functions) {
+				if (function.isNative) scriptClass.createNativeFun(function.signature).setProcess(library.natives.getValue(function.nativeKey))
+			}
+			val bridges = implementationCheckers.getValue(scope).createBridges()
 			lineTables += generate(scriptClass, file.source, file.functions, bridges)
 		}
 		val errors = checked.mapValues { (project, files) ->

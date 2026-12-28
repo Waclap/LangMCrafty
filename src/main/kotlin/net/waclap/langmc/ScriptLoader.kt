@@ -152,7 +152,7 @@ internal fun compileProjects(
 	val compiler = Compiler(vm, host)
 	val duplicates = findDuplicates(projects).associateBy { it.path }
 	// どのファイルの `args` も分かっている状態でコマンド行を検査するため、すべての構文解析を先に終える。
-	val parsedProjects = projects.map { parseProject(it, duplicates, vm, compiler) }
+	val parsedProjects = projects.map { parseProject(it, duplicates, compiler) }
 	registerScripts(parsedProjects.flatMap { project -> project.source.scripts.filterNot { it.hasErrors }.map(project::load) })
 	val result = compiler.compile(parsedProjects.map { it.source })
 	vm.confirm()
@@ -182,7 +182,6 @@ private fun toLoadError(error: CompileError) = LoadError(error.path, error.line,
 private fun parseProject(
 	project: Project,
 	duplicates: Map<String, LoadError>,
-	vm: Mcvm,
 	compiler: Compiler,
 ): ParsedProject {
 	val errors = project.errors.toMutableList()
@@ -196,7 +195,7 @@ private fun parseProject(
 	val scripts = project.scripts.mapNotNull { script ->
 		val nameError = duplicates[script.path]
 			?: LoadError(script.path, null, "langmc.file.reserved_script", listOf(script.name))
-				.takeIf { vm.findClass(script.name) != null }
+				.takeIf { compiler.isReserved(script.name) }
 		if (nameError != null) errors += nameError
 		if (nameError != null || script.text == null) return@mapNotNull null
 		compiler.parse(SourceFile(script.name, script.path, script.text, settings.externalCommands))

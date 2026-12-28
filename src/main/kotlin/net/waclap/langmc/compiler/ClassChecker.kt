@@ -45,9 +45,12 @@ internal fun resolveParents(scopes: List<FileScope>): List<FileScope> {
 }
 
 private fun resolveParent(scope: FileScope) {
-	val references = scope.script.script.classDeclaration?.parents.orEmpty()
+	val definition = scope.script.script.classDeclaration ?: return
+	val references = definition.parents
 	val extended = references.filter { it?.isExtended == true }
 	extended.getOrNull(1)?.let { scope.report(it.line, ErrorKind.MULTIPLE_PARENTS) }
+	// 読み取れなかった `L` の行には、親クラスが書かれているかもしれない。
+	if (extended.isEmpty() && null !in references) scope.file.parent = scope.useObjectClass(definition.line)
 	for (reference in references) {
 		val symbol = reference?.let { scope.resolveDefinition(it.line, it.name) }
 		if (reference == null || symbol == null) {
@@ -81,8 +84,12 @@ private fun findCircularClasses(files: List<ClassSymbol>): Set<ClassSymbol> {
 	return circular
 }
 
-/** [scope] のファイルの宣言を調べ、ほかのファイルからも使えるようにする。親クラスから順に調べる。関数の中身は [Checker] が調べる。 */
-internal class ClassChecker(private val scope: FileScope) {
+/**
+ * [scope] のファイルの宣言を調べ、ほかのファイルからも使えるようにする。親クラスから順に調べる。関数の中身は [Checker] が調べる。
+ *
+ * [natives] は、`fun native` の処理がある関数の [Function.nativeKey]。`fun native` を書けない、利用者のファイルでは null。
+ */
+internal class ClassChecker(private val scope: FileScope, private val natives: Set<String>?) {
 	private val functions = mutableMapOf<String, Function?>()
 	private val isInterface = scope.file.kind == ClassKind.INTERFACE
 
@@ -116,6 +123,8 @@ internal class ClassChecker(private val scope: FileScope) {
 	/** [definition] は、関数を定義したクラス。トップレベルの `fun` では null。 */
 	private fun checkFunctionModifiers(declaration: FunctionDeclaration, definition: ClassDeclaration?) {
 		val modifiers = declaration.modifiers
+		val isNative = Modifier.NATIVE in modifiers
+		if (isNative && natives == null) return scope.report(declaration.line, ErrorKind.NATIVE_IN_SCRIPT)
 		if (definition == null) return reportMisplaced(declaration.line, modifiers, "fun")
 
 		val name = declaration.header.name.orEmpty()
@@ -135,11 +144,12 @@ internal class ClassChecker(private val scope: FileScope) {
 		// 子クラスから見えない関数は、上書きできない。
 		if (Modifier.OPEN in modifiers && (isAbstract || isPrivate || !canBeOpen)) misplaced += Modifier.OPEN
 		if (isAbstract && isPrivate && canBeAbstract) misplaced += Modifier.ABSTRACT
+		if (isAbstract && isNative) misplaced += Modifier.NATIVE
 		reportMisplaced(declaration.line, misplaced, "fun")
 
 		if (isAbstract && !canBeAbstract) scope.report(declaration.line, ErrorKind.ABSTRACT_IN_CONCRETE_CLASS, name)
-		if (isAbstract && hasBody == true) scope.report(declaration.line, ErrorKind.UNEXPECTED_BODY, name)
-		if (!isAbstract && hasBody == false) scope.report(declaration.line, ErrorKind.MISSING_BODY, name)
+		if ((isAbstract || isNative) && hasBody == true) scope.report(declaration.line, ErrorKind.UNEXPECTED_BODY, name)
+		if (!isAbstract && !isNative && hasBody == false) scope.report(declaration.line, ErrorKind.MISSING_BODY, name)
 	}
 
 	private fun reportMisplaced(line: Int, modifiers: Collection<Modifier>, target: String) {
@@ -268,6 +278,7 @@ internal class ClassChecker(private val scope: FileScope) {
 		val kind = if (isMethod) access.methodKind else FunctionKind.STATIC
 		val overridden = if (isMethod) findOverridden(header.name.orEmpty()) else emptyList()
 		val function = createFunction(header.name.orEmpty(), header.parameters, returnTypes, kind, modifiers, overridden)
+		checkNative(declaration.line, function)
 		// どの名前のつもりか分からないので、どれを呼び出してもエラーを追加しない。
 		for (name in header.otherNames) functions.putIfAbsent(name, null)
 		val name = header.name ?: return function
@@ -286,6 +297,13 @@ internal class ClassChecker(private val scope: FileScope) {
 		val isUnknown = isReserved || isDuplicate || Type.UNKNOWN in function.returnTypes || !hasValidParameters
 		functions[name] = if (isUnknown) null else function
 		return function
+	}
+
+	/** [function] が `fun native` なら、対応する処理があることを確かめる。型に間違いがあれば、どの処理か分からないので調べない。 */
+	private fun checkNative(line: Int, function: Function) {
+		if (!function.isNative || function.isAbstract || natives == null || function.nativeKey in natives) return
+		val types = function.parameters.map { it.type } + function.returnTypes
+		if (Type.UNKNOWN !in types) scope.report(line, ErrorKind.MISSING_NATIVE, function.nativeKey)
 	}
 
 	/** 親クラスかインターフェースの、このクラスで使える関数 [name]。無いか、間違いがあって呼び出し方が分からなければ null。 */
@@ -309,6 +327,9 @@ internal class ClassChecker(private val scope: FileScope) {
 		val original = overridden.find { !it.isOpen } ?: overridden.firstOrNull() ?: return
 		if (!original.isOpen) return scope.report(line, ErrorKind.OVERRIDE_NOT_OPEN, name, original.owner.name)
 		if (!isOverride) return scope.report(line, ErrorKind.MISSING_OVERRIDE, name, original.owner.name)
+		if (name == EQUALS && Modifier.OPERATOR !in declaration.modifiers) {
+			scope.report(line, ErrorKind.MISSING_MODIFIER, Modifier.OPERATOR.keyword, name)
+		}
 		overridden.find { function.access > it.access }
 			?.let { scope.report(line, ErrorKind.NARROWER_ACCESS, name, it.access.name.lowercase()) }
 		overridden.find { !(function matches it) }
@@ -349,7 +370,7 @@ internal class ClassChecker(private val scope: FileScope) {
 		}
 		val isAbstract = Modifier.ABSTRACT in modifiers
 		val isOpen = isAbstract || Modifier.OPEN in modifiers
-		return Function(scope.file, name, parameters, returnTypes, kind, modifiers.access ?: Access.PUBLIC, isOpen, isAbstract)
+		return Function(scope.file, name, parameters, returnTypes, kind, modifiers.access ?: Access.PUBLIC, isOpen, isAbstract, Modifier.NATIVE in modifiers)
 	}
 }
 

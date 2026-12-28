@@ -341,10 +341,11 @@ private fun <T> FrameImage.appendSelection(selection: Selection<T>, output: Outp
 		if (case.values != null) {
 			val content = createAnchor()
 			for (value in case.values) {
-				appendLoad(variable)
+				if (value !is CheckedExpression.CaseCondition) appendLoad(variable)
 				when (value) {
 					is CheckedExpression.Null -> append(I.ISNULL)
 					is CheckedExpression.CaseType -> appendForClass(I.ISINST, value.type)
+					is CheckedExpression.CaseCondition -> appendExpression(value.condition, output)
 					else -> {
 						if (variable.type != value.type) appendConvert(variable.type, value.type)
 						output.stack.holding(value.type) { appendExpression(value, output) }
@@ -448,11 +449,15 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 			appendExpression(expression.value, output)
 			append(I.ISNULL)
 		}
+		is CheckedExpression.IsSame -> {
+			appendOperands(listOf(expression.left, expression.right), output)
+			append(I.OEQ)
+		}
 		is CheckedExpression.Is -> {
 			appendExpression(expression.value, output)
 			appendForClass(I.ISINST, expression.checkedType)
 		}
-		is CheckedExpression.CaseType -> error("Line ${expression.line} is not a value")
+		is CheckedExpression.CaseType, is CheckedExpression.CaseCondition -> error("Line ${expression.line} is not a value")
 		is CheckedExpression.Cast -> {
 			appendExpression(expression.value, output)
 			// 確認する命令は、値を取り出す。
@@ -832,8 +837,7 @@ private fun FrameImage.appendToText(type: Type) {
 		Type.LONG -> append(I.L2T)
 		Type.FLOAT, Type.DOUBLE -> appendCall(RUNTIME_CLASS, "text(${type.signature})T")
 		Type.STRING -> {}
-		is Type.Reference, Type.NULL -> error("${type.sourceName} is not supported yet")
-		Type.NONE, Type.MULTIPLE, Type.UNKNOWN -> error("$type is not a single value")
+		is Type.Reference, Type.NULL, Type.NONE, Type.MULTIPLE, Type.UNKNOWN -> error("$type is not a primitive value")
 	}
 }
 

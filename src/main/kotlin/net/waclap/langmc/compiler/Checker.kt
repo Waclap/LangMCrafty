@@ -142,7 +142,7 @@ internal class Checker(
 		val defaults = checkDefaults(parameters, checked)
 		enter(checked.kind, isInClass = checked.kind != FunctionKind.STATIC)
 		val body = declaration.body
-		if (body == null || checked.isAbstract) {
+		if (body == null || checked.isAbstract || checked.isNative) {
 			addParameters(parameters, checked)
 			return defaults
 		}
@@ -228,10 +228,11 @@ internal class Checker(
 		return defaults + CheckedFunction(line, checked, listOf(self) + parameters, emptyTexts + statements, locals)
 	}
 
-	/** [line] の行に書かれた、引数が [arguments] の `super(...)`。親クラスが無ければ、実行する処理が無いので null。 */
+	/** [line] の行に書かれた、引数が [arguments] の `super(...)`。[OBJECT_CLASS] のコンストラクターには処理が無いので、呼び出さずに null を返す。 */
 	private fun checkSuperConstructor(line: Int, arguments: List<Argument>, self: LocalVariable): CheckedStatement? {
 		val parent = scope.file.parent
-		if (parent == null && !scope.file.hasUnknownParent && arguments.isEmpty()) return null
+		val hasNoProcess = parent == scope.objectClass || parent == null && !scope.file.hasUnknownParent
+		if (hasNoProcess && arguments.isEmpty()) return null
 		val call = Expression.Call(line, "super", arguments)
 		// 親クラスのフィールドにもまだ値が入っていないので、引数では `this` を使えない。
 		this.self = null
@@ -892,16 +893,26 @@ internal class Checker(
 		if (constants.size == parts.size) return joinConstants(template.line, constants)
 		if (parts.any { it.type == Type.UNKNOWN }) return CheckedExpression.Invalid(template.line, parts)
 		parts.find { it.type.isNullable }?.let { return invalid(it.line, ErrorKind.NULLABLE_VALUE, it.type.sourceName, parts = parts) }
-		// オブジェクトの文字列への変換には、まだ対応していない。
-		parts.find { it.type is Type.Reference }?.let { return invalid(it.line, ErrorKind.UNSUPPORTED_SYNTAX, "\${}", parts = parts) }
 		val texts = parts.map { part ->
 			if (part is CheckedExpression.Constant) {
 				CheckedExpression.Constant(part.line, Type.STRING, toText(part.value))
 			} else {
-				CheckedExpression.ToText(part.line, part)
+				convertToText(part)
 			}
 		}
 		return CheckedExpression.Template(template.line, texts)
+	}
+
+	/** null を入れられない型の [value] を、文字列にする式。 */
+	private fun convertToText(value: CheckedExpression): CheckedExpression =
+		if (value.type.isObject) callObjectFunction(value.line, TO_STRING, value) else CheckedExpression.ToText(value.line, value)
+
+	/** null ではない [receiver] に対する、[OBJECT_CLASS] の関数 [name] の呼び出し。 */
+	private fun callObjectFunction(line: Int, name: String, receiver: CheckedExpression, vararg arguments: CheckedExpression): CheckedExpression {
+		val values = listOf(receiver, *arguments)
+		// 無いのは、標準クラスに間違いがあるときだけ。
+		val function = scope.objectClass?.functions?.get(name) ?: return CheckedExpression.Invalid(line, values)
+		return CheckedExpression.Call(line, function, values.map { it.convertTo(Type.Reference(function.owner)) })
 	}
 
 	private fun joinConstants(line: Int, constants: List<CheckedExpression.Constant>): CheckedExpression {
@@ -1023,14 +1034,13 @@ internal class Checker(
 	private fun checkBinary(binary: Expression.Binary): CheckedExpression {
 		val operator = binary.operator
 		if (operator == BinaryOperator.LOGICAL_AND || operator == BinaryOperator.LOGICAL_OR) return checkLogical(binary)
-		val isEquality = operator == BinaryOperator.EQUAL || operator == BinaryOperator.NOT_EQUAL
-		if (isEquality && (binary.left is Expression.Null || binary.right is Expression.Null)) return checkNullComparison(binary)
+		if (operator.isEquality && (binary.left is Expression.Null || binary.right is Expression.Null)) return checkNullComparison(binary)
 		// 整数だけの演算では、リテラルを相手の型に合わせない。
 		val (left, right) = checkOperands(binary.left, binary.right, canWiden = operator.accepts(Type.FLOAT))
 		return calculate(binary.line, operator, left, right)
 	}
 
-	/** 片方が `null` のリテラルの、`==` か `!=` を調べる。 */
+	/** 片方が `null` のリテラルの、等しさか参照の比較を調べる。 */
 	private fun checkNullComparison(comparison: Expression.Binary): CheckedExpression {
 		val line = comparison.line
 		val operator = comparison.operator
@@ -1044,15 +1054,45 @@ internal class Checker(
 				operator.symbol, left.type.sourceName, right.type.sourceName,
 				parts = listOf(value),
 			)
-			operator == BinaryOperator.EQUAL -> CheckedExpression.IsNull(line, value)
-			else -> CheckedExpression.Unary(line, UnaryOperator.NOT, CheckedExpression.IsNull(line, value))
+			else -> negateIfNeeded(operator, CheckedExpression.IsNull(line, value))
 		}
+	}
+
+	/** 等しいときに true になる [result] を、[operator] の結果にする。 */
+	private fun negateIfNeeded(operator: BinaryOperator, result: CheckedExpression): CheckedExpression {
+		val isNegated = operator == BinaryOperator.NOT_EQUAL || operator == BinaryOperator.NOT_SAME
+		return if (isNegated) calculate(result.line, UnaryOperator.NOT, result) else result
+	}
+
+	/** オブジェクトの [left] と [right] を、`==` の規則で比べる式。どちらかが null なら、[EQUALS] を呼び出さない。 */
+	private fun compareObjects(line: Int, left: CheckedExpression, right: CheckedExpression): CheckedExpression {
+		if (!left.type.isNullable && !right.type.isNullable) return callObjectFunction(line, EQUALS, left, right)
+
+		val first = locals.add(left.type, isReadOnly = true)
+		val second = locals.add(right.type, isReadOnly = true)
+		fun isNull(variable: LocalVariable) = CheckedExpression.IsNull(line, CheckedExpression.Variable(line, variable))
+		fun known(variable: LocalVariable) = CheckedExpression.Variable(line, variable, variable.type.withoutNull)
+		val different = CheckedExpression.Constant(line, Type.BOOL, false)
+		var result = callObjectFunction(line, EQUALS, known(first), known(second))
+		if (result.type == Type.UNKNOWN) return CheckedExpression.Invalid(line, listOf(left, right))
+		if (right.type.isNullable) result = CheckedExpression.Conditional(line, isNull(second), different, result)
+		if (left.type.isNullable) {
+			val whenNull = if (right.type.isNullable) isNull(second) else different
+			result = CheckedExpression.Conditional(line, isNull(first), whenNull, result)
+		}
+		val steps = listOf(CheckedExpression.Assign(left.line, first, left), CheckedExpression.Assign(right.line, second, right))
+		return CheckedExpression.WithTemporaries(line, steps, result)
 	}
 
 	/** 検査済みの [left] と [right] の計算。 */
 	private fun calculate(line: Int, operator: BinaryOperator, left: CheckedExpression, right: CheckedExpression): CheckedExpression {
 		val operands = listOf(left, right)
 		if (operands.any { it.type == Type.UNKNOWN }) return CheckedExpression.Invalid(line, operands)
+
+		if (operator.isEquality && operands.all { it.type.isObject }) {
+			val isReference = operator == BinaryOperator.SAME || operator == BinaryOperator.NOT_SAME
+			return negateIfNeeded(operator, if (isReference) CheckedExpression.IsSame(line, left, right) else compareObjects(line, left, right))
+		}
 
 		// シフトでは、右側は `int` のままで、結果は左側の型になる。
 		val type = when {
@@ -1067,8 +1107,6 @@ internal class Checker(
 				parts = operands,
 			)
 		}
-		// オブジェクトの比較には、まだ対応していない。
-		if (type.isObject) return invalid(line, ErrorKind.UNSUPPORTED_SYNTAX, operator.symbol, parts = operands)
 		val convertedRight = if (operator.isShift) right else right.convertTo(type)
 		return CheckedExpression.Binary(line, operator, left.convertTo(type), convertedRight)
 	}
@@ -1187,6 +1225,7 @@ internal class Checker(
 		val required = if (hasManyTypes) Type.DOUBLE else subjectTypes.singleOrNull()
 		val checkedSubject = subject?.let { checkOperand(it, required) } ?: CheckedExpression.Invalid(0)
 		val subjectType = checkedSubject.type
+		val variable = locals.add(subjectType, isReadOnly = true)
 
 		var end = flow.unreachable
 		val assigned = AssignedNames()
@@ -1205,10 +1244,12 @@ internal class Checker(
 				val operand = checkedValue ?: checkOperand(value, comparedType)
 				if (subjectType == Type.UNKNOWN || operand.type == Type.UNKNOWN) return@map operand
 
+				if (subjectType.isObject && operand.type.isObject) {
+					if (operand is CheckedExpression.Null) return@map operand
+					val condition = compareObjects(value.line, CheckedExpression.Variable(value.line, variable), operand)
+					return@map if (condition.type == Type.UNKNOWN) condition else CheckedExpression.CaseCondition(value.line, condition)
+				}
 				val type = comparedType commonWith operand.type
-				if (type?.isObject == true && operand is CheckedExpression.Null) return@map operand
-				// オブジェクトの比較には、まだ対応していない。
-				if (type?.isObject == true) return@map invalid(value.line, ErrorKind.UNSUPPORTED_SYNTAX, "case", parts = listOf(operand))
 				type?.let { operand.convertTo(it) } ?: invalid(
 					value.line, ErrorKind.INVALID_OPERANDS,
 					BinaryOperator.EQUAL.symbol, subjectType.sourceName, operand.type.sourceName,
@@ -1226,7 +1267,7 @@ internal class Checker(
 			CheckedCase(operands, content)
 		}
 		flow = end or flow
-		return Selection(checkedSubject, locals.add(subjectType, isReadOnly = true), checkedCases)
+		return Selection(checkedSubject, variable, checkedCases)
 	}
 
 	/** 値のある式を調べる。[checkValue] と違い、[required] の型の値にはしない。 */
@@ -1386,9 +1427,7 @@ internal class Checker(
 			"print" -> checkArguments(call, listOf(FunctionParameter("value", type = null))) { (value) ->
 				when {
 					value.type.isNullable -> invalid(value.line, ErrorKind.NULLABLE_VALUE, value.type.sourceName, parts = listOf(value))
-					// オブジェクトの文字列への変換には、まだ対応していない。
-					value.type is Type.Reference -> invalid(line, ErrorKind.UNSUPPORTED_SYNTAX, call.name, parts = listOf(value))
-					else -> CheckedExpression.Print(line, CheckedExpression.ToText(value.line, value))
+					else -> CheckedExpression.Print(line, convertToText(value))
 				}
 			}
 			"run" -> checkArguments(call, listOf(FunctionParameter("command", Type.STRING))) { (command) ->
@@ -1690,7 +1729,11 @@ private val BinaryOperator.isShift: Boolean
 		else -> false
 	}
 
-/** 自動変換で両側を [type] に揃えた後、計算できるか。シフトでは、[type] は左側の型。 */
+/** 2 つの値が等しいか、同じインスタンスかを調べる比較か。 */
+private val BinaryOperator.isEquality: Boolean
+	get() = rank == BinaryOperator.EQUAL.rank
+
+/** 自動変換で両側を [type] に揃えた後、計算できるか。シフトでは、[type] は左側の型。オブジェクトの比較は含まない。 */
 private fun BinaryOperator.accepts(type: Type): Boolean = when (this) {
 	BinaryOperator.ADD -> type.isNumber || type == Type.STRING
 	BinaryOperator.SUBTRACT, BinaryOperator.MULTIPLY, BinaryOperator.DIVIDE, BinaryOperator.REMAINDER,
@@ -1700,6 +1743,7 @@ private fun BinaryOperator.accepts(type: Type): Boolean = when (this) {
 	BinaryOperator.AND, BinaryOperator.XOR, BinaryOperator.OR,
 	-> type.isInteger
 	BinaryOperator.EQUAL, BinaryOperator.NOT_EQUAL -> true
+	BinaryOperator.SAME, BinaryOperator.NOT_SAME -> false
 	BinaryOperator.LESS, BinaryOperator.LESS_OR_EQUAL, BinaryOperator.GREATER, BinaryOperator.GREATER_OR_EQUAL,
 	-> type.isNumber || type == Type.CHAR
 	BinaryOperator.LOGICAL_AND, BinaryOperator.LOGICAL_OR -> type == Type.BOOL

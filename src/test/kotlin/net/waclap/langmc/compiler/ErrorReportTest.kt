@@ -304,7 +304,7 @@ class ErrorReportTest {
 	@Test
 	fun `まだ対応していない構文は、コマンドとして実行せずにエラーにする`() {
 		val expectedKinds = mapOf(
-			"\$ count === 1" to ErrorKind.UNSUPPORTED_SYNTAX,
+			"\$ count in 1" to ErrorKind.UNSUPPORTED_SYNTAX,
 			"data(message: string)" to ErrorKind.UNSUPPORTED_LINE,
 		)
 
@@ -693,7 +693,9 @@ class ErrorReportTest {
 				val (int, long, string) = sizes.mapIndexed { index, size -> if (short == index) size - 1 else size }
 				if (minOf(int, long, string) < 0) continue
 				val name = "$int, $long, $string: $source"
-				val kit = ScriptTestKit(vm = Mcvm.create(intStackSize = int, longStackSize = long, stringStackSize = string))
+				// 標準クラスは、この大きさの VM では使えない。
+				val vm = Mcvm.create(intStackSize = int, longStackSize = long, stringStackSize = string)
+				val kit = ScriptTestKit(vm = vm, library = StandardLibrary(emptyList(), emptyMap()))
 				if (short < 0) {
 					kit.load(source.withDollars())
 					kit.run()
