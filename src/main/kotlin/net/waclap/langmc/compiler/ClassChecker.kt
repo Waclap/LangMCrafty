@@ -10,6 +10,9 @@ package net.waclap.langmc.compiler
  * @property callableFunctions 名前だけで呼び出せる関数。間違いがあって呼び出し方が分からないものは null。
  * @property fields 読み取れたフィールドの宣言。名前が重複したものも含み、書かれた順に並ぶ。
  * @property constants 読み取れたクラス定数の宣言。並び方は [fields] と同じ。
+ * @property generated コンパイラが中身を作る関数。
+ * @property enumFields 列挙型の `name` と `ordinal`。この順に並ぶ。ほかの種類では空。
+ * @property init データクラスの `init:` を実行する関数。無ければ null。
  * @property constructors コンストラクターの宣言と、その関数。クラスの定義があって、コンストラクターが書かれていなければ、宣言は null。
  */
 internal class Declarations(
@@ -18,8 +21,16 @@ internal class Declarations(
 	val callableFunctions: Map<String, Function?>,
 	val fields: List<DeclaredField>,
 	val constants: List<DeclaredConstant>,
+	val generated: List<GeneratedFunction>,
+	val enumFields: List<FieldSymbol>,
+	val init: Function?,
 	val constructors: List<Pair<ConstructorDeclaration?, Function>>,
 )
+
+/** コンパイラが中身を作る関数。[Declarations.generated] に並べる。[field] は、[GeneratedKind.GETTER] で読み取る定義フィールドか、列挙型の `name` か `ordinal`。ほかの種類では null。 */
+internal data class GeneratedFunction(val kind: GeneratedKind, val function: Function, val field: FieldSymbol? = null)
+
+internal enum class GeneratedKind { GETTER, EQUALS, HASH, TO_STRING, COPY, VALUE_OF, BY_ORDINAL }
 
 /** フィールドの宣言と、そのうち検査する `get` と `set`。無ければ null。 */
 internal data class DeclaredField(
@@ -53,7 +64,8 @@ internal fun resolveParents(scopes: List<FileScope>): List<FileScope> {
 
 private fun resolveParent(scope: FileScope) {
 	val definition = scope.script.script.classDeclaration ?: return
-	val references = definition.parents
+	val (invalid, references) = definition.parents.partition { it?.isExtended == true && definition.kind != ClassKind.CLASS }
+	for (reference in invalid.filterNotNull()) scope.report(reference.line, ErrorKind.EXTENDS_NOT_ALLOWED, definition.kind.keyword)
 	val extended = references.filter { it?.isExtended == true }
 	extended.getOrNull(1)?.let { scope.report(it.line, ErrorKind.MULTIPLE_PARENTS) }
 	// 読み取れなかった `L` の行には、親クラスが書かれているかもしれない。
@@ -62,8 +74,8 @@ private fun resolveParent(scope: FileScope) {
 		val symbol = reference?.let { scope.resolveDefinition(it.line, it.name) }
 		if (reference == null || symbol == null) {
 			scope.file.hasUnknownParent = true
-		} else if (reference.isExtended != (symbol.kind == ClassKind.CLASS)) {
-			scope.report(reference.line, ErrorKind.INVALID_PARENT, symbol.name, if (reference.isExtended) "class" else "interface")
+		} else if (symbol.kind != reference.parentKind) {
+			scope.report(reference.line, ErrorKind.INVALID_PARENT, symbol.name, reference.parentKind.keyword)
 			scope.file.hasUnknownParent = true
 		} else if (!reference.isExtended) {
 			if (symbol !in scope.file.interfaces) scope.file.interfaces += symbol
@@ -76,6 +88,10 @@ private fun resolveParent(scope: FileScope) {
 		}
 	}
 }
+
+/** この書き方で親にできるクラスの種類。 */
+private val ParentReference.parentKind: ClassKind
+	get() = if (isExtended) ClassKind.CLASS else ClassKind.INTERFACE
 
 /** 例外クラスが実装しようとしたインターフェースを報告し、[resolveParent] で見つからなかったものと同じように扱う。 */
 private fun removeInterfaces(scope: FileScope) {
@@ -115,6 +131,9 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 
 	/** [functions] のうち、読み取れない `fun` の行にあり、関数の名前かもしれないだけのもの。 */
 	private val uncertainNames = mutableSetOf<String>()
+
+	/** [Declarations.enumFields] になるもの。 */
+	private val enumFields = mutableListOf<FieldSymbol>()
 	private val isInterface = scope.file.kind == ClassKind.INTERFACE
 
 	fun check(): Declarations {
@@ -131,19 +150,32 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 		val main = createFunction("main", script.parameters, listOf(Type.INT))
 		val isCallable = checkParameters(script.parameters)
 		scope.file.main = main.takeIf { isCallable && !scope.file.isUnreadable }
-		val methodNames = methods.flatMap { it.header.otherNames + it.header.name }.toSet()
-		scope.file.functions = functions.filterKeys { it in methodNames }
 		val (constants, fields) = definition?.fields.orEmpty().partition { it.kind == DeclarationKind.CONST }
-		val declaredFields = declareFields(fields)
-		val declaredConstants = declareConstants(constants, fields)
-		return Declarations(main, declared, functions, declaredFields, declaredConstants, definition?.takeUnless { isInterface }?.let(::declareConstructors).orEmpty())
+		val components = definition?.components.orEmpty() + createEnumFields(definition)
+		val entries = definition?.entries.orEmpty().map { it.toField() }
+		val declaredFields = declareFields(components.toSet(), entries.toSet(), fields)
+		val declaredConstants = declareConstants(constants, components + entries + fields)
+		val getters = (scope.file.components + enumFields)
+			.mapNotNull { field -> field.getter?.let { GeneratedFunction(GeneratedKind.GETTER, it, field) } }
+		val generated = when (definition?.kind) {
+			ClassKind.DATA -> declareGenerated(definition.line, createDataFunctions())
+			ClassKind.ENUM -> declareGenerated(definition.line, createEnumFunctions())
+			else -> emptyList()
+		}
+		val methodNames = methods.flatMap { it.header.otherNames + it.header.name } + generated.map { it.function.name } +
+			// トップレベルの `fun` と重なるときも、メソッドとして呼び出したことの間違いを報告しない。
+			scope.file.kind.reservedFunctions
+		scope.file.functions = functions.filterKeys(methodNames.toSet()::contains)
+		val init = definition?.init?.let { Function(scope.file, INIT_NAME, emptyList(), emptyList(), FunctionKind.PRIVATE, Access.PRIVATE) }
+		val constructors = definition?.takeUnless { isInterface }?.let(::declareConstructors).orEmpty()
+		return Declarations(main, declared, functions, declaredFields, declaredConstants, getters + generated, enumFields, init, constructors)
 	}
 
 	private fun checkClassModifiers(definition: ClassDeclaration) {
 		val modifiers = definition.modifiers.orEmpty()
-		if (isInterface) return reportMisplaced(definition.line, modifiers - setOf(Modifier.PUBLIC, Modifier.PRIVATE), "interface")
-		val kind = if (Modifier.ABSTRACT in modifiers) Modifier.ABSTRACT else Modifier.OPEN
-		reportMisplaced(definition.line, modifiers - setOf(Modifier.PUBLIC, Modifier.PRIVATE, kind), "class")
+		val allowed = mutableSetOf(Modifier.PUBLIC, Modifier.PRIVATE)
+		if (definition.kind == ClassKind.CLASS) allowed += if (Modifier.ABSTRACT in modifiers) Modifier.ABSTRACT else Modifier.OPEN
+		reportMisplaced(definition.line, modifiers - allowed, definition.kind.keyword)
 	}
 
 	/** [definition] は、関数を定義したクラス。トップレベルの `fun` では null。 */
@@ -182,19 +214,45 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 		for (modifier in modifiers) scope.report(line, ErrorKind.MISPLACED_MODIFIER, modifier.keyword, target)
 	}
 
-	/** [declarations] のフィールドを決め、名前で使えるようにする。省略された型は、[inferFieldTypes] が決める。 */
-	private fun declareFields(declarations: List<FieldDeclaration>): List<DeclaredField> {
+	/** 列挙型の [definition] に、書かれなくてもある `name` と `ordinal` の宣言。ほかの種類では空。 */
+	private fun createEnumFields(definition: ClassDeclaration?): List<FieldDeclaration> {
+		if (definition?.kind != ClassKind.ENUM) return emptyList()
+		return listOf("name" to Type.STRING, "ordinal" to Type.INT).map { (name, type) ->
+			val reference = TypeReference(definition.line, type.sourceName, isNullable = false)
+			FieldDeclaration(definition.line, name, DeclarationKind.VAL, emptySet(), reference, value = null, accessors = emptyList())
+		}
+	}
+
+	/**
+	 * データクラスの定義フィールドか列挙型の `name` と `ordinal` の [components]、列挙型の要素の [entries]、本体の [declarations] のフィールドを決め、名前で使えるようにする。
+	 *
+	 * 省略された型は、[inferFieldTypes] が決める。
+	 */
+	private fun declareFields(
+		components: Set<FieldDeclaration>,
+		entries: Set<FieldDeclaration>,
+		declarations: List<FieldDeclaration>,
+	): List<DeclaredField> {
 		val fields = mutableMapOf<String, FieldSymbol>()
 		val declared = mutableListOf<DeclaredField>()
-		for (declaration in declarations) {
+		for (declaration in components + entries + declarations) {
 			val name = declaration.name
 			if (!declaration.isValid) {
 				fields.putIfAbsent(name, createUnknownField(name))
 				continue
 			}
-			val field = if (isInterface) declareProperty(declaration) else declareField(declaration)
+			val field = when {
+				isInterface -> declareProperty(declaration)
+				declaration in components -> declareComponent(declaration).also {
+					if (scope.file.kind == ClassKind.DATA) scope.file.components += it.symbol else enumFields += it.symbol
+				}
+				declaration in entries -> declareEntry(declaration)
+				else -> declareField(declaration)
+			}
 			declared += field
-			val inherited = scope.file.superclasses.drop(1).firstNotNullOfOrNull { it.fields[name] }
+			// 要素では、インターフェースのプロパティも実装できない。
+			val parents = if (declaration in entries) scope.file.lineage else scope.file.superclasses
+			val inherited = parents.drop(1).firstNotNullOfOrNull { it.fields[name] }
 			if (name in fields) {
 				scope.report(declaration.line, ErrorKind.DUPLICATE_MEMBER, name)
 			} else if (inherited != null) {
@@ -249,6 +307,33 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 		return DeclaredField(declaration, symbol, getter = null, setter = null)
 	}
 
+	/** 列挙型の要素。 */
+	private fun declareEntry(declaration: FieldDeclaration): DeclaredField {
+		val access = Access.PUBLIC
+		val symbol = FieldSymbol(scope.file, declaration.name, access, access, isReadOnly = true, isStatic = true, isEnumEntry = true)
+		symbol.knownType = Type.Reference(scope.file)
+		symbol.isStored = true
+		return DeclaredField(declaration, symbol, getter = null, setter = null)
+	}
+
+	/** データクラスの定義フィールドか、列挙型の `name` と `ordinal`。インターフェースのプロパティと同じ名前なら、それを実装する `get` も持つ。 */
+	private fun declareComponent(declaration: FieldDeclaration): DeclaredField {
+		reportMisplaced(declaration.line, declaration.modifiers, declaration.kind.keyword)
+		val access = Access.PUBLIC
+		val isProperty = scope.file.allInterfaces.any { declaration.name in it.fields }
+		val symbol = FieldSymbol(
+			scope.file, declaration.name, access, access,
+			isReadOnly = declaration.kind == DeclarationKind.VAL,
+			getterKind = if (isProperty) access.methodKind else null,
+		)
+		val type = scope.resolveType(declaration.type)
+		// `==` でも文字列でも使えないので、`equals` と `toString` を作れない。
+		if (type.isException) scope.report(declaration.line, ErrorKind.EXCEPTION_COMPONENT, declaration.name, type.sourceName)
+		symbol.knownType = if (type.isException) Type.UNKNOWN else type
+		symbol.isStored = true
+		return DeclaredField(declaration, symbol, getter = null, setter = null)
+	}
+
 	private fun declareField(declaration: FieldDeclaration): DeclaredField {
 		val isReadOnly = declaration.kind == DeclarationKind.VAL
 		val isStatic = Modifier.STATIC in declaration.modifiers
@@ -279,9 +364,9 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 			setterAccess,
 			isReadOnly,
 			isStatic,
-			getter?.let { if (isStatic) FunctionKind.STATIC else access.methodKind },
-			setter?.let { if (isStatic) FunctionKind.STATIC else setterAccess.methodKind },
-			setter?.parameters.orEmpty(),
+			getterKind = getter?.let { if (isStatic) FunctionKind.STATIC else access.methodKind },
+			setterKind = setter?.let { if (isStatic) FunctionKind.STATIC else setterAccess.methodKind },
+			setterParameters = setter?.parameters.orEmpty(),
 		)
 		if (declaration.type != null) symbol.knownType = scope.resolveType(declaration.type)
 		symbol.isStored = getter == null || declaration.value != null
@@ -290,6 +375,12 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 
 	/** [definition] のコンストラクターを決め、`new` で使えるようにする。 */
 	private fun declareConstructors(definition: ClassDeclaration): List<Pair<ConstructorDeclaration?, Function>> {
+		if (definition.kind == ClassKind.DATA) {
+			val parameters = definition.components.map { it.toParameter() }
+			val function = createFunction(CONSTRUCTOR_NAME, parameters, emptyList(), FunctionKind.CONSTRUCTOR)
+			if (checkParameters(parameters)) scope.file.constructor = function
+			return listOf(null to function)
+		}
 		if (definition.constructors.isEmpty()) {
 			val function = createFunction(CONSTRUCTOR_NAME, emptyList(), emptyList(), FunctionKind.CONSTRUCTOR)
 			scope.file.constructor = function
@@ -345,11 +436,14 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 		val name = header.name ?: return function
 		val isReserved = name == "main" || name in STANDARD_FUNCTIONS
 		// 継承した関数は、トップレベルの `fun` では上書きできない。
-		val isDuplicate = name in functions && !uncertainNames.remove(name) || !isMethod && findInherited(name) != null
+		val isDuplicate = name in functions && !uncertainNames.remove(name) || !isMethod && findInherited(name) != null ||
+			name in scope.file.kind.reservedFunctions
 		if (isReserved) {
 			scope.report(declaration.line, ErrorKind.RESERVED_FUNCTION_NAME, name)
 		} else if (isDuplicate) {
 			scope.report(declaration.line, ErrorKind.DUPLICATE_FUNCTION, name)
+		} else if (isMethod && scope.file.kind == ClassKind.ENUM && (name == EQUALS || name == HASH)) {
+			scope.report(declaration.line, ErrorKind.ENUM_OVERRIDE, name)
 		} else if (isMethod && !isInterface && header.returnTypes != null) {
 			checkOverride(declaration, function, overridden)
 		}
@@ -361,6 +455,53 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 		val isUnknown = isReserved || isDuplicate || Type.UNKNOWN in function.returnTypes || !hasValidParameters || hasUnknownDefaults
 		functions[name] = if (isUnknown) null else function
 		return function
+	}
+
+	/** データクラスの関数。 */
+	private fun createDataFunctions(): List<GeneratedFunction> {
+		val parameters = scope.file.components.map { FunctionParameter(it.name, it.type, copiedField = it) }
+		val copy = Function(scope.file, COPY, parameters, listOf(Type.Reference(scope.file)), FunctionKind.VIRTUAL)
+		return createOverrides(EQUALS to GeneratedKind.EQUALS, HASH to GeneratedKind.HASH, TO_STRING to GeneratedKind.TO_STRING) +
+			GeneratedFunction(GeneratedKind.COPY, copy)
+	}
+
+	/** 列挙型の関数。 */
+	private fun createEnumFunctions(): List<GeneratedFunction> {
+		val found = listOf(Type.Reference(scope.file, isNullable = true))
+		return createOverrides(TO_STRING to GeneratedKind.TO_STRING) + listOf(
+			GeneratedFunction(GeneratedKind.VALUE_OF, Function(scope.file, VALUE_OF, listOf(FunctionParameter("name", Type.STRING)), found)),
+			GeneratedFunction(GeneratedKind.BY_ORDINAL, Function(scope.file, BY_ORDINAL, listOf(FunctionParameter("ordinal", Type.INT)), found)),
+		)
+	}
+
+	/** [OBJECT_CLASS] の [functions] を上書きする関数。 */
+	private fun createOverrides(vararg functions: Pair<String, GeneratedKind>): List<GeneratedFunction> = functions.mapNotNull { (name, kind) ->
+		val original = scope.objectClass?.functions?.get(name)
+		original?.let { GeneratedFunction(kind, Function(scope.file, name, it.parameters, it.returnTypes, FunctionKind.VIRTUAL)) }
+	}
+
+	/** [candidates] のうち、[line] の行で始まる定義に書かれていないものを、名前で呼び出せるようにする。 */
+	private fun declareGenerated(line: Int, candidates: List<GeneratedFunction>): List<GeneratedFunction> {
+		val generated = candidates.filter { it.function.name !in functions }
+		val components = scope.file.components
+		// 定義の間違いのために、どの引数があるか分からないときは、呼び出しの間違いを報告しない。
+		val hasUnknownParameters = scope.file.isUnreadable || components.distinctBy { it.name }.size != components.size
+		for ((kind, function) in generated) {
+			val isUnknown = kind == GeneratedKind.COPY && hasUnknownParameters
+			if (!isUnknown) checkGenerated(line, function)
+			functions[function.name] = if (isUnknown) null else function
+		}
+		return generated
+	}
+
+	/** 自動で作る [function] が、インターフェースの同じ名前の関数の実装になることを確かめる。合わなければ、クラスの定義の [line] の行で報告する。 */
+	private fun checkGenerated(line: Int, function: Function) {
+		val name = function.name
+		val originals = findOverridden(name)
+		val other = originals.find { (it.kind == FunctionKind.STATIC) != (function.kind == FunctionKind.STATIC) }
+		if (other != null) return scope.report(line, ErrorKind.NOT_IMPLEMENTED, name, other.owner.name)
+		originals.find { !(function matches it) }
+			?.let { scope.report(line, ErrorKind.OVERRIDE_MISMATCH, name, it.owner.name, it.sourceSignature) }
 	}
 
 	/** [function] が `fun native` なら、対応する処理があることを確かめる。型に間違いがあれば、どの処理か分からないので調べない。 */
@@ -422,7 +563,7 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 		return false
 	}
 
-	/** [declarations] の引数を持つ関数を作る。[overridden] は、上書きする関数。 */
+	/** [declarations] の引数を持つ関数を作る。列挙型のコンストラクターでは、その前に `name` と `ordinal` を受け取る引数も加える。[overridden] は、上書きする関数。 */
 	private fun createFunction(
 		name: String,
 		declarations: List<Parameter>,
@@ -431,22 +572,43 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 		modifiers: Set<Modifier> = emptySet(),
 		overridden: List<Function> = emptyList(),
 	): Function {
-		val parameters = declarations.mapIndexed { index, parameter ->
+		val writtenParameters = declarations.mapIndexed { index, parameter ->
 			val type = scope.resolveType(parameter.type)
 			// `:` は言語の名前に使えないので、スクリプトの関数と重ならない。
 			val default = parameter.default?.let { Function(scope.file, "$name:${parameter.name}", emptyList(), listOf(type)) }
 			val originalDefault = overridden.firstNotNullOfOrNull { it.parameters.getOrNull(index)?.default }
 			FunctionParameter(parameter.name, type, originalDefault ?: default)
 		}
+		val parameters = if (kind == FunctionKind.CONSTRUCTOR) enumFields.map(::createEnumParameter) + writtenParameters else writtenParameters
 		val isAbstract = Modifier.ABSTRACT in modifiers
 		val isOpen = isAbstract || Modifier.OPEN in modifiers
 		return Function(scope.file, name, parameters, returnTypes, kind, modifiers.access ?: Access.PUBLIC, isOpen, isAbstract, Modifier.NATIVE in modifiers)
 	}
 }
 
+/** この種類の定義では必ずコンパイラが作るので、ファイルに書けない関数の名前。 */
+private val ClassKind.reservedFunctions: Set<String>
+	get() = when (this) {
+		ClassKind.DATA -> setOf(COPY)
+		ClassKind.ENUM -> setOf(VALUE_OF, BY_ORDINAL)
+		else -> emptySet()
+	}
+
 /** このアクセス修飾子が付いた、インスタンスの関数の種類。 */
 private val Access.methodKind: FunctionKind
 	get() = if (this == Access.PRIVATE) FunctionKind.PRIVATE else FunctionKind.VIRTUAL
+
+/** `init:` を実行する関数の名前。`:` は言語の名前に使えないので、スクリプトの関数と重ならない。 */
+private const val INIT_NAME = "init::init"
+
+/** データクラスのインスタンスを複製する関数の名前。 */
+internal const val COPY = "copy"
+
+/** 名前から、列挙型の要素を探す関数の名前。 */
+private const val VALUE_OF = "valueOf"
+
+/** 番号から、列挙型の要素を探す関数の名前。 */
+private const val BY_ORDINAL = "byOrdinal"
 
 /** コンストラクターの、エラーに表示する名前。 */
 private const val CONSTRUCTOR_NAME = "constructor"

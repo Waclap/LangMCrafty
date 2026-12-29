@@ -57,6 +57,7 @@ internal class AssignedNames {
 			is Statement.Evaluate -> add(statement.expression)
 			is Statement.Declare -> add(statement.value)
 			is Statement.Receive -> add(statement.value)
+			is Statement.Destructure -> add(statement.value)
 			is Statement.If -> for (branch in statement.branches) {
 				add(branch.condition)
 				addAll(branch.body)
@@ -123,7 +124,7 @@ internal class AssignedNames {
 			is Expression.Cast -> add(expression.value)
 			is Expression.Is -> add(expression.value)
 			is Expression.NumberLiteral, is Expression.BoolLiteral, is Expression.StringLiteral, is Expression.CharLiteral,
-			is Expression.Null, is Expression.Variable, is Expression.This, is Expression.TypePattern, null,
+			is Expression.Null, is Expression.Variable, is Expression.This, is Expression.Instance, is Expression.TypePattern, null,
 			-> {}
 		}
 	}

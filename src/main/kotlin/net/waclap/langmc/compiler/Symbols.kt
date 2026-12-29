@@ -3,8 +3,19 @@
 
 package net.waclap.langmc.compiler
 
-/** ファイルに書かれた定義の種類。[NONE] は、定義の無いファイル。 */
-internal enum class ClassKind { CLASS, INTERFACE, NONE }
+/** ファイルに書かれた定義の種類。[keyword] は、ソースでの行頭の語。[NONE] は、定義の無いファイル。 */
+internal enum class ClassKind(val keyword: String) {
+	CLASS("class"),
+	INTERFACE("interface"),
+	DATA("data"),
+	ENUM("enum"),
+	NONE("");
+
+	companion object {
+		/** 行頭の語が [head] の定義の種類。定義でなければ null。 */
+		fun of(head: String): ClassKind? = entries.find { it != NONE && it.keyword == head }
+	}
+}
 
 /**
  * 1 つのファイルが表すクラスか、ファイルの無い標準の例外。
@@ -80,6 +91,9 @@ internal class ClassSymbol(
 
 	/** クラスの中で定義されたフィールド。`static` 変数も含む。 */
 	var fields = emptyMap<String, FieldSymbol>()
+
+	/** データクラスの定義フィールドを、書かれた順に並べたもの。ほかの種類では空。 */
+	var components = emptyList<FieldSymbol>()
 
 	/** クラスの中で定義された定数。 */
 	var constants = emptyMap<String, ConstantSymbol>()
@@ -185,6 +199,7 @@ internal class UnknownFieldTypeException(val field: FieldSymbol) : Exception(nul
  * @param setterParameters `set` の引数の名前。宣言に間違いがあれば、2 つ以上か空のことがある。
  * @property setterAccess 書き込める範囲。
  * @property isStatic インスタンスではなく、クラスに 1 つだけあるか。
+ * @property isEnumEntry 列挙型の要素か。
  */
 internal class FieldSymbol(
 	override val owner: ClassSymbol,
@@ -193,6 +208,7 @@ internal class FieldSymbol(
 	val setterAccess: Access,
 	val isReadOnly: Boolean,
 	val isStatic: Boolean = false,
+	val isEnumEntry: Boolean = false,
 	getterKind: FunctionKind? = null,
 	setterKind: FunctionKind? = null,
 	setterParameters: List<String> = emptyList(),
@@ -247,6 +263,10 @@ internal class Function(
 	val isAbstract: Boolean = false,
 	val isNative: Boolean = false,
 ) {
+	/** ソースに書かれた引数。[createEnumParameter] で作ったものを除く。 */
+	val writtenParameters: List<FunctionParameter>
+		get() = parameters.filterNot { ':' in it.name }
+
 	/** VM に登録するシグネチャ。 */
 	val signature = (if (kind == FunctionKind.CONSTRUCTOR) "" else name) +
 		"(${parameters.joinToString(";") { it.type?.signature.orEmpty() }})" +
@@ -278,10 +298,14 @@ internal class Function(
 	}
 }
 
+/** 列挙型の `name` か `ordinal` の [field] の値を受け取る、コンストラクターの引数。`:` は言語の名前に使えないので、ソースに書かれた引数と重ならない。 */
+internal fun createEnumParameter(field: FieldSymbol) = FunctionParameter("enum:${field.name}", field.type)
+
 /**
  * 呼び出すときに値を渡す引数。
  *
  * @property type どの型の値も渡せる標準関数の引数では null。
- * @property default 引数が省略されたときに呼び出し、デフォルト値を計算する関数。省略できなければ null。
+ * @property default 引数が省略されたときに呼び出し、デフォルト値を計算する関数。無ければ null。
+ * @property copiedField データクラスの [COPY] の引数で、省略されたときに、呼び出したインスタンスから値を読むフィールド。ほかの引数では null。
  */
-internal class FunctionParameter(val name: String, val type: Type?, val default: Function? = null)
+internal class FunctionParameter(val name: String, val type: Type?, val default: Function? = null, val copiedField: FieldSymbol? = null)

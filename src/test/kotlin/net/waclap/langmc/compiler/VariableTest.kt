@@ -268,7 +268,6 @@ class VariableTest {
 	@Test
 	fun `まだ対応していない宣言と代入を、そのことを示すエラーにする`() {
 		val errors = mapOf(
-			"val (e, _) = f()" to "(",
 			"val g: List<int> = 1" to "<",
 			"val h: a.Box<int>? = 1" to "<",
 			"val j: int[] = [1]" to "[",
@@ -332,7 +331,7 @@ class VariableTest {
 			"const x: Player = 1" to error(1, ErrorKind.UNKNOWN_CLASS, "Player"),
 			"val x: int? = 1" to error(1, ErrorKind.NULLABLE_PRIMITIVE, "int"),
 			"val _, x = f()" to error(1, ErrorKind.UNKNOWN_FUNCTION, "f"),
-			"val (_, x) = f()" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "("),
+			"val (_, x) = f()" to error(1, ErrorKind.UNKNOWN_FUNCTION, "f"),
 			"const x" to error(1, ErrorKind.MISSING_CONSTANT_VALUE, "x"),
 			"const _, x = 1" to error(1, ErrorKind.UNEXPECTED_TOKEN, ","),
 			"const x = 1 / 0" to error(1, ErrorKind.DIVISION_BY_ZERO),

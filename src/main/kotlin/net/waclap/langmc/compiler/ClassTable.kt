@@ -29,18 +29,15 @@ internal class ClassTable(projects: List<SourceProject>, standardExceptions: Lis
 	private fun createSymbol(script: ParsedScript, project: SourceProject): ClassSymbol {
 		val declaration = script.script.classDeclaration
 		val modifiers = declaration?.modifiers.orEmpty()
+		val kind = declaration?.kind ?: ClassKind.NONE
 		return ClassSymbol(
 			script.source.className,
 			project,
-			when (declaration?.isInterface) {
-				null -> ClassKind.NONE
-				true -> ClassKind.INTERFACE
-				false -> ClassKind.CLASS
-			},
+			kind,
 			// クラスの `protected` は書けない。
 			if (modifiers.access == Access.PRIVATE) Access.PRIVATE else Access.PUBLIC,
-			isOpen = Modifier.OPEN in modifiers || Modifier.ABSTRACT in modifiers,
-			isAbstract = Modifier.ABSTRACT in modifiers || declaration?.isInterface == true,
+			isOpen = kind == ClassKind.CLASS && (Modifier.OPEN in modifiers || Modifier.ABSTRACT in modifiers),
+			isAbstract = kind == ClassKind.CLASS && Modifier.ABSTRACT in modifiers || kind == ClassKind.INTERFACE,
 			script.hasErrors,
 			hasUnknownAccess = declaration != null && declaration.modifiers == null,
 		)

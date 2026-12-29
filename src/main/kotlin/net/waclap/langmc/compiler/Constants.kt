@@ -129,7 +129,7 @@ internal class ConstantEvaluator {
 		is CheckedExpression.Variable, is CheckedExpression.Assign, is CheckedExpression.Call,
 		is CheckedExpression.Field, is CheckedExpression.AssignField, is CheckedExpression.New,
 		is CheckedExpression.WithTemporaries, is CheckedExpression.Run, is CheckedExpression.RunOrThrow,
-		is CheckedExpression.Print, is CheckedExpression.Calculate, is CheckedExpression.Format,
+		is CheckedExpression.Print, is CheckedExpression.Calculate, is CheckedExpression.Format, is CheckedExpression.Hash,
 		is CheckedExpression.Invalid,
 		-> null
 	}
@@ -187,7 +187,7 @@ private fun findNonConstant(expression: CheckedExpression): CheckedExpression? =
 	is CheckedExpression.Variable, is CheckedExpression.Assign, is CheckedExpression.Call,
 	is CheckedExpression.Field, is CheckedExpression.AssignField, is CheckedExpression.New,
 	is CheckedExpression.WithTemporaries, is CheckedExpression.Run, is CheckedExpression.RunOrThrow,
-	is CheckedExpression.Print, is CheckedExpression.Calculate, is CheckedExpression.Format,
+	is CheckedExpression.Print, is CheckedExpression.Calculate, is CheckedExpression.Format, is CheckedExpression.Hash,
 	-> expression.takeIf { it.type != Type.UNKNOWN }
 	is CheckedExpression.Unary -> findNonConstant(expression.value)
 	is CheckedExpression.Binary -> findNonConstant(expression.left) ?: findNonConstant(expression.right)

@@ -41,10 +41,7 @@ class LineTest {
 			"for 0..<10: (i)" to "for",
 			"command public log:" to "command",
 			"struct Message" to "struct",
-			"enum Type" to "enum",
 			"^ x" to "^",
-			"data(message: string)" to "data",
-			"data<T>(value: T)" to "data",
 		)
 
 		assertEquals(
@@ -195,16 +192,16 @@ class LineTest {
 			# コメント
 			        for 0..<10: (i)
 			  say ${'$'}name \
-			enum A:
+			struct A:
 			    say a
-			enum A:
+			struct A:
 			    say b
 			say c
 			^ e
 		""".trimIndent()
 
 		assertEquals(
-			listOf(unsupported(1, "struct"), unsupported(9, "enum"), unsupported(12, "^")),
+			listOf(unsupported(1, "struct"), unsupported(9, "struct"), unsupported(12, "^")),
 			compileErrors(source),
 		)
 	}

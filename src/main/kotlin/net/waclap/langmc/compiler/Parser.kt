@@ -68,7 +68,7 @@ internal class Parser(private val source: SourceFile) {
 					functions += parseFunction(line, isTopLevel = owner == null)
 					null
 				}
-				line.head == "class" || line.head == "interface" -> {
+				line.classKind != null -> {
 					parseClass(line, isTopLevel = owner == null)
 					null
 				}
@@ -88,7 +88,7 @@ internal class Parser(private val source: SourceFile) {
 				else -> parseLine(line)
 			}
 			// 関数とクラスの中の間違いは、外側の代入や `break` に影響しない。
-			if (errors.size > errorCount && line.head !in DEFINITION_HEADS || !isAligned) statements += Statement.Invalid(line.number)
+			if (errors.size > errorCount && !line.isDefinition || !isAligned) statements += Statement.Invalid(line.number)
 			if (statement != null) statements += statement
 		}
 		return statements
@@ -203,54 +203,94 @@ internal class Parser(private val source: SourceFile) {
 		null
 	}
 
-	/** `class` か `interface` と、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。 */
+	/** この行から始まるクラスの種類。クラスの定義でなければ null。コマンドの `data` は含まない。 */
+	private val SourceLine.classKind: ClassKind?
+		get() = if (isCode) ClassKind.of(head) else null
+
+	/** 関数かクラスの定義の行か。 */
+	private val SourceLine.isDefinition: Boolean
+		get() = head == "fun" || classKind != null
+
+	/** [ClassKind] のどれかの定義と、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。 */
 	private fun parseClass(line: SourceLine, isTopLevel: Boolean) {
+		val kind = line.classKind ?: error("Line ${line.number} is not a class")
 		if (!isTopLevel || classDeclaration != null) {
 			if (isTopLevel) report(line.number, ErrorKind.MULTIPLE_CLASSES) else report(line.number, ErrorKind.UNEXPECTED_TOKEN, line.head)
 			skipStatement(line)
 			return
 		}
 		val errorCount = errors.size
-		val isInterface = line.head == "interface"
 		val lexer = createLexer(line)
 		val parser = StatementParser(lexer.tokenize(), depth)
-		val modifiers = parseBlockStart(line, lexer, parser) { parseClassStart() }
-		// 対応していない種類のクラスの中身は、書かれたとおりには調べられない。
-		if (modifiers == null && errors.last().kind == ErrorKind.UNSUPPORTED_SYNTAX) skipBlock(line)
-		if (!hasContent(line) && errors.size == errorCount) report(line.number, ErrorKind.EMPTY_BLOCK)
+		val start = parseBlockStart(line, lexer, parser, { if (kind == ClassKind.ENUM) checkEnumStart() }) {
+			if (kind == ClassKind.DATA) parseDataStart(canOmitBlock = !hasContent(line)) else parseClassStart()
+		}
+		// 型引数のあるクラスの中身は、書かれたとおりには調べられない。
+		if (start == null && errors.last().kind in TYPE_PARAMETER_ERRORS) skipBlock(line)
+		// 続く行は、閉じられていない `(` の中の定義フィールドかもしれない。
+		if (start == null && kind == ClassKind.DATA && errors.last().kind == ErrorKind.UNCLOSED_BRACKET) skipBlock(line)
+		if (start?.hasBlock != false && !hasContent(line) && errors.size == errorCount) report(line.number, ErrorKind.EMPTY_BLOCK)
 
-		val parents = mutableListOf<ParentReference?>()
-		val fields = mutableListOf<FieldDeclaration>()
-		val constructors = mutableListOf<ConstructorDeclaration>()
+		val components = when {
+			start != null -> start.components
+			kind == ClassKind.DATA -> parser.readableHeader(line.number).parameters.map { unreadableField(line, it.name) }
+			else -> emptyList()
+		}
+		val members = Members()
 		val topLevelFunctions = functions
 		functions = mutableListOf()
 		nest(line, line.number) {
-			parseMembers(line, isInterface, parents, fields, constructors)
+			parseMembers(line, kind, members)
 			emptyList<Nothing>()
 		}
-		classDeclaration = ClassDeclaration(line.number, isInterface, modifiers, parents, fields, constructors, functions)
+		val modifiers = parser.modifiers.takeIf { start != null }
+		classDeclaration = ClassDeclaration(
+			line.number, kind, modifiers, members.parents, components, members.entries.orEmpty(),
+			members.fields, members.constructors, members.init, functions,
+		)
 		functions = topLevelFunctions
 	}
 
-	/** [owner] のクラスかインターフェースのブロックを読み、`L` の行のクラスを [parents]、フィールドと定数を [fields]、コンストラクターを [constructors]、関数を [functions] に加える。 */
-	private fun parseMembers(
-		owner: SourceLine,
-		isInterface: Boolean,
-		parents: MutableList<ParentReference?>,
-		fields: MutableList<FieldDeclaration>,
-		constructors: MutableList<ConstructorDeclaration>,
-	) {
+	/** クラスのブロックから読んだ、関数のほかの内容。[parents] は、`L` の行のクラス。[entries] は、要素の並びが無ければ null。[fields] は、定数も含む。 */
+	private class Members {
+		val parents = mutableListOf<ParentReference?>()
+		var entries: List<EnumEntry>? = null
+		val fields = mutableListOf<FieldDeclaration>()
+		val constructors = mutableListOf<ConstructorDeclaration>()
+		var init: InitDeclaration? = null
+	}
+
+	/** [owner] の [kind] のクラスのブロックを読み、関数を [functions]、ほかの内容を [members] に加える。 */
+	private fun parseMembers(owner: SourceLine, kind: ClassKind, members: Members) {
+		val isInterface = kind == ClassKind.INTERFACE
 		var continuedHeads = emptySet<String>()
+		val memberHeads = mutableSetOf<String>()
 		readBlock(owner) { line, _ ->
+			if (kind == ClassKind.ENUM && members.entries == null && !line.isEnumMember) {
+				members.entries = parseEntries(owner, line, isMisplaced = memberHeads.any { it != "L" })
+				return@readBlock
+			}
+			memberHeads += line.head
 			// `if` に続く `elif` と `else` や、`try` に続く `catch` と `finally` は、同じ間違いとみなす。
 			val isContinued = line.head in continuedHeads
 			when (line.head.takeUnless { isInterface && it in CLASS_ONLY_HEADS }) {
-				"val", "var" -> fields += if (isInterface) parseProperty(line) else parseField(line)
-				"constructor" -> constructors += parseConstructor(line)
+				"val", "var" -> members.fields += if (isInterface) parseProperty(line) else parseField(line)
+				"constructor" -> if (kind == ClassKind.DATA) {
+					report(line.number, ErrorKind.INVALID_DATA_MEMBER, line.head)
+					skipStatement(line)
+				} else {
+					members.constructors += parseConstructor(line)
+				}
+				"init" -> if (kind != ClassKind.DATA || members.init != null) {
+					report(line.number, if (kind == ClassKind.DATA) ErrorKind.MULTIPLE_INITS else ErrorKind.MISPLACED_INIT)
+					skipStatement(line)
+				} else {
+					members.init = parseInit(line)
+				}
 				"fun" -> functions += parseFunction(line, isTopLevel = true, isMember = true, isInterface)
 				"pass" -> parseLine(line)
-				"L" -> parents += parseParents(line)
-				"const" -> fields += parseConstant(line)
+				"L" -> members.parents += parseParents(line)
+				"const" -> members.fields += parseConstant(line)
 				else -> {
 					if (!isContinued) report(line.number, ErrorKind.INVALID_CLASS_LINE)
 					skipStatement(line)
@@ -264,6 +304,59 @@ internal class Parser(private val source: SourceFile) {
 				}
 			}
 		}
+		if (kind == ClassKind.ENUM && members.entries == null && memberHeads.isNotEmpty()) report(owner.number, ErrorKind.MISSING_ENTRY_END)
+	}
+
+	/** 列挙型の要素の並びより前にあるこの行が、要素ではなく、ほかのメンバーの行か。`L` と `init` は、要素の名前にも使える。 */
+	private val SourceLine.isEnumMember: Boolean
+		get() {
+			val next = text.removePrefix(head).trimStart().firstOrNull()
+			return when (head) {
+				"L" -> next !in ENTRY_NAME_ENDS
+				"init" -> next == ':'
+				else -> head in ENUM_MEMBER_HEADS
+			}
+		}
+
+	/**
+	 * [owner] の列挙型の要素の並びを、[first] の行から `;` まで読む。[isMisplaced] は、ほかのメンバーより後に書かれていれば true。
+	 *
+	 * 並びの終わりが分からなくなった後は、使う場所でエラーを追加しないように名前だけを読み、間違いを報告しない。
+	 */
+	private fun parseEntries(owner: SourceLine, first: SourceLine, isMisplaced: Boolean): List<EnumEntry> {
+		if (isMisplaced) report(first.number, ErrorKind.MISSING_ENTRY_END)
+		val entries = mutableListOf<EnumEntry>()
+		var isUncertain = isMisplaced
+		var line = first
+		while (true) {
+			val lexer = Lexer(reader, line, line.indent.length, depth)
+			val tokens = lexer.tokenize()
+			val parser = StatementParser(tokens, depth)
+			val read = if (isUncertain) null else parseEntryLine(lexer, parser)
+			entries += read ?: parser.entryNames().map { EnumEntry(line.number, it, emptyList(), isValid = false) }
+			val unread = reader.peek()
+			// 閉じられていない括弧があれば、その中として読んだ後の行を、次に読み直す。
+			val readTokens = tokens.filter { it !is Token.End && (unread == null || it.line < unread.number) }
+			if (readTokens.any { it.text == ";" }) return entries
+
+			val isContinued = readTokens.lastOrNull()?.text == ","
+			if (!isUncertain && read == null && !isContinued) skipBlock(line)
+			val next = reader.peek()?.takeIf { isInBlock(it, owner) && !it.isEnumMember }
+			if (read != null && (!isContinued || next == null)) report(tokens.last().line, ErrorKind.MISSING_ENTRY_END)
+			if (!isContinued) isUncertain = true
+			line = next ?: return entries
+			reader.next()
+			checkIndentChars(line)
+		}
+	}
+
+	/** 要素の並びの 1 行を読む。間違いがあれば、報告して null を返す。 */
+	private fun parseEntryLine(lexer: Lexer, parser: StatementParser): List<EnumEntry>? = try {
+		checkErrors(lexer)
+		parser.parseEntries()
+	} catch (e: SyntaxException) {
+		report(e)
+		null
 	}
 
 	private fun parseParents(line: SourceLine): List<ParentReference?> {
@@ -353,6 +446,14 @@ internal class Parser(private val source: SourceFile) {
 			body,
 			hasSyntaxError = errors.size > errorCount,
 		)
+	}
+
+	/** `init` と、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。 */
+	private fun parseInit(line: SourceLine): InitDeclaration {
+		val errorCount = errors.size
+		parseBlockStart(line) { parseBranchStart(line) }
+		val body = parseContent(line, errorCount)
+		return InitDeclaration(line.number, body, hasSyntaxError = errors.size > errorCount)
 	}
 
 	/** `fun` と、あればそのブロックを読む。[line] に間違いがあっても、ブロックは読む。[isMember] は、クラスかインターフェースの関数なら true。 */
@@ -531,7 +632,7 @@ internal class Parser(private val source: SourceFile) {
 	private fun parseWhen(line: SourceLine): Statement {
 		val errorCount = errors.size
 		val subject = parseBlockStart(line) { parseBranchStart(line) }
-		return Statement.When(line.number, subject, readCases(line, line.number, errorCount, isValue = false, ::parseBlockCase))
+		return Statement.When(line.number, subject, readCases(line, line.number, errorCount, parse = ::parseBlockCase))
 	}
 
 	/**
@@ -549,21 +650,22 @@ internal class Parser(private val source: SourceFile) {
 		}
 		val ownerDepth = depth
 		depth = whenDepth
-		val cases = readCases(owner, line, errorCount, isValue = true, ::parseValueCase)
+		var isMissingElse = false
+		val cases = readCases(owner, line, errorCount, onMissingElse = { isMissingElse = true }, ::parseValueCase)
 		depth = ownerDepth
-		return Expression.When(line, subject, cases)
+		return Expression.When(line, subject, cases, isMissingElse)
 	}
 
 	/**
 	 * [owner] のブロックにある `case` と `else` を、[parse] で読む。
 	 *
-	 * [whenLine] は `when` のある行、[errorCount] は `when` を読む前の間違いの数。
+	 * [whenLine] は `when` のある行、[errorCount] は `when` を読む前の間違いの数。すべての行を読み取れて、`else` が無ければ、[onMissingElse] を呼び出す。
 	 */
 	private fun <T> readCases(
 		owner: SourceLine,
 		whenLine: Int,
 		errorCount: Int,
-		isValue: Boolean,
+		onMissingElse: () -> Unit = {},
 		parse: (SourceLine) -> Case<T>,
 	): List<Case<T>> = nest(owner, whenLine) {
 		val cases = mutableListOf<Case<T>>()
@@ -598,8 +700,8 @@ internal class Parser(private val source: SourceFile) {
 				reader.next()
 				cases += parse(line)
 			}
-		} else if (isValue && !hasElse) {
-			report(whenLine, ErrorKind.MISSING_ELSE_VALUE, "when", "else")
+		} else if (!hasElse) {
+			onMissingElse()
 		}
 		cases
 	}
@@ -719,10 +821,18 @@ internal class Parser(private val source: SourceFile) {
 		val BRANCH_HEADS = setOf("elif", "else")
 		val HANDLER_HEADS = setOf("catch", "finally")
 		val CASE_HEADS = setOf("case", "else")
-		val DEFINITION_HEADS = setOf("fun", "class", "interface")
 
 		/** クラスには書けて、インターフェースには書けない行の、行頭の語。 */
 		val CLASS_ONLY_HEADS = setOf("L", "var", "constructor")
+
+		/** 列挙型に書ける、要素とは違う行の、行頭の語。どれも要素の名前には使えない。 */
+		val ENUM_MEMBER_HEADS = setOf("val", "var", "const", "constructor", "fun", "pass")
+
+		/** 要素の名前のすぐ後に続く文字。 */
+		val ENTRY_NAME_ENDS = setOf(',', '(', ';')
+
+		/** クラスの定義の行に、型引数が書かれているときの間違い。 */
+		val TYPE_PARAMETER_ERRORS = setOf(ErrorKind.UNSUPPORTED_SYNTAX, ErrorKind.ENUM_TYPE_PARAMETERS)
 
 		val INDENT_ERRORS = setOf(ErrorKind.INCONSISTENT_INDENT, ErrorKind.MIXED_INDENT)
 

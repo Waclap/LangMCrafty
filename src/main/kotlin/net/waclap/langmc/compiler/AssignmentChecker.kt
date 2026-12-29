@@ -260,7 +260,7 @@ internal class AssignmentChecker(
 			end = end or state
 			state = next
 		}
-		state = end or state
+		state = if (selection.isExhaustive) end else end or state
 	}
 
 	private fun checkExpression(expression: CheckedExpression) {
@@ -320,6 +320,7 @@ internal class AssignmentChecker(
 			is CheckedExpression.New -> for (argument in expression.arguments) checkExpression(argument)
 			is CheckedExpression.Convert -> checkExpression(expression.value)
 			is CheckedExpression.ToText -> checkExpression(expression.value)
+			is CheckedExpression.Hash -> checkExpression(expression.value)
 			is CheckedExpression.Template -> for (part in expression.parts) checkExpression(part)
 			is CheckedExpression.Call -> {
 				val isOwnMethod = expression.function.kind != FunctionKind.STATIC && isSelf(expression.arguments.first())

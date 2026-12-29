@@ -158,8 +158,15 @@ internal class CheckedCatch(val variable: LocalVariable, val body: List<CheckedS
  * `when` の、調べる値と `case`。[cases] を上から順に調べ、最初に合ったものだけを使う。
  *
  * [subject] の値は 1 回だけ計算し、同じ型の一時変数 [variable] に置く。
+ *
+ * [isExhaustive] なら、必ずどれかの [cases] に合う。`else` があるか、値としての `when` で true にする。値としての `when` に場合が足りなければ、[Checker] が報告する。
  */
-internal class Selection<T>(val subject: CheckedExpression, val variable: LocalVariable, val cases: List<CheckedCase<T>>)
+internal class Selection<T>(
+	val subject: CheckedExpression,
+	val variable: LocalVariable,
+	val cases: List<CheckedCase<T>>,
+	val isExhaustive: Boolean,
+)
 
 /**
  * `when` の `case` か `else`。`else` では、[values] が null。
@@ -237,8 +244,8 @@ internal sealed interface CheckedExpression {
 	/** [CheckedCase.values] にだけあり、調べる値が、[type] のクラスか、その子クラスのインスタンスのときに合う。 */
 	class CaseType(override val line: Int, override val type: Type.Reference) : CheckedExpression
 
-	/** [CheckedCase.values] にだけあり、`bool` の [condition] が true のときに合う。[condition] は、[Selection.variable] の値を使う。 */
-	class CaseCondition(override val line: Int, val condition: CheckedExpression) : CheckedExpression {
+	/** [CheckedCase.values] にだけあり、`bool` の [condition] が true のときに合う。[condition] は、[Selection.variable] の値を使う。[entry] は、`case` に列挙型の要素そのものが書かれていれば、その要素。 */
+	class CaseCondition(override val line: Int, val condition: CheckedExpression, val entry: FieldSymbol?) : CheckedExpression {
 		override val type = Type.BOOL
 	}
 
@@ -278,7 +285,7 @@ internal sealed interface CheckedExpression {
 		override val type = whenTrue.type
 	}
 
-	/** [selection] で選んだ値だけを計算する。最後に `else` があり、値の型はすべて [type]。値が無いこともある。 */
+	/** [selection] で選んだ値だけを計算する。値の型はすべて [type]。値が無いこともある。 */
 	class When(
 		override val line: Int,
 		override val type: Type,
@@ -333,6 +340,11 @@ internal sealed interface CheckedExpression {
 	/** プリミティブ型の [value] を、埋め込みと同じ規則で文字列にする。オブジェクトでは、代わりに [TO_STRING] を呼び出す。 */
 	class ToText(override val line: Int, val value: CheckedExpression) : CheckedExpression {
 		override val type = Type.STRING
+	}
+
+	/** プリミティブ型の [value] のハッシュ値。`==` で等しい値では、同じになる。オブジェクトでは、代わりに [HASH] を呼び出す。 */
+	class Hash(override val line: Int, val value: CheckedExpression) : CheckedExpression {
+		override val type = Type.INT
 	}
 
 	/** [parts] の値を順につなげた文字列。[parts] は 1 つ以上で、型はすべて `string`。 */

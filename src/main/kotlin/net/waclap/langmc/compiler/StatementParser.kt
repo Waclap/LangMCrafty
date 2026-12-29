@@ -33,6 +33,9 @@ internal class StatementParser(
 
 	/** 今の括弧の中か文で、式の後に「,」と別の式を書けるか。 */
 	private var isInList = false
+
+	/** データクラスの定義の行を読んでいるか。デフォルト値の後の `get` と `set` を、infix 関数として読まない。 */
+	private var isDataStart = false
 	private val current: Token
 		get() = tokens[index]
 
@@ -232,7 +235,7 @@ internal class StatementParser(
 		return values
 	}
 
-	/** `if` か `elif` か `else` か `when` か `while` か `try` か `finally` の行を、行末の `:` まで読み、条件か調べる値を返す。書かない行では null。 */
+	/** `if` か `elif` か `else` か `when` か `while` か `try` か `finally` か `init` の行を、行末の `:` まで読み、条件か調べる値を返す。書かない行では null。 */
 	fun parseBranchStart(line: SourceLine): Expression? {
 		var condition: Expression? = null
 		if (line.head !in UNCONDITIONAL_HEADS) {
@@ -286,13 +289,82 @@ internal class StatementParser(
 		}
 	}
 
-	/** `class` か `interface` の行を、行末の `:` まで読み、修飾子を返す。 */
-	fun parseClassStart(): Set<Modifier> {
+	/** クラスの定義の行から読んだ内容。[components] は、データクラスの定義フィールド。[hasBlock] は、行末に `:` があり、本体が続くか。 */
+	class ClassStart(val components: List<FieldDeclaration>, val hasBlock: Boolean)
+
+	/** `enum` の行に、型引数が無いことを確かめる。 */
+	fun checkEnumStart() {
+		val token = tokens.first { it !is Token.Name }
+		if (token.text == "<") throw SyntaxException(token.line, ErrorKind.ENUM_TYPE_PARAMETERS)
+	}
+
+	/** 列挙型の要素を、`;` か行の終わりまで読む。行の終わりの `,` の後には、次の行の要素が続く。 */
+	fun parseEntries(): List<EnumEntry> {
+		val entries = mutableListOf<EnumEntry>()
+		do {
+			val name = current
+			if (name is Token.End && entries.isNotEmpty()) break
+			if (name !is Token.Name) fail(emptySet())
+			checkName(name)
+			index++
+			entries += EnumEntry(name.line, name.text, if (accept("(")) parseArguments(name.text) else emptyList())
+		} while (accept(","))
+		accept(";")
+		if (current !is Token.End) fail(emptySet())
+		return entries
+	}
+
+	/** 間違いのある行からも読み取れる、列挙型の要素の名前。 */
+	fun entryNames(): List<String> {
+		var depth = 0
+		return tokens.filter { token ->
+			if (token.text == "(") depth++
+			if (token.text == ")") depth--
+			depth == 0 && token is Token.Name && token.text !in INVALID_NAMES
+		}.map { it.text }
+	}
+
+	/** `class` か `interface` か `enum` の行を、行末の `:` まで読む。修飾子は [modifiers] に入る。 */
+	fun parseClassStart(): ClassStart {
 		parseModifiers(unsupported = emptySet()) { true }
 		if (current is Token.End) throw missingBlockColon()
 		// `<` は、型引数の始まり。
 		if (!accept(":")) fail(setOf("<"))
-		return modifiers
+		return ClassStart(components = emptyList(), hasBlock = true)
+	}
+
+	/** `data` の行を、`(` から行末の `:` まで読む。`)` の後の修飾子は [modifiers] に入る。[canOmitBlock] なら、`:` が無ければ本体の無い定義とみなす。 */
+	fun parseDataStart(canOmitBlock: Boolean): ClassStart {
+		// `<` は、型引数の始まり。
+		if (!accept("(")) fail(setOf("<"))
+		isDataStart = true
+		val components = parseList(::parseComponent) { it.value }
+		parseModifiers(unsupported = emptySet()) { true }
+		if (current is Token.End) {
+			if (!canOmitBlock) throw missingBlockColon()
+			return ClassStart(components, hasBlock = false)
+		}
+		if (!accept(":")) fail(emptySet())
+		return ClassStart(components, hasBlock = true)
+	}
+
+	private fun parseComponent(): FieldDeclaration {
+		val kind = DeclarationKind.of(current.text)
+		if (current !is Token.Name || kind == null || kind == DeclarationKind.CONST) fail(emptySet())
+		index++
+		parseModifiers(unsupported = emptySet()) { it is Token.Name }
+		val name = current
+		if (name !is Token.Name) fail(emptySet())
+		checkName(name)
+		index++
+		if (!accept(":")) fail(emptySet())
+		val type = parseType()
+		val default = if (accept("=")) parseExpression() else null
+		val accessor = current
+		if (accessor is Token.Name && AccessorKind.of(accessor.text) != null) {
+			throw SyntaxException(accessor.line, ErrorKind.INVALID_ACCESSOR, accessor.text)
+		}
+		return FieldDeclaration(name.line, name.text, kind, modifiers, type, default, accessors = emptyList())
 	}
 
 	/** `L` の行の、空白で区切ったクラス名を、行の終わりまで読む。 */
@@ -417,15 +489,19 @@ internal class StatementParser(
 	}
 
 	/** 引数を、`(` の次から `)` まで読む。型は [parseType] で読む。 */
-	private fun parseParameters(parseType: () -> TypeReference): List<Parameter> {
+	private fun parseParameters(parseType: () -> TypeReference): List<Parameter> =
+		parseList({ parseParameter(parseType) }) { it.default }
+
+	/** `,` で区切った引数か定義フィールドを、[parse] で 1 つずつ、`(` の次から `)` まで読む。[default] は、読んだもののデフォルト値。 */
+	private fun <T> parseList(parse: () -> T, default: (T) -> Expression?): List<T> {
 		if (accept(")")) return emptyList()
 
-		val parameters = mutableListOf<Parameter>()
-		do parameters += parseParameter(parseType) while (accept(","))
+		val items = mutableListOf<T>()
+		do items += parse() while (accept(","))
 		if (!accept(")")) {
-			if (parameters.last().default == null) fail(UNSUPPORTED_TYPE_SUFFIXES) else fail()
+			if (default(items.last()) == null) fail(UNSUPPORTED_TYPE_SUFFIXES) else fail()
 		}
-		return parameters
+		return items
 	}
 
 	private fun parseParameter(parseType: () -> TypeReference): Parameter {
@@ -516,8 +592,8 @@ internal class StatementParser(
 		}
 		val name = current
 		if (name !is Token.Name) {
-			// クラスの分解。定数にはできない。
-			if (name.text == "(" && !isConst) unsupported(name)
+			// 定数は、分解では宣言できない。
+			if (name.text == "(" && !isConst) return parseDestructure(line, kind)
 			fail(emptySet())
 		}
 		// 関数の結果は、定数にはできない。
@@ -545,6 +621,22 @@ internal class StatementParser(
 
 	/** 複数の値の受け取りを、最初の名前から読む。 */
 	private fun parseReceive(line: Int, kind: DeclarationKind): Statement {
+		val names = parseReceivedNames()
+		if (!accept("=")) fail(emptySet())
+		return Statement.Receive(line, names, kind, parseExpression())
+	}
+
+	/** データクラスの分解を、`(` から読む。 */
+	private fun parseDestructure(line: Int, kind: DeclarationKind): Statement {
+		expect("(")
+		val names = parseReceivedNames()
+		if (!accept(")")) fail(emptySet())
+		if (!accept("=")) fail(emptySet())
+		return Statement.Destructure(line, names, kind, parseExpression())
+	}
+
+	/** 値を受け取る変数の名前を、`,` で区切って 1 つ以上読む。`_` は null にする。 */
+	private fun parseReceivedNames(): List<String?> {
 		val names = mutableListOf<String?>()
 		do {
 			val name = current
@@ -553,8 +645,7 @@ internal class StatementParser(
 			names += name.text.takeIf { it != "_" }
 			index++
 		} while (accept(","))
-		if (!accept("=")) fail(emptySet())
-		return Statement.Receive(line, names, kind, parseExpression())
+		return names
 	}
 
 	private fun parseType(): TypeReference {
@@ -634,6 +725,7 @@ internal class StatementParser(
 				left = Expression.Elvis(token.line, left, parseNested(ELVIS_RANK - 1))
 				continue
 			}
+			if (isDataStart && AccessorKind.of(token.text) != null) return left
 			// infix 関数の呼び出し。
 			if (token is Token.Name && token.text !in INVALID_NAMES && (tokens[index + 1].text in SIGNS || startsValue(index + 1))) {
 				unsupported(token)
@@ -849,7 +941,7 @@ internal class StatementParser(
 	/** `(名前)` の直後にあるとき、`(名前)` をクラスへのキャストとして読むトークンか。`!in` と `!is` は、[startsValue] で除く。 */
 	private val Token.startsCastValue: Boolean
 		get() = when (this) {
-			is Token.Name -> text !in INVALID_NAMES || text in UNSUPPORTED_KEYWORDS || text in VALUE_KEYWORDS
+			is Token.Name -> text !in INVALID_NAMES || text in VALUE_KEYWORDS
 			is Token.Symbol -> text in CAST_VALUE_START
 			is Token.End -> false
 			else -> true
@@ -883,7 +975,7 @@ internal class StatementParser(
 		if (name.text == "this") return Expression.This(name.line)
 		if (name.text == "new") return parseNew(name.line)
 		if (name.text == "super") return parseSuper(name.line)
-		if (name.text in UNSUPPORTED_KEYWORDS) unsupported(name)
+		if (name.text == "instance") return parseInstance(name.line)
 		checkName(name)
 		if (current.text == "<" && startsTypeArguments(index)) unsupported(current)
 		return if (accept("(")) {
@@ -903,6 +995,16 @@ internal class StatementParser(
 		// 型引数。
 		if (!accept("(")) fail(setOf("<"))
 		return Expression.SuperCall(name.line, name.text, parseArguments(name.text))
+	}
+
+	/** `instance` の次から、定義フィールドの名前までを読む。 */
+	private fun parseInstance(line: Int): Expression {
+		if (!accept(".")) fail(emptySet())
+		val name = current
+		if (name !is Token.Name) fail(emptySet())
+		index++
+		if (current.text == "(") fail(emptySet())
+		return Expression.Member(name.line, Expression.Instance(line), name.text, isSafe = false)
 	}
 
 	/** 短い名前か、パッケージから書いたクラス名を、[current] の [name] から読む。 */
@@ -1006,7 +1108,7 @@ internal class StatementParser(
 
 	private companion object {
 		/** 条件も値も書かない、ブロックを始める行の行頭の語。 */
-		val UNCONDITIONAL_HEADS = setOf("else", "try", "finally")
+		val UNCONDITIONAL_HEADS = setOf("else", "try", "finally", "init")
 
 		/** `args` の引数に使える型。 */
 		val ARGS_TYPES = setOf(Type.STRING, Type.INT, Type.LONG, Type.FLOAT, Type.DOUBLE, Type.BOOL)
@@ -1062,10 +1164,7 @@ internal class StatementParser(
 		/** 値を始める符号。 */
 		val SIGNS = setOf("-", "+")
 
-		/** まだ対応していない式を始める語。 */
-		val UNSUPPORTED_KEYWORDS = setOf("instance")
-
-		/** 式を始める語のうち、対応しているもの。 */
-		val VALUE_KEYWORDS = setOf("if", "when", "true", "false", "null", "new", "this", "super")
+		/** 式を始める語。 */
+		val VALUE_KEYWORDS = setOf("if", "when", "true", "false", "null", "new", "this", "instance", "super")
 	}
 }
