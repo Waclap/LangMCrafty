@@ -731,6 +731,10 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 			appendExpression(expression.value, output)
 			appendToText(expression.value.type)
 		}
+		is CheckedExpression.Hash -> {
+			appendExpression(expression.value, output)
+			appendHash(expression.value.type)
+		}
 		is CheckedExpression.Template -> expression.parts.forEachIndexed { index, part ->
 			if (index == 0) {
 				appendExpression(part, output)
@@ -1071,6 +1075,15 @@ private fun FrameImage.appendToText(type: Type) {
 		Type.LONG -> append(I.L2T)
 		Type.FLOAT, Type.DOUBLE -> appendCall(RUNTIME_CLASS, "text(${type.signature})T")
 		Type.STRING -> {}
+		is Type.Reference, Type.NULL, Type.NONE, Type.MULTIPLE, Type.UNKNOWN -> error("$type is not a primitive value")
+	}
+}
+
+/** スタックの一番上にある [type] の値を、ハッシュ値に置き換える。 */
+private fun FrameImage.appendHash(type: Type) {
+	when (type) {
+		Type.BOOL, Type.CHAR, Type.BYTE, Type.SHORT, Type.INT -> {}
+		Type.LONG, Type.FLOAT, Type.DOUBLE, Type.STRING -> appendCall(RUNTIME_CLASS, "$HASH(${type.signature})I")
 		is Type.Reference, Type.NULL, Type.NONE, Type.MULTIPLE, Type.UNKNOWN -> error("$type is not a primitive value")
 	}
 }

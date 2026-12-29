@@ -20,7 +20,7 @@ internal class StandardLibrary(val sources: List<SourceFile>, val natives: Map<S
 internal val STANDARD_LIBRARY = StandardLibrary(
 	listOf(OBJECT_CLASS).map(::readLibrarySource),
 	mapOf(
-		"$OBJECT_CLASS.hash()I" to NativeProcess { it.pushInt(System.identityHashCode(it.popObject())) },
+		"$OBJECT_CLASS.$HASH()I" to NativeProcess { it.pushInt(System.identityHashCode(it.popObject())) },
 		"$OBJECT_CLASS.$TO_STRING()T" to NativeProcess { it.pushString(it.popObject().className) },
 	),
 )
@@ -30,6 +30,9 @@ internal const val OBJECT_CLASS = "lmc.lang.Object"
 
 /** `==` で呼び出す、[OBJECT_CLASS] の関数の名前。 */
 internal const val EQUALS = "equals"
+
+/** ハッシュ値を計算する、[OBJECT_CLASS] の関数の名前。 */
+internal const val HASH = "hash"
 
 /** 文字列への変換で呼び出す、[OBJECT_CLASS] の関数の名前。 */
 internal const val TO_STRING = "toString"

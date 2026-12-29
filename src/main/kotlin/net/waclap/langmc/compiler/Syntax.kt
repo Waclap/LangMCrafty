@@ -4,7 +4,7 @@
 package net.waclap.langmc.compiler
 
 /**
- * 1 つのファイル。[statements] は、トップレベルのコード。[functions] は、トップレベルの `fun`。[classDeclaration] は、最初の `class` の定義で、無ければ null。
+ * 1 つのファイル。[statements] は、トップレベルのコード。[functions] は、トップレベルの `fun`。[classDeclaration] は、最初のクラスの定義で、無ければ null。
  *
  * [packageDeclaration] は、書かれていなければ null。[imports] は、書かれた順に並ぶ。[parameters] は `args` の引数で、`args` が無いか、間違いがあれば空。
  */
@@ -28,22 +28,35 @@ internal class PackageDeclaration(val line: Int, val name: String?)
 internal class ImportDeclaration(val line: Int, val name: String?, val isPackage: Boolean)
 
 /**
- * `class` か `interface` の定義。[parents]、[fields]、[constructors]、[functions] は、それぞれ書かれた順に並ぶ。
+ * `class` か `interface` か `data` か `enum` の定義。[parents]、[components]、[entries]、[fields]、[constructors]、[functions] は、それぞれ書かれた順に並ぶ。
  *
+ * [components] は、データクラスの定義フィールド。値は、引数のデフォルト値。ほかの種類では空。[entries] は、列挙型の要素。ほかの種類では空。
+ * [init] は、書かれていなければ null。
  * [modifiers] と、[parents] の要素は、間違いがあって読み取れなければ null。
  */
 internal class ClassDeclaration(
 	val line: Int,
-	val isInterface: Boolean,
+	val kind: ClassKind,
 	val modifiers: Set<Modifier>?,
 	val parents: List<ParentReference?>,
+	val components: List<FieldDeclaration>,
+	val entries: List<EnumEntry>,
 	val fields: List<FieldDeclaration>,
 	val constructors: List<ConstructorDeclaration>,
+	val init: InitDeclaration?,
 	val functions: List<FunctionDeclaration>,
 )
 
 /** `L` の行に書かれたクラス。[name] は、短い名前か、パッケージから書いた名前。[isExtended] は、`extends` の後に書かれていれば true。 */
 internal class ParentReference(val line: Int, val name: String, val isExtended: Boolean)
+
+/** 列挙型の要素。[arguments] は、コンストラクターに渡す引数。[isValid] は、[FieldDeclaration.isValid] と同じ。 */
+internal class EnumEntry(val line: Int, val name: String, val arguments: List<Argument>, val isValid: Boolean = true) {
+	/** 要素の値を保存する `static` 変数の宣言。 */
+	fun toField() = FieldDeclaration(
+		line, name, DeclarationKind.VAL, setOf(Modifier.STATIC), type = null, value = null, accessors = emptyList(), isValid,
+	)
+}
 
 /**
  * フィールドか、クラスの中の定数の宣言。[type] と [value] は、省略されていれば null。
@@ -59,7 +72,10 @@ internal class FieldDeclaration(
 	val value: Expression?,
 	val accessors: List<AccessorDeclaration>,
 	val isValid: Boolean = true,
-)
+) {
+	/** 定義フィールドに値を渡す、コンストラクターの引数。 */
+	fun toParameter() = Parameter(line, name, type, value)
+}
 
 /**
  * フィールドの `get` か `set`。[parameters] は、`set` の引数の名前。行に間違いがあれば、引数の名前かもしれない語のすべて。
@@ -94,6 +110,9 @@ internal class ConstructorDeclaration(
 	val body: List<Statement>,
 	val hasSyntaxError: Boolean,
 )
+
+/** データクラスの `init:` のブロック。[hasSyntaxError] は、[FunctionDeclaration.hasSyntaxError] と同じ。 */
+internal class InitDeclaration(val line: Int, val body: List<Statement>, val hasSyntaxError: Boolean)
 
 /** 定義の名前の前に書く修飾子。[access] は、アクセス修飾子でなければ null。 */
 internal enum class Modifier(val keyword: String, val access: Access? = null) {
@@ -180,6 +199,14 @@ internal sealed interface Statement {
 
 	/** 複数の値を返す [value] の結果を、[names] の変数で順に受け取る宣言。`_` で捨てる値の名前は null。[kind] は定数にならない。 */
 	class Receive(
+		override val line: Int,
+		val names: List<String?>,
+		val kind: DeclarationKind,
+		val value: Expression,
+	) : Statement
+
+	/** データクラスの [value] を分解し、定義フィールドの値を [names] の変数で順に受け取る宣言。`_` で捨てる値の名前は null。[kind] は定数にならない。 */
+	class Destructure(
 		override val line: Int,
 		val names: List<String?>,
 		val kind: DeclarationKind,
@@ -300,6 +327,9 @@ internal sealed interface Expression {
 
 	class This(override val line: Int) : Expression
 
+	/** `instance`。[Member.receiver] にだけある。 */
+	class Instance(override val line: Int) : Expression
+
 	/** インスタンスの作成。[className] は、短い名前か、パッケージから書いた名前。 */
 	class New(override val line: Int, val className: String, val arguments: List<Argument>) : Expression
 
@@ -343,8 +373,17 @@ internal sealed interface Expression {
 		val whenFalse: Expression,
 	) : Expression
 
-	/** 値として使う `when`。[subject] と [cases] の値は、間違いがあって読み取れなければ null。[line] は、`when` のある行。 */
-	class When(override val line: Int, val subject: Expression?, val cases: List<Case<Expression?>>) : Expression
+	/**
+	 * 値として使う `when`。[subject] と [cases] の値は、間違いがあって読み取れなければ null。[line] は、`when` のある行。
+	 *
+	 * [isMissingElse] は、`else` が無ければ true。`else` があるはずの行を読み取れなかったときは false。
+	 */
+	class When(
+		override val line: Int,
+		val subject: Expression?,
+		val cases: List<Case<Expression?>>,
+		val isMissingElse: Boolean,
+	) : Expression
 
 	class Cast(override val line: Int, val type: TypeReference, val value: Expression) : Expression
 

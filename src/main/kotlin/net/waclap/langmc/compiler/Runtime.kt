@@ -94,6 +94,11 @@ internal fun registerRuntime(vm: Mcvm, host: CompilerHost) {
 		createNativeFun("print(T)").setProcess { it.popString()?.let(host.print) }
 		createNativeFun("text(F)T").setProcess { it.pushString(toText(it.popFloat())) }
 		createNativeFun("text(D)T").setProcess { it.pushString(toText(it.popDouble())) }
+		createNativeFun("hash(L)I").setProcess { it.pushInt(it.popLong().hashCode()) }
+		// 0 を足して、`==` で等しい -0.0 と 0.0 を揃える。
+		createNativeFun("hash(F)I").setProcess { it.pushInt((it.popFloat() + 0f).hashCode()) }
+		createNativeFun("hash(D)I").setProcess { it.pushInt((it.popDouble() + 0.0).hashCode()) }
+		createNativeFun("hash(T)I").setProcess { it.pushInt(it.popString().hashCode()) }
 		// 後に積んだ右側の値から取り出す。
 		createNativeFun("pow(I;I)I").setProcess {
 			val exponent = it.popInt()

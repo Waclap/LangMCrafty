@@ -13,7 +13,7 @@ internal class ImplementationChecker(private val scope: FileScope, private val d
 
 	fun check() {
 		val definition = scope.script.script.classDeclaration ?: return
-		if (file.kind != ClassKind.CLASS) return
+		if (file.kind == ClassKind.INTERFACE) return
 		// 名前の重複は報告済みなので、最初の宣言だけを調べる。
 		declarations.fields.distinctBy { it.symbol.name }.forEach(::checkProperty)
 		if (file.hasUnknownMembers) return
@@ -24,11 +24,13 @@ internal class ImplementationChecker(private val scope: FileScope, private val d
 	/** このクラスに登録するブリッジ関数。このファイルに間違いが無いときだけ使う。 */
 	fun createBridges(): List<BridgeFunction> {
 		val definition = scope.script.script.classDeclaration ?: return emptyList()
-		if (file.kind != ClassKind.CLASS) return emptyList()
-		val own = declarations.functions.filter { (_, function) -> function.kind == FunctionKind.VIRTUAL && !function.isAbstract }
-			.flatMap { (declaration, function) ->
+		if (file.kind == ClassKind.INTERFACE) return emptyList()
+		val functions = declarations.functions.map { (declaration, function) -> declaration.line to function } +
+			declarations.generated.map { definition.line to it.function }
+		val own = functions.filter { (_, function) -> function.kind == FunctionKind.VIRTUAL && !function.isAbstract }
+			.flatMap { (line, function) ->
 				val originals = file.lineage.drop(1).mapNotNull { it.functions[function.name] }.filter { it.access != Access.PRIVATE }
-				createBridges(declaration.line, function, originals)
+				createBridges(line, function, originals)
 			}
 		// 継承した関数がインターフェースを実装していることは、継承した関数のクラスでは分からない。
 		val inherited = file.interfaces.flatMap { it.functions.values }.filterNotNull().groupBy { it.name }.flatMap { (name, originals) ->
@@ -47,12 +49,16 @@ internal class ImplementationChecker(private val scope: FileScope, private val d
 		val (declaration, symbol, getter) = field
 		val line = declaration.line
 		val name = symbol.name
+		// プロパティと同じ名前の要素は、報告済み。
+		if (symbol.isEnumEntry) return
+		val originals = file.allInterfaces.mapNotNull { it.fields[name] }.toList()
+		// データクラスの定義フィールドと、列挙型の `name` と `ordinal` は、`override` と `get` を書かなくても実装になる。
+		if (symbol in file.components || symbol in declarations.enumFields) return checkPropertyType(line, symbol, originals)
 		val isOverride = Modifier.OVERRIDE in declaration.modifiers
 		// `override` の付いた `var` は、報告済み。
 		if (isOverride && !symbol.isReadOnly) return
 		// 親クラスのフィールドと同じ名前は、`override` を付けても使えないので、報告済み。
 		if (file.superclasses.drop(1).any { name in it.fields }) return
-		val originals = file.allInterfaces.mapNotNull { it.fields[name] }.toList()
 		val original = originals.firstOrNull()
 		if (original == null) {
 			if (isOverride && !file.hasUnknownInheritance) scope.report(line, ErrorKind.NOTHING_TO_OVERRIDE, name)
@@ -65,6 +71,12 @@ internal class ImplementationChecker(private val scope: FileScope, private val d
 		if (!isOverride) return scope.report(line, ErrorKind.MISSING_OVERRIDE, name, original.owner.name)
 		if (getter == null) return scope.report(line, ErrorKind.NOT_IMPLEMENTED, name, original.owner.name)
 		if (symbol.access != Access.PUBLIC) scope.report(line, ErrorKind.NARROWER_ACCESS, name, Access.PUBLIC.name.lowercase())
+		checkPropertyType(line, symbol, originals)
+	}
+
+	/** [line] の行で宣言された [symbol] の型が、実装するプロパティ [originals] と同じであることを確かめる。 */
+	private fun checkPropertyType(line: Int, symbol: FieldSymbol, originals: List<FieldSymbol>) {
+		val name = symbol.name
 		originals.find { it.type != symbol.type && it.type != Type.UNKNOWN && symbol.type != Type.UNKNOWN }
 			?.let { scope.report(line, ErrorKind.OVERRIDE_MISMATCH, name, it.owner.name, "$name: ${it.type.sourceName}") }
 	}

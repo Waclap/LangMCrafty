@@ -107,6 +107,9 @@ internal class Lexer(
 		}
 	private val foundErrors = mutableListOf<SyntaxException>()
 
+	/** データクラスの定義の行を読んでいるか。 */
+	private val isDataDefinition = line.head == "data" && line.isCode
+
 	/** `'don't'` のように、正しくない文字の後に語が続いている行。 */
 	private var splitCharLine: Int? = null
 
@@ -208,7 +211,7 @@ internal class Lexer(
 			// `\` は Parser がエラーにする。続けて書いたつもりのすぐ次の行は、別の文として読まない。
 			val isContinued = hasBackslash && next?.number == line.number + 1
 			if (next == null || !isContinued && !next.text.startsWith(".") && !next.text.startsWith("?.")) return false
-		} else if (next == null || next.startsStatement || outermost.position in reader.unclosedBrackets) {
+		} else if (next == null || next.startsStatement && !isComponent(next) || outermost.position in reader.unclosedBrackets) {
 			reader.unclosedBrackets += openBrackets.map { it.position }
 			reportUnclosed(outermost)
 			return false
@@ -224,6 +227,10 @@ internal class Lexer(
 		index = line.indent.length
 		return true
 	}
+
+	/** [next] が、`data(` のすぐ中に書かれた定義フィールドの行か。 */
+	private fun isComponent(next: SourceLine): Boolean =
+		isDataDefinition && openBrackets.size == 1 && (next.head == "val" || next.head == "var")
 
 	/** 行の [start] 文字目にある [token] が括弧なら、対応を調べる。対応しない括弧で閉じられていれば、文の終わりとして false を返す。 */
 	private fun checkBracket(token: Token, start: Int): Boolean {
