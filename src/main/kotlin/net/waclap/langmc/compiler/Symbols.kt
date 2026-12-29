@@ -27,6 +27,10 @@ internal class ClassSymbol(
 	val packageName: String
 		get() = name.substringBeforeLast('.', "")
 
+	/** パッケージを除いた名前。 */
+	val shortName: String
+		get() = name.substringAfterLast('.')
+
 	/** 親クラス。[resolveParents] が決める。書かれていないクラスと、インターフェースでは [OBJECT_CLASS]。[OBJECT_CLASS] とクラスの定義の無いファイルと、間違いがあって分からないときは null。 */
 	var parent: ClassSymbol? = null
 
@@ -62,11 +66,17 @@ internal class ClassSymbol(
 	/** コンストラクター。クラスの定義が無いか、間違いがあって呼び出し方が分からなければ null。 */
 	var constructor: Function? = null
 
-	/** クラスの中で定義されたフィールド。 */
+	/** クラスの中で定義されたフィールド。`static` 変数も含む。 */
 	var fields = emptyMap<String, FieldSymbol>()
+
+	/** クラスの中で定義された定数。 */
+	var constants = emptyMap<String, ConstantSymbol>()
 
 	/** インスタンスに値を保存する、このクラスのフィールド。ファイルの検査が終わると決まる。 */
 	var storedFields = emptyList<FieldSymbol>()
+
+	/** クラスに値を保存する、このクラスの `static` 変数。ファイルの検査が終わると決まる。 */
+	var staticFields = emptyList<FieldSymbol>()
 
 	/** 親クラスのものも含む、インスタンスに値を保存するフィールドの数。[indexFields] が決める。 */
 	private var instanceFieldCount = 0
@@ -80,6 +90,25 @@ internal class ClassSymbol(
 	/** 継承したものも含むフィールド [name]。ほかのファイルからは使えないものも返す。無ければ null。 */
 	fun findField(name: String): FieldSymbol? = lineage.firstNotNullOfOrNull { it.fields[name] }
 
+	/**
+	 * 名前だけか、クラス名を付けて書いた [name] が表すかもしれない、フィールドと定数。2 つ以上あれば、どれを表すか決められない。
+	 *
+	 * 継承したものも含む。当てはまるものが無ければ、継承できない `private` のものを返す。
+	 */
+	fun findMembers(name: String): List<MemberSymbol> {
+		fun find(symbol: ClassSymbol) = symbol.constants[name] ?: symbol.fields[name]
+		fun findVisible(symbol: ClassSymbol) = find(symbol)?.takeIf { symbol === this || it.access != Access.PRIVATE }
+
+		val nearest = superclasses.firstNotNullOfOrNull(::findVisible)
+		if (nearest?.owner === this) return listOf(nearest)
+		// 親クラスが実装しているインターフェースのものより、その親クラスのものを優先する。
+		val hidden = nearest?.owner?.allInterfaces?.toSet().orEmpty()
+		val (constants, properties) = allInterfaces.filter { it !in hidden }.mapNotNull(::findVisible).partition { it is ConstantSymbol }
+		// 同じ名前のプロパティは、1 つの `get` で実装する。
+		val members = listOfNotNull(nearest ?: properties.firstOrNull()) + constants
+		return members.ifEmpty { listOfNotNull(lineage.firstNotNullOfOrNull(::find)) }
+	}
+
 	/** 継承したものも含む関数 [name] が定義されたクラス。ほかのファイルからは使えないものも返す。無ければ null。 */
 	fun findFunctionOwner(name: String): ClassSymbol? = if (name in functions) this else findParentFunctionOwner(name)
 
@@ -90,35 +119,72 @@ internal class ClassSymbol(
 		return owners.find { it.functions[name]?.access != Access.PRIVATE } ?: owners.firstOrNull()
 	}
 
-	/** [storedFields] の番号を、親クラスのフィールドに続けて決める。親クラスから順に呼び出す。 */
+	/** [storedFields] の番号を、親クラスのフィールドに続けて決め、[staticFields] の番号を 0 から決める。親クラスから順に呼び出す。 */
 	fun indexFields() {
+		staticFields.forEachIndexed { index, field -> field.index = index }
 		val start = parent?.instanceFieldCount ?: 0
 		storedFields.forEachIndexed { index, field -> field.index = start + index }
 		instanceFieldCount = start + storedFields.size
 	}
 }
 
+/** クラスの中で、名前を共有するフィールドと定数。 */
+internal sealed interface MemberSymbol {
+	val owner: ClassSymbol
+	val name: String
+	val access: Access
+}
+
+/** 定数 [constant] の値が、まだ決まっていない。 */
+internal class UnevaluatedConstantException(val constant: ConstantSymbol) : Exception(null, null, false, false)
+
+/**
+ * クラスの定数か、[evaluateConstants] の中で使うトップレベルの定数。
+ *
+ * @property line 宣言した行。
+ */
+internal class ConstantSymbol(
+	override val owner: ClassSymbol,
+	override val name: String,
+	override val access: Access,
+	val line: Int,
+) : MemberSymbol {
+	/** [value] が決まっているか。 */
+	var isEvaluated = false
+		private set
+
+	/** 値。間違いがあって決められなければ null。[evaluateConstants] が決めるまでは、読み取ると [UnevaluatedConstantException] を投げる。 */
+	var value: CheckedExpression.Constant? = null
+		get() = if (isEvaluated) field else throw UnevaluatedConstantException(this)
+		set(value) {
+			field = value
+			isEvaluated = true
+		}
+}
+
 /** 型を省略したフィールド [field] の型が、まだ決まっていない。 */
 internal class UnknownFieldTypeException(val field: FieldSymbol) : Exception(null, null, false, false)
 
 /**
- * クラスのフィールド。
+ * クラスのフィールドか、`static` 変数。
  *
  * @param getterKind 処理の書かれた `get` の種類。無ければ null。
  * @param setterKind 処理の書かれた `set` の種類。無ければ null。
  * @param setterParameter `set` の引数の名前。
  * @property setterAccess 書き込める範囲。
+ * @property isStatic インスタンスではなく、クラスに 1 つだけあるか。
  */
 internal class FieldSymbol(
-	val owner: ClassSymbol,
-	val name: String,
-	val access: Access,
+	override val owner: ClassSymbol,
+	override val name: String,
+	override val access: Access,
 	val setterAccess: Access,
 	val isReadOnly: Boolean,
+	val isStatic: Boolean = false,
 	getterKind: FunctionKind? = null,
 	setterKind: FunctionKind? = null,
 	setterParameter: String? = null,
-) {
+) : MemberSymbol {
 	/** ソースに書かれた型か、初期値から決めた型。まだ決まっていなければ null。 */
 	var knownType: Type? = null
 
@@ -134,15 +200,19 @@ internal class FieldSymbol(
 		setterKind?.let { Function(owner, "set::$name", listOf(FunctionParameter(setterParameter.orEmpty(), type)), emptyList(), it) }
 	}
 
-	/** 値をオブジェクトに保存するか。[Checker] が `get` と `set` の中で `field` を見つけると、true に変える。 */
+	/** 値をオブジェクトかクラスに保存するか。[Checker] が `get` と `set` の中で `field` を見つけると、true に変える。 */
 	var isStored = false
 
-	/** オブジェクトの中での番号。値を保存しないか、[ClassSymbol.indexFields] で決めていなければ null。 */
+	/** オブジェクトの中か、`static` 変数ではクラスの中での番号。値を保存しないか、[ClassSymbol.indexFields] で決めていなければ null。 */
 	var index: Int? = null
 }
 
-/** 関数の種類。呼び出しに使う VM の命令が決まる。[STATIC] のほかは、インスタンスに対して呼び出す。 */
-internal enum class FunctionKind { STATIC, VIRTUAL, PRIVATE, CONSTRUCTOR }
+/**
+ * 関数の種類。呼び出しに使う VM の命令が決まる。[STATIC] と [INITIALIZER] のほかは、インスタンスに対して呼び出す。
+ *
+ * [INITIALIZER] は、`static` 変数に初期値を入れる関数。クラスが最初に使われるときに VM が実行するので、呼び出す式は無い。
+ */
+internal enum class FunctionKind { STATIC, VIRTUAL, PRIVATE, CONSTRUCTOR, INITIALIZER }
 
 /**
  * 呼び出せる関数。
@@ -174,7 +244,7 @@ internal class Function(
 	val nativeKey: String
 		get() = "${owner.name}.$signature"
 
-	/** エラーに表示する名前。`get` と `set` では、フィールドの名前。 */
+	/** エラーに表示する名前。`get` と `set` では、フィールドの名前。[FunctionKind.INITIALIZER] では、`static`。 */
 	val sourceName: String
 		get() = name.substringAfter("::")
 
@@ -186,12 +256,13 @@ internal class Function(
 			return "$sourceName($parameters)$returnType"
 		}
 
-	/** 引数と戻り値の型が、[original] を上書きできるものか。戻り値の型は、子クラスにもできる。間違いのある型は調べない。 */
+	/** 引数と戻り値の型が、[original] を上書きできるものか。戻り値の型は、`static` でなければ、子クラスにもできる。間違いのある型は調べない。 */
 	infix fun matches(original: Function): Boolean {
+		val canNarrow = kind != FunctionKind.STATIC
 		fun isSame(type: Type?, other: Type?) = type == other || type == Type.UNKNOWN || other == Type.UNKNOWN
 		return parameters.size == original.parameters.size && returnTypes.size == original.returnTypes.size &&
 			parameters.zip(original.parameters).all { (parameter, other) -> isSame(parameter.type, other.type) } &&
-			returnTypes.zip(original.returnTypes).all { (type, other) -> isSame(type, other) || type is Type.Reference && type widensTo other }
+			returnTypes.zip(original.returnTypes).all { (type, other) -> isSame(type, other) || canNarrow && type is Type.Reference && type widensTo other }
 	}
 }
 

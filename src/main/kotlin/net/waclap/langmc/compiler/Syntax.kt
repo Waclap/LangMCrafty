@@ -46,7 +46,7 @@ internal class ClassDeclaration(
 internal class ParentReference(val line: Int, val name: String, val isExtended: Boolean)
 
 /**
- * フィールドの宣言。[type] と [value] は、省略されていれば null。
+ * フィールドか、クラスの中の定数の宣言。[type] と [value] は、省略されていれば null。
  *
  * [isValid] が false なら、間違いがあって読み取れなかった宣言で、[name] を使う場所でエラーを追加しないために残す。
  */

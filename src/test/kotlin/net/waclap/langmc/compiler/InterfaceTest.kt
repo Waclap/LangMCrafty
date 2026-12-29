@@ -255,7 +255,6 @@ class InterfaceTest : ClassTestKit() {
 			error(7, ErrorKind.MISPLACED_MODIFIER, "protected", "val"),
 			error(9, ErrorKind.MISPLACED_MODIFIER, "override", "val"),
 		)
-		assertErrors("interface:\n    fun static f()\n    const X = 1", error(2, ErrorKind.UNSUPPORTED_SYNTAX, "static"), error(3, ErrorKind.UNSUPPORTED_LINE, "const"))
 		assertErrors("interface:\n    pass\nclass:\n    pass", error(3, ErrorKind.MULTIPLE_CLASSES))
 		assertErrors("interface:", error(1, ErrorKind.EMPTY_BLOCK))
 		assertErrors("interface Name:\n    fun f()", error(1, ErrorKind.UNEXPECTED_TOKEN, "Name"))

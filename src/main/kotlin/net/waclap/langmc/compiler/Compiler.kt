@@ -169,9 +169,12 @@ enum class ErrorKind {
 	UNEXPECTED_BODY,
 	MISSING_BODY,
 	ABSTRACT_SUPER_CALL,
+	ABSTRACT_STATIC_CALL,
 	NATIVE_IN_SCRIPT,
 	MISSING_NATIVE,
 	INSTANCE_IN_STATIC,
+	MISSING_CLASS_NAME,
+	STATIC_THROUGH_INSTANCE,
 	INACCESSIBLE_CLASS,
 	INACCESSIBLE_MEMBER,
 	UNKNOWN_FIELD_TYPE,
@@ -192,6 +195,9 @@ enum class ErrorKind {
 	MISSING_CONSTANT_VALUE,
 	CONSTANT_ASSIGNMENT,
 	NOT_CONSTANT,
+	CIRCULAR_CONSTANT,
+	INVALID_CONSTANT_TYPE,
+	AMBIGUOUS_CONSTANT,
 	DIVISION_BY_ZERO,
 	NEGATIVE_EXPONENT,
 	CONSTANT_TEXT_TOO_LONG,
@@ -272,7 +278,9 @@ class Compiler internal constructor(
 		val declarations = parentsFirst.associateWith { scope ->
 			ClassChecker(scope, library.natives.keys.takeIf { scope.file.project == libraryProject }).check()
 		}
-		inferFieldTypes(declarations) { scope, declared -> Checker(FileScope(table, scope.script, scope.file), declared, host) }
+		val createChecker = { scope: FileScope, declared: Declarations -> Checker(scope, declared, host) }
+		evaluateConstants(declarations, createChecker)
+		inferFieldTypes(declarations, createChecker)
 		val implementationCheckers = declarations.mapValues { (scope, declared) -> ImplementationChecker(scope, declared) }
 		for (checker in implementationCheckers.values) checker.check()
 		val checkedFiles = scopes.map { check(it, declarations.getValue(it)) }
@@ -286,7 +294,7 @@ class Compiler internal constructor(
 		val running = parentsFirst.map { files.getValue(it.file) }.filter { it.project !in causes }
 		val classes = running.map { file ->
 			val symbol = file.symbol
-			vm.createClass(symbol.name, symbol.parent?.let { vm.findClass(it.name) }, fieldSize = symbol.storedFields.size)
+			vm.createClass(symbol.name, symbol.parent?.let { vm.findClass(it.name) }, symbol.staticFields.size, symbol.storedFields.size)
 		}
 		for ((file, scriptClass) in running.zip(classes)) {
 			val scope = scopeOf.getValue(file.symbol)
@@ -399,12 +407,21 @@ class Compiler internal constructor(
 	/** 実行を止めた [exception] の内容と、起きた行を返す。命令数の上限による例外は渡さない。 */
 	fun describe(exception: McvmRuntimeException): ScriptError {
 		val lines = lineTables[exception.originFunction]
+		// クラス名が無いのは、呼び出す関数の指定が正しくないときなど、例外のオブジェクトが無い場合だけ。
+		val kind = exception.exceptionClassName?.removePrefix(BUILTIN_PACKAGE) ?: "McvmRuntimeException"
+		val message = if (exception.exception == null) exception.message else exception.exceptionMessage
 		return ScriptError(
-			// クラス名が無いのは、呼び出す関数の指定が正しくないときなど、例外のオブジェクトが無い場合だけ。
-			exception.exceptionClassName?.removePrefix("mcvm.lang.") ?: "McvmRuntimeException",
-			if (exception.exception == null) exception.message else exception.exceptionMessage,
+			kind,
+			// 原因の例外のクラス名が、メッセージに含まれる。原因も初期化の失敗なら、さらにその原因が続く。
+			if (kind == "ClassInitializationException") message?.replace("$INITIALIZATION_FAILED$BUILTIN_PACKAGE", INITIALIZATION_FAILED) else message,
 			lines?.path,
 			lines?.lineAt(exception.originPc),
 		)
 	}
 }
+
+/** VM の組み込みの例外のパッケージ。 */
+private const val BUILTIN_PACKAGE = "mcvm.lang."
+
+/** VM の `ClassInitializationException` のメッセージの、クラス名と、原因の例外のクラス名の間の部分。 */
+private const val INITIALIZATION_FAILED = " initialization failed: "

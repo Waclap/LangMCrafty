@@ -8,6 +8,64 @@ import kotlin.math.pow
 /** `const` の値を決められない間違い。[line] は、原因になった式の行。 */
 internal class ConstantException(val line: Int, val kind: ErrorKind, vararg val args: String) : Exception()
 
+/**
+ * すべてのファイルのクラス定数の値を決める。決められなければ、宣言した行で報告して null にする。
+ *
+ * [files] は、すべてのファイルと、その宣言。フィールドの型を決めるときに定数の値を使うので、[inferFieldTypes] より前に使う。
+ */
+internal fun evaluateConstants(files: Map<FileScope, Declarations>, createChecker: (FileScope, Declarations) -> Checker) {
+	val evaluations = mutableMapOf<ConstantSymbol, () -> CheckedExpression.Constant?>()
+	val classConstants = files.flatMap { (scope, declarations) ->
+		val topLevel = declareTopLevelConstants(scope, evaluations) { createChecker(scope.copy(), declarations) }
+		val checker = createChecker(scope, declarations)
+		for ((declaration, symbol) in declarations.constants) {
+			val value = declaration.value ?: continue
+			evaluations[symbol] = { checker.evaluateClassConstant(symbol, declaration.type, value, topLevel) }
+		}
+		declarations.constants.map { it.symbol to scope }
+	}.toMap()
+	resolveInOrder(
+		classConstants.keys,
+		resolve = { symbol ->
+			try {
+				if (!symbol.isEvaluated) symbol.value = evaluations.getValue(symbol)()
+				null
+			} catch (e: UnevaluatedConstantException) {
+				e.constant
+			}
+		},
+		breakCircle = { circular ->
+			for (symbol in circular) {
+				symbol.value = null
+				classConstants[symbol]?.report(symbol.line, ErrorKind.CIRCULAR_CONSTANT, symbol.name)
+			}
+		},
+	)
+}
+
+/**
+ * [scope] のファイルの、クラス定数から使えるトップレベルの定数。計算する方法を [evaluations] に加える。
+ *
+ * 間違いはトップレベルのコードの検査で報告するので、[createChecker] には、間違いを報告しない [Checker] を作らせる。
+ */
+private fun declareTopLevelConstants(
+	scope: FileScope,
+	evaluations: MutableMap<ConstantSymbol, () -> CheckedExpression.Constant?>,
+	createChecker: () -> Checker,
+): Map<String, ConstantSymbol> {
+	val checker by lazy(createChecker)
+	val constants = mutableMapOf<String, ConstantSymbol>()
+	for (statement in scope.script.script.statements) {
+		if (statement !is Statement.Declare || statement.kind != DeclarationKind.CONST) continue
+		val value = statement.value ?: continue
+		val symbol = ConstantSymbol(scope.file, statement.name, Access.PRIVATE, statement.line)
+		// 重複した名前は、どの宣言のつもりか分からない。
+		if (constants.put(symbol.name, symbol) != null) symbol.value = null
+		evaluations[symbol] = { checker.evaluateTopLevelConstant(symbol, statement.type, value, constants) }
+	}
+	return constants
+}
+
 /** 1 つのファイルの定数を計算する。 */
 internal class ConstantEvaluator {
 	/** [join] で作った文字列の、長さの合計。 */
@@ -22,6 +80,17 @@ internal class ConstantEvaluator {
 		// `false && x` のように計算しない部分も調べる。
 		findNonConstant(expression)?.let { throw ConstantException(it.line, ErrorKind.NOT_CONSTANT) }
 		return evaluateExpression(expression)
+	}
+
+	/** [block] を実行する。まだ決まっていない定数の値が必要で中断したら、後でやり直せるように、[join] の長さの合計を元に戻す。 */
+	fun <T> evaluateOrRestore(block: () -> T): T {
+		val previousLength = textLength
+		return try {
+			block()
+		} catch (e: UnevaluatedConstantException) {
+			textLength = previousLength
+			throw e
+		}
 	}
 
 	/**

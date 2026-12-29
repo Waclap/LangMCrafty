@@ -288,10 +288,10 @@ internal class StatementParser(
 		return parents
 	}
 
-	/** フィールドの宣言を、[line] の行頭の語の次から行の終わりまで読む。修飾子は [modifiers] に入る。 */
+	/** フィールドか定数の宣言を、[line] の行頭の語の次から行の終わりまで読む。修飾子は [modifiers] に入る。 */
 	fun parseField(line: SourceLine): Statement.Declare {
 		val kind = DeclarationKind.of(line.head) ?: error("${line.head} is not a field")
-		parseModifiers(UNSUPPORTED_FIELD_MODIFIERS) { it is Token.Name }
+		parseModifiers(unsupported = emptySet()) { it is Token.Name }
 		return parseSingleDeclare(line.number, kind).also { expectEnd() }
 	}
 
@@ -1030,11 +1030,7 @@ internal class StatementParser(
 			setOf(Modifier.OPERATOR, Modifier.INFIX, Modifier.SOURCE, Modifier.LITERAL)
 
 		/** クラスの `fun` に書ける修飾子のうち、まだ対応していないもの。 */
-		val UNSUPPORTED_METHOD_MODIFIERS =
-			UNSUPPORTED_FUNCTION_MODIFIERS - Modifier.OPERATOR + Modifier.STATIC
-
-		/** フィールドに書ける修飾子のうち、まだ対応していないもの。 */
-		val UNSUPPORTED_FIELD_MODIFIERS = setOf(Modifier.STATIC)
+		val UNSUPPORTED_METHOD_MODIFIERS = UNSUPPORTED_FUNCTION_MODIFIERS - Modifier.OPERATOR
 
 		/** クラスへキャストする値を始める記号。ほかの記号は、括弧で囲んだ変数の後にも続くことがある。 */
 		val CAST_VALUE_START = setOf("(", "~", "!", "#")

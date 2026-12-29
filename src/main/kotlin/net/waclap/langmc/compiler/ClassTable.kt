@@ -54,6 +54,9 @@ internal class ClassTable(projects: List<SourceProject>) {
 
 	/** [packageName] に、クラスが 1 つ以上あるか。 */
 	fun hasPackage(packageName: String): Boolean = packageName in packages
+
+	/** [name] が、パッケージの名前か、その先頭の部分か。 */
+	fun isPackageName(name: String): Boolean = packages.any { it == name || it.startsWith("$name.") }
 }
 
 /** [line] の行で、クラス [symbol] を使っていること。`import` も含む。 */
@@ -67,6 +70,9 @@ internal class ClassUse(val line: Int, val symbol: ClassSymbol)
 internal class FileScope(private val table: ClassTable, val script: ParsedScript, val file: ClassSymbol) {
 	val errors = mutableListOf<CompileError>()
 	val uses = mutableListOf<ClassUse>()
+
+	/** このファイルのすべての定数を計算する。 */
+	val constantEvaluator = ConstantEvaluator()
 
 	/** 名前を指定した `import` のクラス名。間違いがあって、どのクラスか分からないものは null。 */
 	private val namedImports = mutableMapOf<String, ClassSymbol?>()
@@ -116,6 +122,9 @@ internal class FileScope(private val table: ClassTable, val script: ParsedScript
 	/** [name] が、クラス名として見えるか。間違いのある `import` の名前と、1 つに決まらない名前も含む。報告も記録もしない。 */
 	fun isClassName(name: String): Boolean = name in namedImports || findCandidates(name).isNotEmpty()
 
+	/** [name] が、パッケージの名前か、その先頭の部分か。 */
+	fun isPackageName(name: String): Boolean = table.isPackageName(name)
+
 	/** 短い名前か、パッケージから書いた [name] のクラスを、[line] の行で使う。間違いがあれば、報告済みの場合を除いて報告し、null を返す。 */
 	fun resolve(line: Int, name: String): ClassSymbol? {
 		if (name in namedImports) return namedImports[name]?.let { use(line, it) }
@@ -155,6 +164,9 @@ internal class FileScope(private val table: ClassTable, val script: ParsedScript
 		uses += ClassUse(line, symbol)
 		return symbol
 	}
+
+	/** 見つかった間違いを捨てたいときに使う、同じファイルの新しい [FileScope]。 */
+	fun copy() = FileScope(table, script, file)
 
 	/** すべてのクラスの親になるクラス。標準クラスに無ければ null。 */
 	val objectClass: ClassSymbol?

@@ -17,13 +17,18 @@ abstract class ClassTestKit {
 
 	/** 1 つのプロジェクトの [files] をコンパイルし、最初のファイルか `User` という名前のファイルを実行して、実行したコマンドを返す。 */
 	protected fun run(vararg files: Pair<String, String>): List<String> {
-		val kit = ScriptTestKit()
-		assertEquals(emptyList(), kit.compile(kit.project("lmc/p", *files.trimmed())).values.single(), files.first().second.take(1000))
-		kit.vm.confirm()
+		val kit = load(*files)
 		val names = files.map { it.first }
 		kit.vm.invokeStatic(names.find { it.substringAfterLast('.') == "User" } ?: names.first(), "main()I")
 		assertEquals(1, kit.vm.popInt())
 		return kit.commands
+	}
+
+	/** 1 つのプロジェクトの [files] を [kit] でコンパイルし、実行できる状態にする。 */
+	protected fun load(vararg files: Pair<String, String>, kit: ScriptTestKit = ScriptTestKit()): ScriptTestKit {
+		assertEquals(emptyList(), kit.compile(kit.project("lmc/p", *files.trimmed())).values.single(), files.first().second.take(1000))
+		kit.vm.confirm()
+		return kit
 	}
 
 	/** [files] の順番を入れ替えても、[run] で [expected] のコマンドを実行することを確かめる。 */

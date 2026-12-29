@@ -185,18 +185,10 @@ class ClassTest : ClassTestKit() {
 	}
 
 	@Test
-	fun `まだ対応していないクラスの構文を、使った場所にエラーを追加せずに報告する`() {
-		val lines = mapOf(
-			"const x = 1" to error(2, ErrorKind.UNSUPPORTED_LINE, "const"),
-			"val static x: int = 1" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "static"),
-			"fun static x() -> int:\n        return 1" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "static"),
-			"fun operator x():\n        § 1 2" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "operator"),
-		)
-		for ((line, expected) in lines) {
-			val use = if (line.startsWith("fun")) "x()" else "x"
-			assertErrors("class:\n    $line\n    fun f():\n        § $use\n§ new Test().$use\n§ Test.$use", expected)
-		}
-	}
+	fun `まだ対応していないクラスの構文を、使った場所にエラーを追加せずに報告する`() = assertErrors(
+		"class:\n    fun operator x():\n        § 1 2\n    fun f():\n        § x()\n§ new Test().x()\n§ Test.x()",
+		error(2, ErrorKind.UNSUPPORTED_SYNTAX, "operator"),
+	)
 
 	@Test
 	fun `クラスの中の間違いを、クラスの外の間違いと一緒に報告する`() = assertErrors(

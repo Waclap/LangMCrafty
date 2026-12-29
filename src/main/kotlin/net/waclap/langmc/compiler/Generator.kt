@@ -65,13 +65,12 @@ internal fun findTooLarge(config: McvmConfig, source: SourceFile, functions: Lis
 }
 
 private fun McvmClass.appendFunction(function: CheckedFunction, output: Output): FrameImage {
-	val image = createNormalFun(
-		function.function.signature,
-		varSize = function.locals.variableCount,
-		longHolderSize = function.locals.longCount,
-		stringHolderSize = function.locals.stringCount,
-		objectHolderSize = function.locals.objectCount,
-	)
+	val locals = function.locals
+	val image = if (function.function.kind == FunctionKind.INITIALIZER) {
+		createClassInitializer(locals.variableCount, locals.longCount, locals.stringCount, locals.objectCount)
+	} else {
+		createNormalFun(function.function.signature, locals.variableCount, locals.longCount, locals.stringCount, locals.objectCount)
+	}
 	return image.apply {
 		output.lines.mark(codeSize, function.line)
 		// 後の引数ほど、スタックの上にある。
@@ -407,21 +406,21 @@ private fun FrameImage.appendAssignField(assign: CheckedExpression.AssignField, 
 		stack.push(listOf(type, type))
 		stack.hold(type)
 	}
-	val index = assign.field.index
-	if (index == null) {
+	val receiver = assign.receiver
+	if (assign.field.index == null) {
 		// 保存しない値は、読み取られることが無い。
 		appendDrop(type)
 	} else {
-		stack.holding(type) { appendExpression(assign.receiver, output) }
-		append(
+		if (receiver != null) stack.holding(type) { appendExpression(receiver, output) }
+		appendForField(
+			assign.field,
 			when (type.stackType) {
-				StackType.LONG -> I.OSET_L
-				StackType.STRING -> I.OSET_T
-				StackType.OBJECT -> I.OSET_O
-				else -> I.OSET_I
+				StackType.LONG -> if (receiver == null) I.MSET_L else I.OSET_L
+				StackType.STRING -> if (receiver == null) I.MSET_T else I.OSET_T
+				StackType.OBJECT -> if (receiver == null) I.MSET_O else I.OSET_O
+				else -> if (receiver == null) I.MSET_I else I.OSET_I
 			},
 		)
-		appendIndex(index)
 	}
 	if (isValueUsed) stack.release(type)
 }
@@ -517,16 +516,17 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 			}
 		}
 		is CheckedExpression.Field -> {
-			appendExpression(expression.receiver, output)
-			append(
+			val receiver = expression.receiver
+			if (receiver != null) appendExpression(receiver, output)
+			appendForField(
+				expression.field,
 				when (expression.type.stackType) {
-					StackType.LONG -> I.OGET_L
-					StackType.STRING -> I.OGET_T
-					StackType.OBJECT -> I.OGET_O
-					else -> I.OGET_I
+					StackType.LONG -> if (receiver == null) I.MGET_L else I.OGET_L
+					StackType.STRING -> if (receiver == null) I.MGET_T else I.OGET_T
+					StackType.OBJECT -> if (receiver == null) I.MGET_O else I.OGET_O
+					else -> if (receiver == null) I.MGET_I else I.OGET_I
 				},
 			)
-			appendIndex(expression.field.index ?: error("${expression.field.name} is not stored"))
 			if (expression.type is Type.Reference && !expression.type.isNullable) appendCall(RUNTIME_CLASS, REQUIRE_ASSIGNED)
 		}
 		is CheckedExpression.AssignField -> appendAssignField(expression, output, isValueUsed = true)
@@ -867,6 +867,13 @@ private fun FrameImage.appendDrop(type: Type) {
 private fun FrameImage.appendForClass(instruction: Int, type: Type.Reference) {
 	append(instruction)
 	appendIndex(addClassPool("^${type.symbol.name}"))
+}
+
+/** [field] に保存されている値を対象にする [instruction] を出力する。`static` 変数では、宣言したクラスも指定する。 */
+private fun FrameImage.appendForField(field: FieldSymbol, instruction: Int) {
+	append(instruction)
+	if (field.isStatic) appendIndex(addClassPool("^${field.owner.name}"))
+	appendIndex(field.index ?: error("${field.name} is not stored"))
 }
 
 /** [className] のクラスの関数を呼ぶ。 */

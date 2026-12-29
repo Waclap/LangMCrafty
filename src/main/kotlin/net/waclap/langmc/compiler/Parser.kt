@@ -222,7 +222,7 @@ internal class Parser(private val source: SourceFile) {
 		functions = topLevelFunctions
 	}
 
-	/** [owner] のクラスかインターフェースのブロックを読み、`L` の行のクラスを [parents]、フィールドを [fields]、コンストラクターを [constructors]、関数を [functions] に加える。 */
+	/** [owner] のクラスかインターフェースのブロックを読み、`L` の行のクラスを [parents]、フィールドと定数を [fields]、コンストラクターを [constructors]、関数を [functions] に加える。 */
 	private fun parseMembers(
 		owner: SourceLine,
 		isInterface: Boolean,
@@ -240,12 +240,7 @@ internal class Parser(private val source: SourceFile) {
 				"fun" -> functions += parseFunction(line, isTopLevel = true, isMember = true, isInterface)
 				"pass" -> parseLine(line)
 				"L" -> parents += parseParents(line)
-				"const" -> {
-					// 定数を使う場所に、エラーを追加しない。
-					fields += unreadableFields(line, StatementParser(createLexer(line).tokenize(), depth))
-					report(line.number, ErrorKind.UNSUPPORTED_LINE, line.head)
-					skipBlock(line)
-				}
+				"const" -> fields += parseConstant(line)
 				else -> {
 					if (!isContinued) report(line.number, ErrorKind.INVALID_CLASS_LINE)
 					skipStatement(line)
@@ -260,7 +255,7 @@ internal class Parser(private val source: SourceFile) {
 		return parseHeader(line, lexer, StatementParser(lexer.tokenize(), depth)) { parseParents() } ?: listOf(null)
 	}
 
-	/** フィールドの宣言と、その `get` と `set` を読む。間違いがあれば、名前かもしれない語のすべてを、読み取れなかった宣言として返す。 */
+	/** フィールドか定数の宣言と、その `get` と `set` を読む。間違いがあれば、名前かもしれない語のすべてを、読み取れなかった宣言として返す。 */
 	private fun parseField(line: SourceLine): List<FieldDeclaration> {
 		val lexer = createLexer(line)
 		val parser = createParser(line, lexer.tokenize())
@@ -285,6 +280,11 @@ internal class Parser(private val source: SourceFile) {
 		if (invalidLine == null) return@map field
 		report(invalidLine, ErrorKind.INVALID_CLASS_LINE)
 		unreadableField(line, field.name)
+	}
+
+	/** クラスの中の定数の宣言を読む。`get` か `set` が書かれていれば報告する。 */
+	private fun parseConstant(line: SourceLine): List<FieldDeclaration> = parseField(line).onEach { constant ->
+		constant.accessors.firstOrNull()?.let { report(it.line, ErrorKind.INVALID_CLASS_LINE) }
 	}
 
 	private fun unreadableFields(line: SourceLine, parser: StatementParser): List<FieldDeclaration> =

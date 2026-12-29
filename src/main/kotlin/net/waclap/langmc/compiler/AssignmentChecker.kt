@@ -224,11 +224,15 @@ internal class AssignmentChecker(
 				val variable = expression.variable
 				assign(expression.line, variable.index, variable.isReadOnly) { names.getValue(variable) }
 			}
-			is CheckedExpression.Field -> if (isSelf(expression.receiver)) checkFieldUse(expression) else checkExpression(expression.receiver)
+			is CheckedExpression.Field -> {
+				val receiver = expression.receiver
+				if (isSelf(receiver)) checkFieldUse(expression) else if (receiver != null) checkExpression(receiver)
+			}
 			is CheckedExpression.AssignField -> {
 				val field = expression.field
-				val isOwnField = isSelf(expression.receiver)
-				if (!isOwnField) checkExpression(expression.receiver)
+				val receiver = expression.receiver
+				val isOwnField = isSelf(receiver)
+				if (!isOwnField && receiver != null) checkExpression(receiver)
 				checkExpression(expression.value)
 				if (isOwnField) assignField(expression.line, field)
 			}
@@ -288,7 +292,7 @@ internal class AssignmentChecker(
 	}
 
 	/** 調べているコンストラクターの `this` か。 */
-	private fun isSelf(expression: CheckedExpression): Boolean =
+	private fun isSelf(expression: CheckedExpression?): Boolean =
 		expression is CheckedExpression.Variable && expression.variable === fields?.self
 
 	private fun isUnassigned(field: FieldSymbol): Boolean {

@@ -13,6 +13,12 @@ internal class Checker(
 ) {
 	private val externalCommands = scope.script.source.externalCommands
 
+	/** クラスの定義に書かれた関数。 */
+	private val methods = scope.script.script.classDeclaration?.functions.orEmpty().toSet()
+
+	/** クラスの定義の中を調べているか。 */
+	private var isInClass = false
+
 	/** 調べている関数。トップレベルのコードでは null。 */
 	private var function: Function? = null
 
@@ -30,9 +36,7 @@ internal class Checker(
 
 	private var locals = Locals()
 
-	private val constantEvaluator = ConstantEvaluator()
-
-	/** コマンド行と修飾に埋め込んだ定数の式を計算する。間違いを報告しないので、[constantEvaluator] とは分ける。 */
+	/** コマンド行と修飾に埋め込んだ定数の式を計算する。間違いを報告しないので、[FileScope.constantEvaluator] とは分ける。 */
 	private val commandEvaluator = ConstantEvaluator()
 
 	/** 関数の中から使えない、トップレベルの変数。トップレベルのコードを調べ終わるまでは空。 */
@@ -40,6 +44,12 @@ internal class Checker(
 
 	/** トップレベルの定数。トップレベルのコードを調べ終わるまでは空。 */
 	private var topLevelConstants = emptyMap<String, CheckedExpression.Constant>()
+
+	/** 定数の値を決めるときに使える、トップレベルの定数。ほかの処理では空で、[topLevelConstants] を使う。 */
+	private var unevaluatedConstants = emptyMap<String, ConstantSymbol>()
+
+	/** [unevaluatedConstants] のうち、使えるものが宣言されている行。 */
+	private var usableConstantLines = 1..Int.MAX_VALUE
 
 	/** 今の行で使える変数。 */
 	private var variables = mutableMapOf<String, LocalVariable>()
@@ -69,25 +79,115 @@ internal class Checker(
 		// トップレベルの定数は、宣言の位置によらず、すべての関数で使える。
 		topLevelVariables = variables
 		topLevelConstants = constants
-		val functions = listOf(main) + createShortMains(function) + checkDefaults(script.parameters, function) +
+		val functions = listOf(main) + createShortMains(function) + checkDefaults(script.parameters, function, isInClass = false) +
 			declarations.functions.flatMap { (declaration, function) -> checkFunction(declaration, function) } +
 			declarations.fields.flatMap(::checkAccessors)
 		// `field` を使うかどうかで、値を保存するフィールドが決まる。
-		val storedFields = declarations.fields.map { it.symbol }.filter { it.isStored }
-		scope.file.storedFields = storedFields
-		return functions + declarations.constructors.flatMap { (declaration, function) -> checkConstructor(declaration, function) }
+		val (staticFields, storedFields) = declarations.fields.filter { it.symbol.isStored }.partition { it.symbol.isStatic }
+		scope.file.staticFields = staticFields.map { it.symbol }
+		scope.file.storedFields = storedFields.map { it.symbol }
+		return functions + listOfNotNull(checkInitializer(staticFields)) + declarations.constructors.flatMap { (declaration, function) -> checkConstructor(declaration, function) }
 	}
 
+	/** 値を保存する `static` 変数 [fields] に、初期値を書かれた順に入れる関数。[fields] が空なら null。 */
+	private fun checkInitializer(fields: List<DeclaredField>): CheckedFunction? {
+		val line = fields.firstOrNull()?.declaration?.line ?: return null
+		enter(FunctionKind.STATIC, isInClass = true)
+		val initializer = Function(scope.file, INITIALIZER_NAME, emptyList(), emptyList(), FunctionKind.INITIALIZER)
+		function = initializer
+		parameters = emptyList()
+		val values = fields.mapNotNull { (declaration, field) ->
+			val value = declaration.value
+			if (value == null) report(declaration.line, ErrorKind.MISSING_FIELD_VALUE, field.name)
+			value?.let { assignField(declaration.line, self = null, field, checkFieldValue(declaration, field, it)) }
+		}
+		return CheckedFunction(line, initializer, parameters, clearTexts(line, self = null, fields) + values, locals)
+	}
+
+	/** [field] の宣言に書かれた初期値 [value]。 */
+	private fun checkFieldValue(declaration: FieldDeclaration, field: FieldSymbol, value: Expression): CheckedExpression =
+		checkValue(value, field.type.takeIf { declaration.type != null })
+
+	/** [fields] のうち、値を保存する文字列のものに、空の文字列を入れる。VM での最初の値は null で、文字列としては使えない。 */
+	private fun clearTexts(line: Int, self: LocalVariable?, fields: List<DeclaredField>): List<CheckedStatement> =
+		fields.map { it.symbol }.filter { it.isStored && it.type == Type.STRING }
+			.map { assignField(line, self, it, CheckedExpression.Constant(line, Type.STRING, "")) }
+
 	/**
-	 * 型を省略したフィールドの初期値 [value] の型。間違いがあれば [Type.UNKNOWN]。
+	 * 型を省略したフィールドの初期値 [value] の型。間違いがあれば [Type.UNKNOWN]。[isStatic] は、`static` 変数の初期値なら true。
 	 *
 	 * ほかのフィールドの型が必要で、まだ決まっていなければ、[UnknownFieldTypeException] を投げる。
 	 * [check] より前に使い、間違いも報告することになるので、[check] とは違う [Checker] と [FileScope] を使う。
 	 */
-	fun inferType(value: Expression): Type {
+	fun inferType(value: Expression, isStatic: Boolean): Type {
 		if (topLevelConstants.isEmpty()) checkTopLevelConstants()
-		enter(FunctionKind.VIRTUAL, isInClass = true)
+		enter(if (isStatic) FunctionKind.STATIC else FunctionKind.VIRTUAL, isInClass = true)
 		return checkValue(value).type
+	}
+
+	/**
+	 * クラス定数 [constant] の値 [value] を計算する。間違いがあれば null。[type] は、書かれていなければ null。
+	 *
+	 * [topLevel] は、このファイルのトップレベルの定数。値の決まっていない定数が必要なら、[UnevaluatedConstantException] を投げる。
+	 * 間違いを報告した後に投げることもあるが、[Compiler] が同じエラーを 1 件にまとめる。
+	 */
+	fun evaluateClassConstant(
+		constant: ConstantSymbol,
+		type: TypeReference?,
+		value: Expression,
+		topLevel: Map<String, ConstantSymbol>,
+	): CheckedExpression.Constant? {
+		unevaluatedConstants = topLevel
+		topLevelVariables = declaredTopLevelVariables
+		return evaluateConstant(constant.line, type, value, isInClass = true)
+	}
+
+	/** [evaluateClassConstant] と同じように、トップレベルの定数 [constant] の値を計算する。[topLevel] のうち、[constant] より前に書かれたものだけを使える。 */
+	fun evaluateTopLevelConstant(
+		constant: ConstantSymbol,
+		type: TypeReference?,
+		value: Expression,
+		topLevel: Map<String, ConstantSymbol>,
+	): CheckedExpression.Constant? {
+		unevaluatedConstants = topLevel
+		usableConstantLines = 1..<constant.line
+		return evaluateConstant(constant.line, type, value, isInClass = false)
+	}
+
+	private fun evaluateConstant(line: Int, type: TypeReference?, value: Expression, isInClass: Boolean): CheckedExpression.Constant? {
+		enter(FunctionKind.STATIC, isInClass)
+		val declaredType = type?.let(scope::resolveType)
+		val checked = try {
+			scope.constantEvaluator.evaluateOrRestore { checkValue(value, declaredType) }
+		} catch (_: UnknownFieldTypeException) {
+			// フィールドは、定数の値には使えない。
+			invalid(line, ErrorKind.NOT_CONSTANT)
+		}
+		if (declaredType == Type.UNKNOWN) return null
+		val constantType = declaredType ?: checked.type
+		if (!constantType.isObject) return checkConstant(checked)
+		report(line, ErrorKind.INVALID_CONSTANT_TYPE, constantType.sourceName)
+		return null
+	}
+
+	/** [unevaluatedConstants] のうち、今の場所で使えるもの。 */
+	private fun findUnevaluatedConstant(name: String): ConstantSymbol? = unevaluatedConstants[name]?.takeIf { it.line in usableConstantLines }
+
+	/** トップレベルのコードで宣言された変数。クラス定数の値では使えないので、間違いのある宣言のほかは、型を調べない。 */
+	private val declaredTopLevelVariables: Map<String, LocalVariable> by lazy {
+		val script = scope.script.script
+		val locals = Locals()
+		val known = locals.add(Type.NONE, isReadOnly = true)
+		val unknown = locals.add(Type.UNKNOWN, isReadOnly = true)
+		val names = script.statements.flatMap { statement ->
+			when (statement) {
+				is Statement.Declare -> if (statement.kind == DeclarationKind.CONST) emptyList() else listOf(statement.name to known)
+				is Statement.Receive -> statement.names.filterNotNull().map { it to known }
+				is Statement.InvalidDeclare -> statement.names.map { it to unknown }
+				else -> emptyList()
+			}
+		}
+		script.parameters.associate { it.name to known } + names
 	}
 
 	/** トップレベルのコードのうち、定数の宣言だけを調べる。 */
@@ -108,18 +208,19 @@ internal class Checker(
 
 	/** [kind] の関数の中身を調べ始める。[isInClass] は、クラスの中に書かれていれば true。 */
 	private fun enter(kind: FunctionKind, isInClass: Boolean) {
+		this.isInClass = isInClass
 		locals = Locals()
 		flow = Flow()
 		variables = mutableMapOf()
 		constants = topLevelConstants.toMutableMap()
-		// クラスの中では、同じ名前のトップレベルの定数より、フィールドを優先する。
-		if (isInClass) constants.keys.removeIf { name -> scope.file.findField(name)?.let(::isInherited) == true }
+		// クラスの中では、同じ名前のトップレベルの定数より、クラスのメンバーを優先する。
+		if (isInClass) constants.keys.removeIf { name -> scope.file.findMembers(name).any(::isInherited) }
 		self = if (kind == FunctionKind.STATIC) null else locals.add(Type.Reference(scope.file), isReadOnly = true)
 		accessorField = null
 	}
 
-	/** [field] が、このファイルのクラスのフィールドか、継承して使えるフィールドか。 */
-	private fun isInherited(field: FieldSymbol) = field.owner == scope.file || field.access != Access.PRIVATE
+	/** [member] が、このファイルのクラスのメンバーか、継承して使えるメンバーか。 */
+	private fun isInherited(member: MemberSymbol) = member.owner == scope.file || member.access != Access.PRIVATE
 
 	/** [main] の引数を後ろから省略できる数ごとに、残りをデフォルト値にして [main] を呼ぶ、短い引数の `main` を作る。 */
 	private fun createShortMains(main: Function): List<CheckedFunction> {
@@ -139,8 +240,9 @@ internal class Checker(
 	/** [declaration] の関数 [checked] と、そのデフォルト値を計算する関数を調べる。 */
 	private fun checkFunction(declaration: FunctionDeclaration, checked: Function): List<CheckedFunction> {
 		val parameters = declaration.header.parameters
-		val defaults = checkDefaults(parameters, checked)
-		enter(checked.kind, isInClass = checked.kind != FunctionKind.STATIC)
+		val isMethod = declaration in methods
+		val defaults = checkDefaults(parameters, checked, isMethod)
+		enter(checked.kind, isMethod)
 		val body = declaration.body
 		if (body == null || checked.isAbstract || checked.isNative) {
 			addParameters(parameters, checked)
@@ -189,15 +291,14 @@ internal class Checker(
 	private fun checkConstructor(declaration: ConstructorDeclaration?, checked: Function): List<CheckedFunction> {
 		val line = declaration?.line ?: scope.script.script.classDeclaration?.line ?: 1
 		val declarations = declaration?.parameters.orEmpty()
-		val defaults = checkDefaults(declarations, checked)
+		val defaults = checkDefaults(declarations, checked, isInClass = true)
 		enter(checked.kind, isInClass = true)
 		val self = self ?: return defaults
 		function = checked
+		val instanceFields = this.declarations.fields.filterNot { it.symbol.isStatic }
 		// 初期値の中では、コンストラクターの引数を使えない。
-		val initializers = this.declarations.fields.mapNotNull { (declaration, field) ->
-			val expression = declaration.value ?: return@mapNotNull null
-			val value = checkValue(expression, field.type.takeIf { declaration.type != null })
-			assignField(declaration.line, self, field, value)
+		val initializers = instanceFields.mapNotNull { (declaration, field) ->
+			declaration.value?.let { assignField(declaration.line, self, field, checkFieldValue(declaration, field, it)) }
 		}
 		parameters = addParameters(declarations, checked)
 		val body = declaration?.body.orEmpty()
@@ -212,7 +313,7 @@ internal class Checker(
 		val statements = listOfNotNull(parentCall) + initializers + checkedBody
 
 		// 名前か型に間違いのあるフィールドは、代入されていても見つけられない。
-		val stored = this.declarations.fields.filter { (_, field) ->
+		val stored = instanceFields.filter { (_, field) ->
 			field.isStored && field.type != Type.UNKNOWN && scope.file.fields[field.name] == field
 		}
 		val required = stored.filter { it.declaration.value == null }.associate { it.symbol to (declaration?.line ?: it.declaration.line) }
@@ -221,11 +322,7 @@ internal class Checker(
 		assignmentChecker.checkBlock(statements)
 		if (declaration?.hasSyntaxError != true) assignmentChecker.checkMissingFields()
 
-		// VM のフィールドの最初の値は null で、文字列としては使えない。
-		val emptyTexts = this.declarations.fields.map { it.symbol }.filter { it.isStored && it.type == Type.STRING }.map { field ->
-			assignField(line, self, field, CheckedExpression.Constant(line, Type.STRING, ""))
-		}
-		return defaults + CheckedFunction(line, checked, listOf(self) + parameters, emptyTexts + statements, locals)
+		return defaults + CheckedFunction(line, checked, listOf(self) + parameters, clearTexts(line, self, instanceFields) + statements, locals)
 	}
 
 	/** [line] の行に書かれた、引数が [arguments] の `super(...)`。[OBJECT_CLASS] のコンストラクターには処理が無いので、呼び出さずに null を返す。 */
@@ -256,8 +353,9 @@ internal class Checker(
 		return null
 	}
 
-	private fun assignField(line: Int, self: LocalVariable, field: FieldSymbol, value: CheckedExpression) =
-		CheckedStatement.Evaluate(line, CheckedExpression.AssignField(line, CheckedExpression.Variable(line, self), field, value))
+	/** [self] は、`static` 変数では null。 */
+	private fun assignField(line: Int, self: LocalVariable?, field: FieldSymbol, value: CheckedExpression) =
+		CheckedStatement.Evaluate(line, CheckedExpression.AssignField(line, self?.let { CheckedExpression.Variable(line, it) }, field, value))
 
 	/** [declarations] に書かれた [function] の引数を、読み取り専用の変数として使えるようにする。 */
 	private fun addParameters(
@@ -273,12 +371,12 @@ internal class Checker(
 	}
 
 	/**
-	 * [declarations] に書かれた [function] のデフォルト値を、1 つずつ別の関数として調べる。
+	 * [declarations] に書かれた [function] のデフォルト値を、1 つずつ別の関数として調べる。[isInClass] は、クラスの中に書かれていれば true。
 	 *
 	 * 呼び出し元に式を展開すると、デフォルト値の中の呼び出しがさらにデフォルト値を使うときに、コードの量が際限なく増える。
 	 */
-	private fun checkDefaults(declarations: List<Parameter>, function: Function): List<CheckedFunction> {
-		enter(FunctionKind.STATIC, isInClass = function.kind != FunctionKind.STATIC)
+	private fun checkDefaults(declarations: List<Parameter>, function: Function, isInClass: Boolean): List<CheckedFunction> {
+		enter(FunctionKind.STATIC, isInClass)
 		unusableParameters = declarations.map { it.name }.toSet()
 		val defaults = declarations.zip(function.parameters).mapNotNull { (declaration, parameter) ->
 			val expression = declaration.default ?: return@mapNotNull null
@@ -568,7 +666,7 @@ internal class Checker(
 	/** 定数の値 [value] を計算する。計算できなければ null。 */
 	private fun checkConstant(value: CheckedExpression): CheckedExpression.Constant? {
 		val result = try {
-			constantEvaluator.evaluate(value)
+			scope.constantEvaluator.evaluate(value)
 		} catch (e: ConstantException) {
 			report(e.line, e.kind, *e.args)
 			null
@@ -600,17 +698,24 @@ internal class Checker(
 
 	/** ここで名前だけで書いた、見つからないメンバーが、間違いのある親クラスのものかもしれないか。 */
 	private val isUnknownInherited: Boolean
-		get() = self != null && scope.file.hasUnknownInheritance
+		get() = isInClass && scope.file.hasUnknownInheritance
 
 	/**
-	 * 名前だけで書いた [name] が表す、自分のクラスのフィールド。継承したものも含む。変数か定数があるか、フィールドが無ければ null。
+	 * 名前だけで書いた [name] が表すかもしれない、自分のクラスのフィールドと定数。変数かトップレベルの定数があるか、メンバーが無ければ空。
 	 *
-	 * [self] が null なら、使うことはできない。`get` と `set` の中の `field` は含まない。
+	 * [self] が null のときのフィールドのように、使えないものも返す。クラスの外では、同じ名前のトップレベルの変数を優先する。`get` と `set` の中の `field` は含まない。
 	 */
-	private fun findOwnField(name: String): FieldSymbol? {
-		val field = scope.file.findField(name)
-		val isHidden = name in variables || name in constants || name in unusableParameters || self == null && name in topLevelVariables
-		return field.takeUnless { isHidden }
+	private fun findOwnMembers(name: String): List<MemberSymbol> {
+		if (name in variables || name in constants || name in unusableParameters || !isInClass && name in topLevelVariables) return emptyList()
+		val members = scope.file.findMembers(name)
+		return if (findUnevaluatedConstant(name) == null) members else members.filter(::isInherited)
+	}
+
+	/** [name] が表すかもしれない [members] が 2 つ以上あれば、報告して true を返す。 */
+	private fun reportAmbiguous(line: Int, name: String, members: List<MemberSymbol>): Boolean {
+		if (members.size < 2) return false
+		report(line, ErrorKind.AMBIGUOUS_CONSTANT, name, members.joinToString { "${it.owner.name}.$name" })
+		return true
 	}
 
 	/** [name] が、`get` と `set` の中で、フィールドに保存されている値を表すか。 */
@@ -623,36 +728,50 @@ internal class Checker(
 	/** 名前だけで書いた変数、定数、フィールドの値。 */
 	private fun checkName(line: Int, name: String): CheckedExpression {
 		constants[name]?.let { return CheckedExpression.Constant(line, it.type, it.value) }
-		val field = findFieldByName(line, name)
-		return when {
-			field is Target.Field -> readField(line, field)
-			field != null -> CheckedExpression.Invalid(line)
-			else -> findVariable(line, name)?.let { CheckedExpression.Variable(line, it, flow.types[it] ?: it.type) } ?: CheckedExpression.Invalid(line)
-		}
+		findMemberByName(line, name)?.let { return readTarget(line, it) }
+		findUnevaluatedConstant(name)?.let { return readConstant(line, it) }
+		return findVariable(line, name)?.let { CheckedExpression.Variable(line, it, flow.types[it] ?: it.type) } ?: CheckedExpression.Invalid(line)
 	}
 
-	/** 名前だけで書いた [name] が表すフィールド。フィールドでなければ null。インスタンスの外なら、報告して [Target.Invalid] を返す。 */
-	private fun findFieldByName(line: Int, name: String): Target? {
+	/** 名前だけで書いた [name] が表す、フィールドか `static` 変数かクラス定数。どれでもなければ null。ここで使えなければ、報告して [Target.Invalid] を返す。 */
+	private fun findMemberByName(line: Int, name: String): Target? {
 		val isStoredValue = isStoredValue(name)
-		val field = (if (isStoredValue) accessorField else findOwnField(name)) ?: return null
-		if (isStoredValue) field.isStored = true
+		val members = if (isStoredValue) emptyList() else findOwnMembers(name)
+		if (reportAmbiguous(line, name, members)) return Target.Invalid
+		val member = (if (isStoredValue) accessorField else members.singleOrNull()) ?: return null
 		val self = self
-		if (self == null) {
-			reportInstanceUse(line, name)
+		if (member.isClassMember && !isInClass) {
+			if (checkAccess(line, member.owner, name, member.access)) reportMissingClassName(line, name)
 			return Target.Invalid
 		}
-		return Target.Field(CheckedExpression.Variable(line, self), field, isStoredValue)
+		when (member) {
+			is ConstantSymbol -> if (checkAccess(line, member.owner, name, member.access)) return Target.Constant(member)
+			is FieldSymbol -> {
+				if (isStoredValue) member.isStored = true
+				if (member.isStatic) return Target.Field(receiver = null, member, isStoredValue)
+				if (self != null) return Target.Field(CheckedExpression.Variable(line, self), member, isStoredValue)
+				// 間違いのある宣言は、クラス定数のつもりだったかもしれない。
+				if (member.knownType != Type.UNKNOWN) reportInstanceUse(line, name)
+			}
+		}
+		return Target.Invalid
 	}
+
+	private fun readConstant(line: Int, constant: ConstantSymbol): CheckedExpression =
+		constant.value?.let { CheckedExpression.Constant(line, it.type, it.value) } ?: CheckedExpression.Invalid(line)
 
 	/** 値 [receiver] の型の、[line] の行に書かれたフィールド [name]。使えなければ、報告済みの場合を除いて報告し、[Target.Invalid] を返す。 */
 	private fun findFieldOf(line: Int, receiver: CheckedExpression, name: String): Target {
 		val symbol = findMemberOwner(line, receiver) ?: return Target.Invalid
 		val field = symbol.findField(name)
-		if (field == null) {
+		if (field?.isStatic == false) return Target.Field(receiver, field, isStoredValue = false)
+		val member = field ?: symbol.findMembers(name).firstOrNull()
+		if (member == null) {
 			reportUnknownMember(line, symbol, name)
-			return Target.Invalid
+		} else if (checkAccess(line, member.owner, name, member.access)) {
+			reportStaticThroughInstance(line, member.owner, name)
 		}
-		return Target.Field(receiver, field, isStoredValue = false)
+		return Target.Invalid
 	}
 
 	/** [receiver] のメンバーを探すクラス。null かもしれない値か、クラスの値ではないものなら、報告済みの場合を除いて報告し、null を返す。 */
@@ -671,25 +790,26 @@ internal class Checker(
 		if (!symbol.hasUnknownMembers) report(line, ErrorKind.UNKNOWN_MEMBER, symbol.name, name)
 	}
 
-	/** このファイルから、[access] の付いた [owner] のメンバー [name] を使えることを確かめる。 */
-	private fun checkAccess(line: Int, owner: ClassSymbol, name: String, access: Access) {
-		if (access == Access.PUBLIC || owner == scope.file || access == Access.PROTECTED && scope.file isChildOf owner) return
+	/** このファイルから、[access] の付いた [owner] のメンバー [name] を使えることを確かめる。使えなければ、報告して false を返す。 */
+	private fun checkAccess(line: Int, owner: ClassSymbol, name: String, access: Access): Boolean {
+		if (access == Access.PUBLIC || owner == scope.file || access == Access.PROTECTED && scope.file isChildOf owner) return true
 		report(line, ErrorKind.INACCESSIBLE_MEMBER, name, access.name.lowercase())
+		return false
 	}
 
 	private fun readField(line: Int, target: Target.Field): CheckedExpression {
 		val (receiver, field, isStoredValue) = target
 		checkAccess(line, field.owner, field.name, field.access)
-		if (field.type == Type.UNKNOWN) return CheckedExpression.Invalid(line, listOf(receiver).filterNot(::isSelf))
+		if (field.type == Type.UNKNOWN) return CheckedExpression.Invalid(line, listOfNotNull(receiver).filterNot(::isSelf))
 		val getter = field.getter
 		return if (getter == null || isStoredValue) {
 			CheckedExpression.Field(line, receiver, field)
 		} else {
-			CheckedExpression.Call(line, getter, listOf(receiver))
+			CheckedExpression.Call(line, getter, listOfNotNull(receiver))
 		}
 	}
 
-	private fun isSelf(expression: CheckedExpression): Boolean =
+	private fun isSelf(expression: CheckedExpression?): Boolean =
 		expression is CheckedExpression.Variable && expression.variable == self
 
 	/**
@@ -701,47 +821,50 @@ internal class Checker(
 		val (receiver, field, isStoredValue) = target
 		val setter = field.setter
 		return when {
-			receiver !is CheckedExpression.Variable -> error("The receiver of ${field.name} is not a variable")
+			receiver != null && receiver !is CheckedExpression.Variable -> error("The receiver of ${field.name} is not a variable")
 			setter == null || isStoredValue -> CheckedExpression.AssignField(line, receiver, field, value)
-			!isValueUsed -> CheckedExpression.Call(line, setter, listOf(receiver, value))
+			!isValueUsed -> CheckedExpression.Call(line, setter, listOfNotNull(receiver, value))
 			else -> {
 				// 式の値は、`get` で読み直さず、代入した値にする。
 				val variable = locals.add(value.type, isReadOnly = true)
 				val result = CheckedExpression.Variable(line, variable)
 				val steps = listOf(
 					CheckedExpression.Assign(line, variable, value),
-					CheckedExpression.Call(line, setter, listOf(receiver, result)),
+					CheckedExpression.Call(line, setter, listOfNotNull(receiver, result)),
 				)
 				CheckedExpression.WithTemporaries(line, steps, result)
 			}
 		}
 	}
 
-	/** [target] がフィールドなら、[line] の行で書き込めることを確かめる。コンストラクターでの代入の回数は、[AssignmentChecker] が調べる。 */
-	private fun checkWritable(line: Int, target: Target) {
-		if (target !is Target.Field) return
+	/** クラスのメンバー [target] に、[line] の行で書き込めることを確かめる。定数なら、[Target.Invalid] を返す。コンストラクターでの代入の回数は、[AssignmentChecker] が調べる。 */
+	private fun checkAssignable(line: Int, target: Target): Target {
+		if (target is Target.Constant) {
+			report(line, ErrorKind.CONSTANT_ASSIGNMENT, target.constant.name)
+			return Target.Invalid
+		}
+		if (target !is Target.Field) return target
 		val field = target.field
 		checkAccess(line, field.owner, field.name, field.setterAccess)
 		val isInConstructor = function?.kind == FunctionKind.CONSTRUCTOR && isSelf(target.receiver) && field.owner == scope.file
 		if (field.isReadOnly && !isInConstructor) report(line, ErrorKind.READ_ONLY_VARIABLE, field.name)
+		return target
 	}
 
 	/** 代入か増減の対象。間違いがあれば報告し、[Target.Invalid] を返す。`val` の変数はここでは調べない。 */
 	private fun findTarget(target: Expression): Target {
 		if (target is Expression.Member) {
-			val names = findClassNames(target.receiver)
-			if (names != null) {
-				findMainOwner(target.receiver, names, target.line, target.name, isCall = false)
-				return Target.Invalid
-			}
-			return findFieldOf(target.line, checkOperand(target.receiver), target.name).also { checkWritable(target.line, it) }
+			val className = findClassName(target.receiver)
+			val member = if (className == null) findFieldOf(target.line, checkOperand(target.receiver), target.name) else findClassMember(target, className)
+			return checkAssignable(target.line, member)
 		}
 		val name = (target as? Expression.Variable)?.name ?: error("Line ${target.line} is not assignable")
-		if (name in constants) {
+		val member = if (name in constants) null else findMemberByName(target.line, name)
+		if (member != null) return checkAssignable(target.line, member)
+		if (name in constants || findUnevaluatedConstant(name) != null) {
 			report(target.line, ErrorKind.CONSTANT_ASSIGNMENT, name)
 			return Target.Invalid
 		}
-		findFieldByName(target.line, name)?.let { return it.also { field -> checkWritable(target.line, field) } }
 		val variable = findVariable(target.line, name) ?: return Target.Invalid
 		if (variable !in parameters) return Target.Variable(variable)
 		report(target.line, ErrorKind.PARAMETER_ASSIGNMENT, name)
@@ -779,10 +902,9 @@ internal class Checker(
 		is Expression.SuperCall -> checkSuperCall(expression)
 		is Expression.Call -> checkCall(expression)
 		is Expression.Member -> {
-			val names = if (expression.isSafe) null else findClassNames(expression.receiver)
-			if (names != null) {
-				findMainOwner(expression.receiver, names, expression.line, expression.name, isCall = false)
-				CheckedExpression.Invalid(expression.line)
+			val className = if (expression.isSafe) null else findClassName(expression.receiver)
+			if (className != null) {
+				readTarget(expression.line, findClassMember(expression, className))
 			} else {
 				checkReceiver(expression.line, expression.receiver, expression.isSafe) { receiver ->
 					val target = findFieldOf(expression.line, receiver, expression.name)
@@ -917,7 +1039,7 @@ internal class Checker(
 
 	private fun joinConstants(line: Int, constants: List<CheckedExpression.Constant>): CheckedExpression {
 		val text = try {
-			constantEvaluator.join(line, constants.map { toText(it.value) })
+			scope.constantEvaluator.join(line, constants.map { toText(it.value) })
 		} catch (e: ConstantException) {
 			report(e.line, e.kind, *e.args)
 			null
@@ -1352,12 +1474,12 @@ internal class Checker(
 		}
 	}
 
-	/** 値の型。[Target.Invalid] では null。 */
+	/** 代入できる値の型。[Target.Constant] と [Target.Invalid] では null。 */
 	private val Target.type: Type?
 		get() = when (this) {
 			is Target.Variable -> variable.type
 			is Target.Field -> field.type
-			Target.Invalid -> null
+			is Target.Constant, Target.Invalid -> null
 		}
 
 	/**
@@ -1385,13 +1507,14 @@ internal class Checker(
 	private fun readTarget(line: Int, target: Target): CheckedExpression = when (target) {
 		is Target.Variable -> CheckedExpression.Variable(line, target.variable)
 		is Target.Field -> readField(line, target)
+		is Target.Constant -> readConstant(line, target.constant)
 		Target.Invalid -> CheckedExpression.Invalid(line)
 	}
 
 	private fun writeTarget(line: Int, target: Target, value: CheckedExpression, isValueUsed: Boolean): CheckedExpression = when (target) {
 		is Target.Variable -> CheckedExpression.Assign(line, target.variable, value)
 		is Target.Field -> writeField(line, target, value, isValueUsed)
-		Target.Invalid -> CheckedExpression.Invalid(line, parts = null)
+		is Target.Constant, Target.Invalid -> CheckedExpression.Invalid(line, parts = null)
 	}
 
 	private fun checkNew(expression: Expression.New): CheckedExpression {
@@ -1414,11 +1537,11 @@ internal class Checker(
 		if (call.receiver != null) {
 			// 標準関数と同じ名前のメンバーは無い。
 			if (call.name == "format") return checkReceiver(line, call.receiver, call.isSafe) { checkFormat(call, it) }
-			val names = if (call.isSafe) null else findClassNames(call.receiver)
-			if (names == null) return checkReceiver(line, call.receiver, call.isSafe) { checkMemberCall(call, it) }
-			val main = findMainOwner(call.receiver, names, line, call.name, isCall = true)?.main
+			val className = if (call.isSafe) null else findClassName(call.receiver)
+			if (className == null) return checkReceiver(line, call.receiver, call.isSafe) { checkMemberCall(call, it) }
+			val function = scope.resolve(call.receiver.line, className)?.let { findClassFunction(line, it, call.name) }
 				?: return CheckedExpression.Invalid(line, checkUnknownArguments(call))
-			return checkFunctionCall(call, main)
+			return checkFunctionCall(call, function)
 		}
 		if (call.name in declarations.callableFunctions) return checkOwnCall(call, declarations.callableFunctions[call.name])
 		val owner = scope.file.findFunctionOwner(call.name)
@@ -1456,7 +1579,14 @@ internal class Checker(
 		val line = call.line
 		val self = self
 		if (function == null) return CheckedExpression.Invalid(line, checkUnknownArguments(call))
-		if (function.kind == FunctionKind.STATIC) return checkFunctionCall(call, function)
+		if (function.kind == FunctionKind.STATIC) {
+			// トップレベルの `fun` は、どこからでも名前だけで呼び出せる。
+			if (function.name !in function.owner.functions) return checkFunctionCall(call, function)
+			val canCall = canCallStatic(line, scope.file, function)
+			if (canCall && isInClass) return checkFunctionCall(call, function)
+			if (canCall) reportMissingClassName(line, function.name)
+			return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+		}
 		if (self == null) {
 			reportInstanceUse(line, call.name)
 			return CheckedExpression.Invalid(line, checkUnknownArguments(call))
@@ -1475,6 +1605,10 @@ internal class Checker(
 		val owner = scope.file.findParentFunctionOwner(name)
 		if (owner == null && !isUnknownInherited) report(line, ErrorKind.UNKNOWN_MEMBER, scope.file.parent?.name ?: "super", name)
 		val function = owner?.functions?.get(name) ?: return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+		if (function.kind == FunctionKind.STATIC) {
+			reportStaticThroughInstance(line, function.owner, name)
+			return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+		}
 		checkAccess(line, function.owner, name, function.access)
 		if (function.isAbstract) report(line, ErrorKind.ABSTRACT_SUPER_CALL, name)
 		return checkArguments(call, function.parameters, CheckedExpression.Variable(line, self)) {
@@ -1494,39 +1628,76 @@ internal class Checker(
 		val function = owner?.functions?.get(call.name)
 		if (symbol != null && owner == null) reportUnknownMember(line, symbol, call.name)
 		if (function == null) return invalidMember(line, receiver, checkUnknownArguments(call))
+		if (function.kind == FunctionKind.STATIC) {
+			if (canCallStatic(line, symbol, function)) reportStaticThroughInstance(line, function.owner, call.name)
+			return invalidMember(line, receiver, checkUnknownArguments(call))
+		}
 		checkAccess(line, function.owner, function.name, function.access)
 		return checkFunctionCall(call, function, receiver)
 	}
 
-	/** [expression] が `a.b.C` のように名前だけを `.` でつないだもので、先頭が変数ではないとき、その名前を順に並べたもの。 */
-	private fun findClassNames(expression: Expression): List<String>? = when (expression) {
-		is Expression.Variable -> listOf(expression.name).takeUnless { (name) ->
+	/**
+	 * [expression] が `C` や `a.b.C` のように、クラスを表す名前なら、その名前。値を表すなら null。
+	 *
+	 * 先頭が変数でもクラスでもない名前は、存在しないクラスの名前とみなす。
+	 */
+	private fun findClassName(expression: Expression): String? = when (expression) {
+		is Expression.Variable -> expression.name.takeUnless { name ->
 			name in variables || name in constants || name in unusableParameters || name in topLevelVariables ||
-				isStoredValue(name) || findOwnField(name) != null || isUnknownInherited && !scope.isClassName(name)
+				isStoredValue(name) || hidesClassName(name) || findUnevaluatedConstant(name) != null || isUnknownInherited && !scope.isClassName(name)
 		}
-		is Expression.Member -> if (expression.isSafe) null else findClassNames(expression.receiver)?.plus(expression.name)
+		is Expression.Member -> {
+			val receiver = if (expression.isSafe) null else findClassName(expression.receiver)
+			// クラス名の後は、そのクラスのメンバー。
+			receiver?.takeUnless(scope::isClassName)?.let { "$it.${expression.name}" }
+		}
 		else -> null
 	}
 
-	/**
-	 * [receiver] に書かれた [names] が表し、`main` を呼び出せるクラス。
-	 *
-	 * クラスが無いか、[line] の行の [member] が `main` の呼び出しでなければ、報告して null を返す。
-	 */
-	private fun findMainOwner(
-		receiver: Expression,
-		names: List<String>,
-		line: Int,
-		member: String,
-		isCall: Boolean,
-	): ClassSymbol? {
-		val prefixes = names.runningReduce { prefix, name -> "$prefix.$name" }
-		val classIndex = prefixes.indexOfFirst(scope::isClassName).takeIf { it >= 0 } ?: names.lastIndex
-		val symbol = scope.resolve(receiver.line, prefixes[classIndex]) ?: return null
-		if (symbol.isUnreadable || classIndex == names.lastIndex && member == "main" && isCall) return symbol
-		report(line, ErrorKind.UNKNOWN_MEMBER, symbol.name, names.getOrNull(classIndex + 1) ?: member)
+	/** 自分のクラスのフィールドか定数の [name] を、同じ名前のクラスやパッケージより優先するか。継承できない `private` のものは優先しない。 */
+	private fun hidesClassName(name: String): Boolean =
+		findOwnMembers(name).any { isInherited(it) || !scope.isClassName(name) && !scope.isPackageName(name) }
+
+	/** クラス [className] を通して使った [expression] が表す、クラス定数か `static` 変数。無いか使えなければ、報告済みの場合を除いて報告し、[Target.Invalid] を返す。 */
+	private fun findClassMember(expression: Expression.Member, className: String): Target {
+		val line = expression.line
+		val name = expression.name
+		val symbol = scope.resolve(expression.receiver.line, className) ?: return Target.Invalid
+		val members = symbol.findMembers(name)
+		if (reportAmbiguous(line, name, members)) return Target.Invalid
+		val member = members.singleOrNull()
+		if (member is ConstantSymbol) return if (checkAccess(line, member.owner, name, member.access)) Target.Constant(member) else Target.Invalid
+		if (member is FieldSymbol && member.isStatic) return Target.Field(receiver = null, member, isStoredValue = false)
+		// 間違いのある宣言は、クラスを通して使えるもののつもりだったかもしれない。
+		if ((member as? FieldSymbol)?.knownType != Type.UNKNOWN) reportUnknownMember(line, symbol, name)
+		return Target.Invalid
+	}
+
+	/** [symbol] を通して呼び出せる、`main` か `static` の関数 [name]。無ければ、報告済みの場合を除いて報告し、null を返す。 */
+	private fun findClassFunction(line: Int, symbol: ClassSymbol, name: String): Function? {
+		if (name == "main") return symbol.main
+		val owner = symbol.findFunctionOwner(name)
+		val function = owner?.functions?.get(name)
+		if (function?.kind == FunctionKind.STATIC) return function.takeIf { canCallStatic(line, symbol, it) }
+		if (owner == null || function != null) reportUnknownMember(line, symbol, name)
 		return null
 	}
+
+	/** [symbol] の `static` の関数 [function] を、このファイルから呼び出せるか。呼び出せなければ、報告済みの場合を除いて報告する。 */
+	private fun canCallStatic(line: Int, symbol: ClassSymbol, function: Function): Boolean {
+		if (!checkAccess(line, function.owner, function.name, function.access)) return false
+		// 実装の無いクラスは、クラスの定義で報告する。
+		if (function.isAbstract && symbol.kind == ClassKind.INTERFACE) report(line, ErrorKind.ABSTRACT_STATIC_CALL, symbol.name, function.name)
+		return !function.isAbstract
+	}
+
+	/** クラスの中でだけ名前だけで使える [name] を、クラスの外で使ったことを報告する。 */
+	private fun reportMissingClassName(line: Int, name: String) =
+		report(line, ErrorKind.MISSING_CLASS_NAME, name, "${scope.file.shortName}.$name")
+
+	/** [owner] のクラスを通して使う [name] を、インスタンスを通して使ったことを報告する。 */
+	private fun reportStaticThroughInstance(line: Int, owner: ClassSymbol, name: String) =
+		report(line, ErrorKind.STATIC_THROUGH_INSTANCE, name, "${owner.shortName}.$name")
 
 	/** 2 つの引数の型を、二項演算と同じ規則で揃える。 */
 	private fun checkNumberFunction(call: Expression.Call, function: NumberFunction): CheckedExpression {
@@ -1680,12 +1851,22 @@ internal class Checker(
 private sealed interface Target {
 	class Variable(val variable: LocalVariable) : Target
 
-	/** インスタンス [receiver] の [field]。[isStoredValue] なら、`get` と `set` を通さず、保存されている値を使う。 */
-	data class Field(val receiver: CheckedExpression, val field: FieldSymbol, val isStoredValue: Boolean) : Target
+	/** インスタンス [receiver] の [field]。`static` 変数では、[receiver] は null。[isStoredValue] なら、`get` と `set` を通さず、保存されている値を使う。 */
+	data class Field(val receiver: CheckedExpression?, val field: FieldSymbol, val isStoredValue: Boolean) : Target
+
+	/** クラス定数。代入はできない。 */
+	class Constant(val constant: ConstantSymbol) : Target
 
 	/** 間違いを報告済みで、何に代入するつもりだったか分からない。 */
 	data object Invalid : Target
 }
+
+/** インスタンスではなく、クラスのものか。 */
+private val MemberSymbol.isClassMember: Boolean
+	get() = this is ConstantSymbol || this is FieldSymbol && isStatic
+
+/** `static` 変数に初期値を入れる関数の名前。`:` は言語の名前に使えないので、スクリプトの関数と重ならない。 */
+private const val INITIALIZER_NAME = "init::static"
 
 /** `get` と `set` の中で、フィールドに保存されている値を表す名前。 */
 private const val STORED_VALUE_NAME = "field"

@@ -16,7 +16,9 @@ internal class ImplementationChecker(private val scope: FileScope, private val d
 		if (file.kind != ClassKind.CLASS) return
 		// 名前の重複は報告済みなので、最初の宣言だけを調べる。
 		declarations.fields.distinctBy { it.symbol.name }.forEach(::checkProperty)
-		if (!file.isAbstract && !file.hasUnknownMembers) checkImplemented(definition.line)
+		if (file.hasUnknownMembers) return
+		checkStaticImplemented(definition.line)
+		if (!file.isAbstract) checkImplemented(definition.line)
 	}
 
 	/** このクラスに登録するブリッジ関数。このファイルに間違いが無いときだけ使う。 */
@@ -56,6 +58,10 @@ internal class ImplementationChecker(private val scope: FileScope, private val d
 			if (isOverride && !file.hasUnknownInheritance) scope.report(line, ErrorKind.NOTHING_TO_OVERRIDE, name)
 			return
 		}
+		// `override` を付けても実装できないので、先に調べる。
+		if (symbol.isStatic) {
+			return scope.report(line, ErrorKind.MISPLACED_MODIFIER, Modifier.STATIC.keyword, declaration.kind.keyword)
+		}
 		if (!isOverride) return scope.report(line, ErrorKind.MISSING_OVERRIDE, name, original.owner.name)
 		if (getter == null) return scope.report(line, ErrorKind.NOT_IMPLEMENTED, name, original.owner.name)
 		if (symbol.access != Access.PUBLIC) scope.report(line, ErrorKind.NARROWER_ACCESS, name, Access.PUBLIC.name.lowercase())
@@ -63,14 +69,26 @@ internal class ImplementationChecker(private val scope: FileScope, private val d
 			?.let { scope.report(line, ErrorKind.OVERRIDE_MISMATCH, name, it.owner.name, "$name: ${it.type.sourceName}") }
 	}
 
-	/** 実装していないものを、クラスの定義の [line] の行で報告する。 */
+	/**
+	 * 直接実装するインターフェースの `fun static` のうち、実装していないものを、クラスの定義の [line] の行で報告する。
+	 *
+	 * 子クラスの関数に置き換わることは無いので、抽象クラスでも実装する必要がある。
+	 */
+	private fun checkStaticImplemented(line: Int) {
+		file.interfaces.flatMap { it.functions.values }.filterNotNull()
+			.filter { it.kind == FunctionKind.STATIC && !isImplemented(it) }
+			.distinctBy { it.name }
+			.forEach { scope.report(line, ErrorKind.NOT_IMPLEMENTED, it.name, it.owner.name) }
+	}
+
+	/** `static` ではないもののうち、実装していないものを、クラスの定義の [line] の行で報告する。 */
 	private fun checkImplemented(line: Int) {
 		val abstractParents = file.superclasses.drop(1).takeWhile { it.isAbstract }
 		// 抽象クラスではない親クラスに不足しているものは、そのクラスで報告する。
 		val checked = file.superclasses.drop(1).find { !it.isAbstract }?.allInterfaces?.toSet().orEmpty()
 		val interfaces = file.allInterfaces.filter { it !in checked }
 		val functions = (abstractParents + interfaces).flatMap { it.functions.values }.filterNotNull()
-			.filter { it.isAbstract && it.access != Access.PRIVATE && !isImplemented(it) }.map { it.name to it.owner }
+			.filter { it.isAbstract && it.kind != FunctionKind.STATIC && it.access != Access.PRIVATE && !isImplemented(it) }.map { it.name to it.owner }
 		val properties = interfaces.flatMap { it.fields.values }.filterNot(::isImplemented).map { it.name to it.owner }
 		for ((name, owner) in functions.distinctBy { it.first } + properties.distinctBy { it.first }) {
 			scope.report(line, ErrorKind.NOT_IMPLEMENTED, name, owner.name)
@@ -94,9 +112,10 @@ internal class ImplementationChecker(private val scope: FileScope, private val d
 			.find { it.owner == file || it.access != Access.PRIVATE } ?: return false
 		if (field.owner == file || original.owner in field.owner.lineage) return true
 		if (field.type == Type.UNKNOWN || original.type == Type.UNKNOWN) return true
-		return field.getter != null && field.access == Access.PUBLIC && field.type == original.type
+		return !field.isStatic && field.getter != null && field.access == Access.PUBLIC && field.type == original.type
 	}
 
 	/** 親クラスから継承した関数を、インターフェースの [original] の実装に使えるか。 */
-	private infix fun Function.implements(original: Function): Boolean = access == Access.PUBLIC && this matches original
+	private infix fun Function.implements(original: Function): Boolean =
+		access == Access.PUBLIC && (kind == FunctionKind.STATIC) == (original.kind == FunctionKind.STATIC) && this matches original
 }
