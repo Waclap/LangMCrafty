@@ -461,4 +461,54 @@ class InheritanceTest : ClassTestKit() {
 		"Child" to "class:\n    L extends Base\nfun g():\n    pass",
 		expected = listOf(fileError("Base", 2, ErrorKind.UNKNOWN_CLASS, "Foo")),
 	)
+
+	@Test
+	fun `分からない親クラスか宣言があるときは、親クラスの private のメンバーと同じ名前を使ってもエラーを追加しない`() {
+		val base = "Base" to """
+			class open:
+			    const private A = 1
+			    var private static count: int = 1
+			    val private size: int = 1
+			    fun private f(x: int):
+			        pass
+			    fun private static make(x: int):
+			        pass
+		"""
+		val child = "Child" to """
+			class:
+			    L extends Base Shape
+			    const B = A
+			    fun g():
+			        say §{A} §{size} §{this.size} §{count}
+			        § f()
+			        § this.f()
+			        § super.f()
+			        § make()
+		"""
+		val user = "User" to "say §{Child.A} §{Child.count}\n§ Child.make()"
+		assertFileErrors(
+			base,
+			child,
+			user,
+			"Shape" to "interface: )\n    const A = 1",
+			expected = listOf(fileError("Shape", 1, ErrorKind.BLOCK_ON_SAME_LINE)),
+		)
+		assertFileErrors(
+			base,
+			"Child" to "class:\n    L extends Base Unknown\n    fun g(base: Base):\n        § base.f(1)\n        say §{Base.A}",
+			expected = listOf(
+				fileError("Child", 2, ErrorKind.UNKNOWN_CLASS, "Unknown"),
+				fileError("Child", 4, ErrorKind.INACCESSIBLE_MEMBER, "f", "private"),
+				fileError("Child", 5, ErrorKind.INACCESSIBLE_MEMBER, "A", "private"),
+			),
+		)
+		assertFileErrors(
+			base,
+			"Child" to "const A = 1 )\nclass:\n    L extends Base\n    const B = A\n    fun g():\n        say §A §{count}",
+			expected = listOf(
+				fileError("Child", 1, ErrorKind.UNEXPECTED_TOKEN, ")"),
+				fileError("Child", 6, ErrorKind.INACCESSIBLE_MEMBER, "count", "private"),
+			),
+		)
+	}
 }

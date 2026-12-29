@@ -370,6 +370,21 @@ class FieldTest : ClassTestKit() {
 	}
 
 	@Test
+	fun `set の行に構文の間違いがあっても、引数を使う場所にエラーを追加しない`() {
+		val lines = mapOf(
+			"set (value)" to error(3, ErrorKind.MISSING_BLOCK_COLON),
+			"set (value: int):" to error(3, ErrorKind.UNEXPECTED_TOKEN, ":"),
+			"set (int value):" to error(3, ErrorKind.INVALID_NAME, "int"),
+			"set (value int):" to error(3, ErrorKind.UNEXPECTED_TOKEN, "int"),
+			"set (value, value):" to error(3, ErrorKind.UNEXPECTED_TOKEN, ","),
+			"set (value): )" to error(3, ErrorKind.BLOCK_ON_SAME_LINE),
+		)
+		for ((line, expected) in lines) {
+			assertErrors("class:\n    var a: int = 1\n        $line\n            § field = value\n            say §{value}", expected)
+		}
+	}
+
+	@Test
 	fun `値が揃う前に get か set を通る読み書きを、エラーにする`() {
 		fun source(body: String) = """
 			class:

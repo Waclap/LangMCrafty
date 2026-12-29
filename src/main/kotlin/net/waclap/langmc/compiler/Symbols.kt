@@ -14,6 +14,7 @@ internal enum class ClassKind { CLASS, INTERFACE, NONE }
  * @property isOpen 継承できるか。`abstract` でも true。
  * @property isAbstract 抽象クラスかインターフェースで、`new` で作れないか。
  * @property isUnreadable 構文エラーがあるか、内容が分からず、このファイルに書かれているメンバーがすべて分かるとは限らないか。
+ * @property hasUnknownAccess クラスの修飾子が分からず、[access] が正しいとは限らないか。
  */
 internal class ClassSymbol(
 	val name: String,
@@ -23,6 +24,7 @@ internal class ClassSymbol(
 	val isOpen: Boolean,
 	val isAbstract: Boolean,
 	val isUnreadable: Boolean,
+	val hasUnknownAccess: Boolean,
 ) {
 	val packageName: String
 		get() = name.substringBeforeLast('.', "")
@@ -170,7 +172,7 @@ internal class UnknownFieldTypeException(val field: FieldSymbol) : Exception(nul
  *
  * @param getterKind 処理の書かれた `get` の種類。無ければ null。
  * @param setterKind 処理の書かれた `set` の種類。無ければ null。
- * @param setterParameter `set` の引数の名前。
+ * @param setterParameters `set` の引数の名前。宣言に間違いがあれば、2 つ以上か空のことがある。
  * @property setterAccess 書き込める範囲。
  * @property isStatic インスタンスではなく、クラスに 1 つだけあるか。
  */
@@ -183,7 +185,7 @@ internal class FieldSymbol(
 	val isStatic: Boolean = false,
 	getterKind: FunctionKind? = null,
 	setterKind: FunctionKind? = null,
-	setterParameter: String? = null,
+	setterParameters: List<String> = emptyList(),
 ) : MemberSymbol {
 	/** ソースに書かれた型か、初期値から決めた型。まだ決まっていなければ null。 */
 	var knownType: Type? = null
@@ -197,7 +199,7 @@ internal class FieldSymbol(
 
 	/** 書き込むときに呼び出す `set`。無ければ null。 */
 	val setter: Function? by lazy {
-		setterKind?.let { Function(owner, "set::$name", listOf(FunctionParameter(setterParameter.orEmpty(), type)), emptyList(), it) }
+		setterKind?.let { Function(owner, "set::$name", setterParameters.map { FunctionParameter(it, type) }, emptyList(), it) }
 	}
 
 	/** 値をオブジェクトかクラスに保存するか。[Checker] が `get` と `set` の中で `field` を見つけると、true に変える。 */

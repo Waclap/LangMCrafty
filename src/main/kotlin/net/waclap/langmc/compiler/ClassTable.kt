@@ -24,7 +24,7 @@ internal class ClassTable(projects: List<SourceProject>) {
 	}
 
 	private fun createUnknownSymbol(name: String, project: SourceProject) =
-		ClassSymbol(name, project, ClassKind.NONE, Access.PUBLIC, isOpen = false, isAbstract = false, isUnreadable = true)
+		ClassSymbol(name, project, ClassKind.NONE, Access.PUBLIC, isOpen = false, isAbstract = false, isUnreadable = true, hasUnknownAccess = true)
 
 	private fun createSymbol(script: ParsedScript, project: SourceProject): ClassSymbol {
 		val declaration = script.script.classDeclaration
@@ -42,6 +42,7 @@ internal class ClassTable(projects: List<SourceProject>) {
 			isOpen = Modifier.OPEN in modifiers || Modifier.ABSTRACT in modifiers,
 			isAbstract = Modifier.ABSTRACT in modifiers || declaration?.isInterface == true,
 			script.hasErrors,
+			hasUnknownAccess = declaration != null && declaration.modifiers == null,
 		)
 	}
 
@@ -131,7 +132,11 @@ internal class FileScope(private val table: ClassTable, val script: ParsedScript
 		val candidates = findCandidates(name)
 		if (candidates.size == 1) return use(line, candidates.single())
 		if (candidates.isNotEmpty()) {
-			report(line, ErrorKind.AMBIGUOUS_CLASS, name, candidates.joinToString { it.name })
+			// このファイルから見えない `private` のクラスかもしれない。
+			val uncertain = candidates.filter { it.hasUnknownAccess }
+			if (uncertain.isEmpty()) report(line, ErrorKind.AMBIGUOUS_CLASS, name, candidates.joinToString { it.name })
+			// その間違いのために決められないので、このファイルも実行できない。
+			uses += uncertain.map { ClassUse(line, it) }
 		} else if (!hasUnknownImport || '.' in name) {
 			report(line, ErrorKind.UNKNOWN_CLASS, name)
 		}

@@ -319,7 +319,8 @@ internal class Parser(private val source: SourceFile) {
 			value != null -> listOf(Statement.Return(value.line, listOf(value)))
 			else -> null
 		}
-		return AccessorDeclaration(line.number, kind, parser.modifiers, start?.parameter, body, errors.size > errorCount)
+		val parameters = if (start != null) listOfNotNull(start.parameter) else parser.readableHeader(line.number).parameters.map { it.name }.distinct()
+		return AccessorDeclaration(line.number, kind, parser.modifiers, parameters, body, errors.size > errorCount)
 	}
 
 	/** コンストラクターと、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。 */

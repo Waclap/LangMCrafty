@@ -122,4 +122,21 @@ class AccessTest : ClassTestKit() {
 			"b.Foo" to "package b\nclass:\n    val x = \"b\"",
 		),
 	)
+
+	@Test
+	fun `修飾子を読み取れないクラスがあるときは、どのクラスか決まらなくてもエラーを追加しない`() {
+		val user = "User" to "import a.*\nimport b.*\nsay §{new Foo().x}"
+		val other = "b.Foo" to "package b\nclass:\n    val x = 1"
+		assertEquals(
+			listOf(fileError("a.Foo", 2, ErrorKind.BLOCK_ON_SAME_LINE)),
+			compileErrors(user, other, "a.Foo" to "package a\nclass private: )\n    val x = 1"),
+		)
+		assertEquals(
+			listOf(
+				fileError("a.Foo", 3, ErrorKind.UNEXPECTED_TOKEN, ")"),
+				fileError("User", 3, ErrorKind.AMBIGUOUS_CLASS, "Foo", "a.Foo, b.Foo"),
+			),
+			compileErrors("a.Foo" to "package a\nclass:\n    val x = 1 )", user, other),
+		)
+	}
 }

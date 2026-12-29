@@ -750,4 +750,23 @@ class ClassTest : ClassTestKit() {
 		)
 		assertNull(kit.vm.findClass("User"))
 	}
+
+	@Test
+	fun `読み取れない fun の行の修飾子と同じ名前の関数を、重複として報告しない`() {
+		val broken = "    fun open public f(): )\n        pass\n"
+		val valid = "    fun open(x: int):\n        pass\n"
+		assertErrors(
+			"class open:\n$broken$valid",
+			error(2, ErrorKind.BLOCK_ON_SAME_LINE),
+		)
+		assertErrors(
+			"class open:\n$valid$broken",
+			error(4, ErrorKind.BLOCK_ON_SAME_LINE),
+		)
+		assertErrors(
+			"class open:\n$broken$valid$valid",
+			error(2, ErrorKind.BLOCK_ON_SAME_LINE),
+			error(6, ErrorKind.DUPLICATE_FUNCTION, "open"),
+		)
+	}
 }

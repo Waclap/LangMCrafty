@@ -282,7 +282,7 @@ internal class Checker(
 			enter(function.kind, isInClass = true)
 			constants -= STORED_VALUE_NAME
 			accessorField = symbol
-			val parameters = listOfNotNull(declaration.parameter?.let { Parameter(declaration.line, it, type = null, default = null) })
+			val parameters = declaration.parameters.map { Parameter(declaration.line, it, type = null, default = null) }
 			checkBody(declaration.line, function, parameters, declaration.body.orEmpty(), declaration.hasSyntaxError)
 		}
 	}
@@ -739,6 +739,9 @@ internal class Checker(
 		val members = if (isStoredValue) emptyList() else findOwnMembers(name)
 		if (reportAmbiguous(line, name, members)) return Target.Invalid
 		val member = (if (isStoredValue) accessorField else members.singleOrNull()) ?: return null
+		if (isUncertain(scope.file, member.owner, member.access)) return Target.Invalid
+		// 間違いのあるトップレベルの宣言は、クラスの中でも使える定数のつもりだったかもしれない。
+		if (!canAccess(member.owner, member.access) && topLevelVariables[name]?.type == Type.UNKNOWN) return Target.Invalid
 		val self = self
 		if (member.isClassMember && !isInClass) {
 			if (checkAccess(line, member.owner, name, member.access)) reportMissingClassName(line, name)
@@ -764,8 +767,9 @@ internal class Checker(
 	private fun findFieldOf(line: Int, receiver: CheckedExpression, name: String): Target {
 		val symbol = findMemberOwner(line, receiver) ?: return Target.Invalid
 		val field = symbol.findField(name)
-		if (field?.isStatic == false) return Target.Field(receiver, field, isStoredValue = false)
+		if (field?.isStatic == false && !isUncertain(symbol, field.owner, field.access)) return Target.Field(receiver, field, isStoredValue = false)
 		val member = field ?: symbol.findMembers(name).firstOrNull()
+		if (member != null && isUncertain(symbol, member.owner, member.access)) return Target.Invalid
 		if (member == null) {
 			reportUnknownMember(line, symbol, name)
 		} else if (checkAccess(line, member.owner, name, member.access)) {
@@ -792,9 +796,23 @@ internal class Checker(
 
 	/** このファイルから、[access] の付いた [owner] のメンバー [name] を使えることを確かめる。使えなければ、報告して false を返す。 */
 	private fun checkAccess(line: Int, owner: ClassSymbol, name: String, access: Access): Boolean {
-		if (access == Access.PUBLIC || owner == scope.file || access == Access.PROTECTED && scope.file isChildOf owner) return true
+		if (canAccess(owner, access)) return true
 		report(line, ErrorKind.INACCESSIBLE_MEMBER, name, access.name.lowercase())
 		return false
+	}
+
+	private fun canAccess(owner: ClassSymbol, access: Access): Boolean =
+		access == Access.PUBLIC || owner == scope.file || access == Access.PROTECTED && scope.file isChildOf owner
+
+	/**
+	 * [symbol] から探して見つかった、[access] の付いた [owner] のメンバーが、使うつもりのメンバーとは違うかもしれないか。
+	 *
+	 * このファイルから使えない継承したメンバーのほかに、間違いがあって分からない、同じ名前のメンバーがあるかもしれない。
+	 */
+	private fun isUncertain(symbol: ClassSymbol, owner: ClassSymbol, access: Access): Boolean {
+		// このファイルの読み取れない宣言は、名前が分かる。
+		val hasUnknown = if (symbol == scope.file) symbol.hasUnknownInheritance else symbol.hasUnknownMembers
+		return hasUnknown && owner != symbol && !canAccess(owner, access)
 	}
 
 	private fun readField(line: Int, target: Target.Field): CheckedExpression {
@@ -1578,7 +1596,9 @@ internal class Checker(
 	private fun checkOwnCall(call: Expression.Call, function: Function?): CheckedExpression {
 		val line = call.line
 		val self = self
-		if (function == null) return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+		if (function == null || isUncertain(scope.file, function.owner, function.access)) {
+			return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+		}
 		if (function.kind == FunctionKind.STATIC) {
 			// トップレベルの `fun` は、どこからでも名前だけで呼び出せる。
 			if (function.name !in function.owner.functions) return checkFunctionCall(call, function)
@@ -1604,13 +1624,18 @@ internal class Checker(
 		val self = self ?: return invalid(line, ErrorKind.INSTANCE_IN_STATIC, "super", parts = checkUnknownArguments(call))
 		val owner = scope.file.findParentFunctionOwner(name)
 		if (owner == null && !isUnknownInherited) report(line, ErrorKind.UNKNOWN_MEMBER, scope.file.parent?.name ?: "super", name)
-		val function = owner?.functions?.get(name) ?: return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+		val function = owner?.functions?.get(name)?.takeUnless { isUncertain(scope.file, owner, it.access) }
+			?: return CheckedExpression.Invalid(line, checkUnknownArguments(call))
 		if (function.kind == FunctionKind.STATIC) {
 			reportStaticThroughInstance(line, function.owner, name)
 			return CheckedExpression.Invalid(line, checkUnknownArguments(call))
 		}
 		checkAccess(line, function.owner, name, function.access)
-		if (function.isAbstract) report(line, ErrorKind.ABSTRACT_SUPER_CALL, name)
+		if (function.isAbstract) {
+			// 分からない親クラスに、本体のある同じ名前の関数があるかもしれない。
+			if (isUnknownInherited) return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+			report(line, ErrorKind.ABSTRACT_SUPER_CALL, name)
+		}
 		return checkArguments(call, function.parameters, CheckedExpression.Variable(line, self)) {
 			CheckedExpression.Call(line, function, it, isSuper = true)
 		}
@@ -1625,7 +1650,7 @@ internal class Checker(
 		val line = call.line
 		val symbol = findMemberOwner(line, receiver)
 		val owner = symbol?.findFunctionOwner(call.name)
-		val function = owner?.functions?.get(call.name)
+		val function = owner?.functions?.get(call.name)?.takeUnless { isUncertain(symbol, owner, it.access) }
 		if (symbol != null && owner == null) reportUnknownMember(line, symbol, call.name)
 		if (function == null) return invalidMember(line, receiver, checkUnknownArguments(call))
 		if (function.kind == FunctionKind.STATIC) {
@@ -1666,6 +1691,7 @@ internal class Checker(
 		val members = symbol.findMembers(name)
 		if (reportAmbiguous(line, name, members)) return Target.Invalid
 		val member = members.singleOrNull()
+		if (member != null && isUncertain(symbol, member.owner, member.access)) return Target.Invalid
 		if (member is ConstantSymbol) return if (checkAccess(line, member.owner, name, member.access)) Target.Constant(member) else Target.Invalid
 		if (member is FieldSymbol && member.isStatic) return Target.Field(receiver = null, member, isStoredValue = false)
 		// 間違いのある宣言は、クラスを通して使えるもののつもりだったかもしれない。
@@ -1677,7 +1703,7 @@ internal class Checker(
 	private fun findClassFunction(line: Int, symbol: ClassSymbol, name: String): Function? {
 		if (name == "main") return symbol.main
 		val owner = symbol.findFunctionOwner(name)
-		val function = owner?.functions?.get(name)
+		val function = owner?.functions?.get(name)?.takeUnless { isUncertain(symbol, owner, it.access) }
 		if (function?.kind == FunctionKind.STATIC) return function.takeIf { canCallStatic(line, symbol, it) }
 		if (owner == null || function != null) reportUnknownMember(line, symbol, name)
 		return null

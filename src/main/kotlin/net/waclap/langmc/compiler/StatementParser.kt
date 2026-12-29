@@ -418,7 +418,7 @@ internal class StatementParser(
 		return Parameter(name.line, name.text, type, if (accept("=")) parseExpression() else null)
 	}
 
-	/** 間違いのある `fun` か `args` の行 [line] から、読み取れる名前だけを集める。 */
+	/** 間違いのある `fun` や `set` などの行 [line] から、読み取れる名前だけを集める。 */
 	fun readableHeader(line: Int): FunctionHeader {
 		// 括弧が閉じられていなければ、後の行はこの文の一部ではない。
 		var depth = 0

@@ -62,7 +62,7 @@ internal class FieldDeclaration(
 )
 
 /**
- * フィールドの `get` か `set`。[parameter] は、`set` の引数の名前。
+ * フィールドの `get` か `set`。[parameters] は、`set` の引数の名前。行に間違いがあれば、引数の名前かもしれない語のすべて。
  *
  * [body] は、`set private` のように、処理が書かれていなければ null。[hasSyntaxError] は、[FunctionDeclaration.hasSyntaxError] と同じ。
  */
@@ -70,7 +70,7 @@ internal class AccessorDeclaration(
 	val line: Int,
 	val kind: AccessorKind,
 	val modifiers: Set<Modifier>,
-	val parameter: String?,
+	val parameters: List<String>,
 	val body: List<Statement>?,
 	val hasSyntaxError: Boolean,
 )

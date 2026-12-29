@@ -301,4 +301,55 @@ class OverrideTest : ClassTestKit() {
 			fileError("B", 5, ErrorKind.OVERRIDE_DEFAULT_VALUE, "x"),
 		),
 	)
+
+	@Test
+	fun `親クラスが分からないときは、インターフェースの同じ名前の関数を super で呼び出してもエラーを追加しない`() {
+		val shape = "Shape" to "interface:\n    fun area(scale: int) -> int"
+		val child = "Child" to """
+			class:
+			    L extends Base Shape
+			    fun override area(scale: int) -> int:
+			        return super.area(scale)
+		"""
+		assertFileErrors(shape, child, expected = listOf(fileError("Child", 2, ErrorKind.UNKNOWN_CLASS, "Base")))
+		assertFileErrors(
+			shape,
+			child,
+			"Base" to "class open )\n    fun open area(scale: int) -> int:\n        return scale",
+			expected = listOf(fileError("Base", 1, ErrorKind.UNEXPECTED_TOKEN, ")")),
+		)
+		assertFileErrors(
+			shape,
+			child,
+			"Base" to "class abstract:\n    pass",
+			expected = listOf(fileError("Child", 4, ErrorKind.ABSTRACT_SUPER_CALL, "area")),
+		)
+	}
+
+	@Test
+	fun `上書きの元の関数が分からないときは、省略された引数にエラーを追加しない`() {
+		val child = "Child" to "class open:\n    L extends Base\n    fun override open f(x: int) -> int:\n        return x"
+		val grandchild = "Grandchild" to "class:\n    L extends Child\n    fun override f(x: int) -> int:\n        return super.f()"
+		val user = "User" to "say §{new Child().f()} §{new Grandchild().f()}"
+		assertFileErrors(
+			child,
+			grandchild,
+			user,
+			"Base" to "class open )\n    fun open f(x: int = 1) -> int:\n        return x",
+			expected = listOf(fileError("Base", 1, ErrorKind.UNEXPECTED_TOKEN, ")")),
+		)
+		assertFileErrors(
+			child,
+			grandchild,
+			user,
+			"Base" to "class open:\n    fun open f(x: int = 1) -> int )\n        return x",
+			expected = listOf(fileError("Base", 2, ErrorKind.UNEXPECTED_TOKEN, ")")),
+		)
+		assertFileErrors(
+			"Base" to "interface:\n    fun f(x: int = 1) -> int )",
+			"Child" to "class:\n    L Base\n    fun override f(x: int) -> int:\n        return x",
+			"User" to "say §{new Child().f()}",
+			expected = listOf(fileError("Base", 2, ErrorKind.UNEXPECTED_TOKEN, ")")),
+		)
+	}
 }

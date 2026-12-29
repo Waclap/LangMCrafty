@@ -96,6 +96,9 @@ private fun findCircularClasses(files: List<ClassSymbol>): Set<ClassSymbol> {
  */
 internal class ClassChecker(private val scope: FileScope, private val natives: Set<String>?) {
 	private val functions = mutableMapOf<String, Function?>()
+
+	/** [functions] のうち、読み取れない `fun` の行にあり、関数の名前かもしれないだけのもの。 */
+	private val uncertainNames = mutableSetOf<String>()
 	private val isInterface = scope.file.kind == ClassKind.INTERFACE
 
 	fun check(): Declarations {
@@ -262,7 +265,7 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 			isStatic,
 			getter?.let { if (isStatic) FunctionKind.STATIC else access.methodKind },
 			setter?.let { if (isStatic) FunctionKind.STATIC else setterAccess.methodKind },
-			setter?.parameter,
+			setter?.parameters.orEmpty(),
 		)
 		if (declaration.type != null) symbol.knownType = scope.resolveType(declaration.type)
 		symbol.isStored = getter == null || declaration.value != null
@@ -318,11 +321,15 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 		val function = createFunction(header.name.orEmpty(), header.parameters, returnTypes, kind, modifiers, overridden)
 		checkNative(declaration.line, function)
 		// どの名前のつもりか分からないので、どれを呼び出してもエラーを追加しない。
-		for (name in header.otherNames) functions.putIfAbsent(name, null)
+		for (name in header.otherNames) {
+			if (name in functions) continue
+			functions[name] = null
+			uncertainNames += name
+		}
 		val name = header.name ?: return function
 		val isReserved = name == "main" || name in STANDARD_FUNCTIONS
 		// 継承した関数は、トップレベルの `fun` では上書きできない。
-		val isDuplicate = name in functions || !isMethod && findInherited(name) != null
+		val isDuplicate = name in functions && !uncertainNames.remove(name) || !isMethod && findInherited(name) != null
 		if (isReserved) {
 			scope.report(declaration.line, ErrorKind.RESERVED_FUNCTION_NAME, name)
 		} else if (isDuplicate) {
@@ -330,9 +337,12 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 		} else if (isMethod && !isInterface && header.returnTypes != null) {
 			checkOverride(declaration, function, overridden)
 		}
-		val hasValidParameters = checkParameters(header.parameters, isOverride = Modifier.OVERRIDE in declaration.modifiers)
+		val isOverride = Modifier.OVERRIDE in declaration.modifiers
+		val hasValidParameters = checkParameters(header.parameters, isOverride)
+		// デフォルト値は、上書きの元の関数にだけ書かれている。
+		val hasUnknownDefaults = isOverride && header.parameters.isNotEmpty() && isUnknownInherited(name)
 		// どの定義や引数のつもりか分からないときは、呼び出しの間違いを報告しない。
-		val isUnknown = isReserved || isDuplicate || Type.UNKNOWN in function.returnTypes || !hasValidParameters
+		val isUnknown = isReserved || isDuplicate || Type.UNKNOWN in function.returnTypes || !hasValidParameters || hasUnknownDefaults
 		functions[name] = if (isUnknown) null else function
 		return function
 	}
