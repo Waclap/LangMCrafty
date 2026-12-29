@@ -3,22 +3,7 @@
 
 package net.waclap.langmc.compiler
 
-/** 呼び出せる関数。[returnTypes] は、戻り値の型を返す順に並べたもので、戻り値が無ければ空。 */
-internal class Function(val name: String, val parameters: List<FunctionParameter>, val returnTypes: List<Type>) {
-	/** VM に登録するシグネチャ。 */
-	val signature = "$name(${parameters.joinToString(";") { it.type?.signature.orEmpty() }})" +
-		returnTypes.joinToString(";") { it.signature }
-}
-
-/**
- * 呼び出すときに値を渡す引数。
- *
- * @property type どの型の値も渡せる標準関数の引数では null。
- * @property default 引数が省略されたときに呼び出し、デフォルト値を計算する関数。省略できなければ null。
- */
-internal class FunctionParameter(val name: String, val type: Type?, val default: Function? = null)
-
-/** 検査済みの関数。[line] は定義の行。[locals] は、引数の値を入れる [parameters] も含む。 */
+/** 検査済みの関数。[line] は定義の行。[parameters] は、`this` があれば最初に含む。[locals] は、引数の値を入れる [parameters] も含む。 */
 internal class CheckedFunction(
 	val line: Int,
 	val function: Function,
@@ -26,6 +11,13 @@ internal class CheckedFunction(
 	val statements: List<CheckedStatement>,
 	val locals: Locals,
 )
+
+/**
+ * 上書きか実装をした元の関数の [signature] で呼び出されたときに、戻り値の型が違う [target] を呼び出す関数。
+ *
+ * VM は、戻り値の型も含むシグネチャで関数を探すので、[target] と同じクラスか、その子クラスに登録する。[line] は、エラーに表示する行。
+ */
+internal class BridgeFunction(val line: Int, val signature: String, val target: Function)
 
 /**
  * ローカル変数。
@@ -50,6 +42,8 @@ internal class Locals {
 		private set
 	var stringCount = 0
 		private set
+	var objectCount = 0
+		private set
 
 	/**
 	 * 実行する直前のコマンドと、適用する直前の修飾を置く一時変数。
@@ -62,6 +56,7 @@ internal class Locals {
 		val holder = when (type) {
 			Type.LONG, Type.DOUBLE -> longCount++
 			Type.STRING -> stringCount++
+			is Type.Reference, Type.NULL -> objectCount++
 			else -> 0
 		}
 		return LocalVariable(type, isReadOnly, hasInitialValue, variableCount++, holder)
@@ -144,7 +139,8 @@ internal class Selection<T>(val subject: CheckedExpression, val variable: LocalV
 /**
  * `when` の `case` か `else`。`else` では、[values] が null。
  *
- * 調べる値は、[values] のそれぞれの型に変換してから比べる。
+ * 調べる値は、[values] のそれぞれの型に変換してから比べる。[CheckedExpression.Null] と [CheckedExpression.CaseType] では、変換せずに、null かどうかとクラスだけを調べる。
+ * [CheckedExpression.CaseCondition] では、条件だけを調べる。
  */
 internal class CheckedCase<T>(val values: List<CheckedExpression>?, val content: T)
 
@@ -172,9 +168,12 @@ internal sealed interface CheckedExpression {
 	/** [value] は、[type] に対応する Kotlin の型の値。 */
 	class Constant(override val line: Int, override val type: Type, val value: Any) : CheckedExpression
 
-	class Variable(override val line: Int, val variable: LocalVariable) : CheckedExpression {
-		override val type = variable.type
+	class Null(override val line: Int) : CheckedExpression {
+		override val type = Type.NULL
 	}
+
+	/** [variable] の値。[type] は、[variable] の型か、確認によって絞り込んだ型。 */
+	class Variable(override val line: Int, val variable: LocalVariable, override val type: Type = variable.type) : CheckedExpression
 
 	/** [value] の型は [type] と同じ。[operator] は [UnaryOperator.PLUS] にならない。 */
 	class Unary(
@@ -194,6 +193,55 @@ internal sealed interface CheckedExpression {
 	) : CheckedExpression {
 		override val type = if (operator.isComparison) Type.BOOL else left.type
 	}
+
+	/** オブジェクトの [value] が null か。 */
+	class IsNull(override val line: Int, val value: CheckedExpression) : CheckedExpression {
+		override val type = Type.BOOL
+	}
+
+	/** オブジェクトの [left] と [right] が、同じインスタンスか、どちらも null か。 */
+	class IsSame(override val line: Int, val left: CheckedExpression, val right: CheckedExpression) : CheckedExpression {
+		override val type = Type.BOOL
+	}
+
+	/** オブジェクトの [value] が、[checkedType] のクラスか、その子クラスのインスタンスか。null なら false。 */
+	class Is(override val line: Int, val value: CheckedExpression, val checkedType: Type.Reference) : CheckedExpression {
+		override val type = Type.BOOL
+	}
+
+	/** [CheckedCase.values] にだけあり、調べる値が、[type] のクラスか、その子クラスのインスタンスのときに合う。 */
+	class CaseType(override val line: Int, override val type: Type.Reference) : CheckedExpression
+
+	/** [CheckedCase.values] にだけあり、`bool` の [condition] が true のときに合う。[condition] は、[Selection.variable] の値を使う。 */
+	class CaseCondition(override val line: Int, val condition: CheckedExpression) : CheckedExpression {
+		override val type = Type.BOOL
+	}
+
+	/** オブジェクトの [value] を、そのまま [type] の値として返す。null でも [type] のインスタンスでもなければ、例外になる。 */
+	class Cast(override val line: Int, override val type: Type.Reference, val value: CheckedExpression) : CheckedExpression
+
+	/**
+	 * `?.` の後のメンバーの使用。[receiver] の値を [variable] に入れ、null でなければ [access] を計算する。
+	 *
+	 * [access] の値が無いか、オブジェクトなら、どこにでも書ける。ほかの型なら、[Elvis.left] か、結果を捨てる文にだけある。
+	 */
+	class SafeAccess(
+		override val line: Int,
+		val receiver: CheckedExpression,
+		val variable: LocalVariable,
+		val access: CheckedExpression,
+	) : CheckedExpression {
+		override val type = access.type.withNull
+		override val valueTypes = access.valueTypes.map { it.withNull }
+	}
+
+	/** [left] が null なら [right]、そうでなければ [left] の値。プリミティブ型なら、[left] は [SafeAccess] で、両側の型は [type] と同じ。 */
+	class Elvis(
+		override val line: Int,
+		override val type: Type,
+		val left: CheckedExpression,
+		val right: CheckedExpression,
+	) : CheckedExpression
 
 	/** `bool` の [condition] で選んだ側だけを計算する。[whenTrue] と [whenFalse] の型は同じ。値が無いこともある。 */
 	class Conditional(
@@ -226,14 +274,38 @@ internal sealed interface CheckedExpression {
 		override val type = variable.type
 	}
 
-	/** [value] を [type] に変換する。 */
+	/** インスタンス [receiver] に保存されている、[field] の値。`get` は通さない。`static` 変数では、[receiver] は null。 */
+	class Field(override val line: Int, val receiver: CheckedExpression?, val field: FieldSymbol) : CheckedExpression {
+		override val type = field.type
+	}
+
+	/**
+	 * インスタンス [receiver] に保存する [field] の値の変更。`set` は通さない。`static` 変数では、[receiver] は null。[value] の型は、[field] の型と同じ。
+	 *
+	 * [line] は、代入先が書かれた行。[receiver] は [value] より後に読み出すので、[value] の計算で変わらない変数にする。
+	 */
+	class AssignField(
+		override val line: Int,
+		val receiver: Variable?,
+		val field: FieldSymbol,
+		val value: CheckedExpression,
+	) : CheckedExpression {
+		override val type = field.type
+	}
+
+	/** [constructor] のクラスのインスタンスの作成。[arguments] の型は、[Function.parameters] と同じ。 */
+	class New(override val line: Int, val constructor: Function, val arguments: List<CheckedExpression>) : CheckedExpression {
+		override val type = Type.Reference(constructor.owner)
+	}
+
+	/** [value] を [type] に変換する。オブジェクトでは、値を変えずに、親クラスか nullable 型として扱う。 */
 	class Convert(
 		override val line: Int,
 		override val type: Type,
 		val value: CheckedExpression,
 	) : CheckedExpression
 
-	/** [value] を、埋め込みと同じ規則で文字列にする。 */
+	/** プリミティブ型の [value] を、埋め込みと同じ規則で文字列にする。オブジェクトでは、代わりに [TO_STRING] を呼び出す。 */
 	class ToText(override val line: Int, val value: CheckedExpression) : CheckedExpression {
 		override val type = Type.STRING
 	}
@@ -243,11 +315,17 @@ internal sealed interface CheckedExpression {
 		override val type = Type.STRING
 	}
 
-	/** [function] の呼び出し。[arguments] の型は、[Function.parameters] と同じ。 */
+	/**
+	 * [function] の呼び出し。[arguments] の型は、[Function.parameters] と同じ。インスタンスの関数では、その前に `this` の値を加える。
+	 *
+	 * 親クラスのコンストラクターなら、`this` のインスタンスに対して実行する。
+	 * [isSuper] なら、`this` の実際のクラスで上書きされていても、[function] を実行する。
+	 */
 	class Call(
 		override val line: Int,
 		val function: Function,
 		val arguments: List<CheckedExpression>,
+		val isSuper: Boolean = false,
 	) : CheckedExpression {
 		override val valueTypes = function.returnTypes
 		override val type = when (valueTypes.size) {
@@ -257,10 +335,10 @@ internal sealed interface CheckedExpression {
 		}
 	}
 
-	/** [temporaries] を順に計算して一時変数に入れてから、それを使う [value] を計算する。値が無いことも、複数のこともある。 */
+	/** 一時変数への代入などの [steps] を順に実行して、その値を捨ててから、[value] を計算する。値が無いことも、複数のこともある。 */
 	class WithTemporaries(
 		override val line: Int,
-		val temporaries: List<Assign>,
+		val steps: List<CheckedExpression>,
 		val value: CheckedExpression,
 	) : CheckedExpression {
 		override val type = value.type

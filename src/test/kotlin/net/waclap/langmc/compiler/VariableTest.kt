@@ -269,23 +269,11 @@ class VariableTest {
 	fun `まだ対応していない宣言と代入を、そのことを示すエラーにする`() {
 		val errors = mapOf(
 			"val (e, _) = f()" to "(",
-			"val g: Player = 1" to "Player",
-			"val h: none = 1" to "none",
-			"val i: int? = null" to "?",
+			"val g: List<int> = 1" to "<",
+			"val h: a.Box<int>? = 1" to "<",
 			"val j: int[] = [1]" to "[",
 			"val k: (int): int = 1" to "(",
-			"val l2 = null" to "null",
-			"val m = this" to "this",
-			"val n = (Player) 1" to "(Player)",
-			"val static o: int = 1" to "static",
-			"var private static q = 1" to "private",
-			"const private S = 1" to "private",
-			"\$ r === 1" to "===",
-			"\$ r.x = 1" to ".",
-			"\$ ++r.x" to ".",
 			"\$ r[0]++" to "[",
-			"\$ this.x += 1" to "this",
-			"\$ (o + q + S) is y" to "is",
 		)
 
 		assertErrors(
@@ -293,6 +281,41 @@ class VariableTest {
 			*errors.values.mapIndexed { index, text -> error(index + 1, ErrorKind.UNSUPPORTED_SYNTAX, text) }
 				.toTypedArray(),
 		)
+	}
+
+	@Test
+	fun `クラスの外の変数と定数に付けた修飾子を、エラーにする`() = assertErrors(
+		"val static o: int = 1\nvar private public q = 1\nconst private S = 1\nfun f():\n    val open p: string = q + o + S\nval public = 1",
+		error(1, ErrorKind.MISPLACED_MODIFIER, "static", "val"),
+		error(2, ErrorKind.CONFLICTING_MODIFIERS, "private", "public"),
+		error(2, ErrorKind.MISPLACED_MODIFIER, "private", "var"),
+		error(3, ErrorKind.MISPLACED_MODIFIER, "private", "const"),
+		error(5, ErrorKind.MISPLACED_MODIFIER, "open", "val"),
+		error(5, ErrorKind.TOP_LEVEL_VARIABLE, "q"),
+		error(5, ErrorKind.TOP_LEVEL_VARIABLE, "o"),
+	)
+
+	@Test
+	fun `プリミティブ型の値のメンバーへの代入には、まだ対応していない`() = assertErrors(
+		"val r = 1\n\$ r.x = 1\n\$ ++r.x",
+		error(2, ErrorKind.UNSUPPORTED_SYNTAX, "."), error(3, ErrorKind.UNSUPPORTED_SYNTAX, "."),
+	)
+
+	@Test
+	fun `存在しない型名を、書かれた行のエラーにする`() {
+		assertErrors(
+			"val a: Player = 1\nval b: none = 1\nvar c: a.b.Player\nconst D: unknown = 1\nfun f(\n    x: First,\n    y: Second? = 1\n) -> int, Third:\n    val z: Fourth\n    return 1, 2",
+			error(1, ErrorKind.UNKNOWN_CLASS, "Player"),
+			error(2, ErrorKind.UNKNOWN_CLASS, "none"),
+			error(3, ErrorKind.UNKNOWN_CLASS, "a.b.Player"),
+			error(4, ErrorKind.UNKNOWN_CLASS, "unknown"),
+			error(6, ErrorKind.UNKNOWN_CLASS, "First"),
+			error(7, ErrorKind.UNKNOWN_CLASS, "Second"),
+			error(8, ErrorKind.UNKNOWN_CLASS, "Third"),
+			error(9, ErrorKind.UNKNOWN_CLASS, "Fourth"),
+		)
+		assertErrors("val a: if = 1", error(1, ErrorKind.UNEXPECTED_TOKEN, "if"))
+		assertErrors("val a: b. = 1", error(1, ErrorKind.UNEXPECTED_TOKEN, "."))
 	}
 
 	@Test
@@ -305,7 +328,9 @@ class VariableTest {
 			"val x = 300b" to error(1, ErrorKind.NUMBER_OUT_OF_RANGE, "300b", "byte"),
 			"val x = print(1)" to error(1, ErrorKind.NO_RETURN_VALUE),
 			"val x" to error(1, ErrorKind.MISSING_TYPE_AND_VALUE, "x"),
-			"val x: Player = 1" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "Player"),
+			"val x: Player = 1" to error(1, ErrorKind.UNKNOWN_CLASS, "Player"),
+			"const x: Player = 1" to error(1, ErrorKind.UNKNOWN_CLASS, "Player"),
+			"val x: int? = 1" to error(1, ErrorKind.NULLABLE_PRIMITIVE, "int"),
 			"val _, x = f()" to error(1, ErrorKind.UNKNOWN_FUNCTION, "f"),
 			"val (_, x) = f()" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "("),
 			"const x" to error(1, ErrorKind.MISSING_CONSTANT_VALUE, "x"),
@@ -839,7 +864,7 @@ class VariableTest {
 		error(5, ErrorKind.INVALID_NAME, "if"),
 		error(6, ErrorKind.UNEXPECTED_END),
 		error(7, ErrorKind.INVALID_NAME, "_"),
-		error(8, ErrorKind.UNSUPPORTED_SYNTAX, "Player"),
+		error(8, ErrorKind.UNKNOWN_CLASS, "Player"),
 	)
 
 	@Test

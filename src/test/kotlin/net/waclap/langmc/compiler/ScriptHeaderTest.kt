@@ -24,7 +24,8 @@ class ScriptHeaderTest {
 		assertFalse(script.hasErrors)
 		assertEquals(emptyList(), checks)
 		assertNull(kit.vm.findClass(ScriptTestKit.CLASS_NAME))
-		assertEquals(CompileResult.Success, kit.compiler.compile(script))
+		val project = SourceProject("lmc/test", isShared = true, listOf(script))
+		assertEquals(mapOf("lmc/test" to emptyList()), kit.compile(project))
 		assertEquals(listOf("say a", "say"), checks)
 	}
 
@@ -85,9 +86,7 @@ class ScriptHeaderTest {
 		val errors = ScriptTestKit().compile(source, externalCommands = setOf("othermod"))
 
 		assertEquals(
-			CompileResult.Failure(
-				listOf(error(1, ErrorKind.INVALID_OPERANDS, "+", "int", "bool"), error(1, ErrorKind.UNKNOWN_VARIABLE, "x")),
-			),
+			listOf(error(1, ErrorKind.INVALID_OPERANDS, "+", "int", "bool"), error(1, ErrorKind.UNKNOWN_VARIABLE, "x")),
 			errors,
 		)
 	}
@@ -158,7 +157,7 @@ class ScriptHeaderTest {
 
 		for ((source, className) in sources) {
 			val kit = ScriptTestKit()
-			assertEquals(CompileResult.Success, kit.compile(SourceFile(className, "Test.lmc", source)), source)
+			assertEquals(emptyList(), kit.compile(SourceFile(className, "Test.lmc", source)), source)
 			kit.vm.confirm()
 			kit.vm.invokeStatic(className, "main()I")
 			assertEquals(listOf("say a"), kit.commands, source)
@@ -178,7 +177,7 @@ class ScriptHeaderTest {
 	@Test
 	fun `package の位置の間違いと重複をエラーにする`() {
 		for (first in listOf("say a", "val x = 1", "import a.B", "pass")) {
-			val expected = listOf(error(1, ErrorKind.UNSUPPORTED_LINE, "import")).filter { first.startsWith("import") }
+			val expected = listOf(error(1, ErrorKind.UNKNOWN_CLASS, "a.B")).filter { first.startsWith("import") }
 			assertErrors("a.Hello", "$first\npackage a", *expected.toTypedArray(), error(2, ErrorKind.MISPLACED_HEADER, "package"))
 		}
 		assertErrors("a.Hello", "fun f():\n    pass\npackage a", error(3, ErrorKind.MISPLACED_HEADER, "package"))
@@ -235,9 +234,9 @@ class ScriptHeaderTest {
 	fun `package と import の後に args を書ける`() {
 		val kit = ScriptTestKit()
 		val source = "# a\npackage a\n\n# b\nargs: (x: int)\nsay §x".withDollars()
-		assertEquals(CompileResult.Success, kit.compile(SourceFile("a.Hello", "Test.lmc", source)))
+		assertEquals(emptyList(), kit.compile(SourceFile("a.Hello", "Test.lmc", source)))
 
-		assertErrors("Hello", "import a.B\nargs: (x: int)\n§ x", error(1, ErrorKind.UNSUPPORTED_LINE, "import"))
+		assertErrors("a.Hello", "package a\nimport b.*\nimport b.C\nargs: (x: int)\n§ x", error(2, ErrorKind.UNKNOWN_PACKAGE, "b"), error(3, ErrorKind.UNKNOWN_PACKAGE, "b"))
 		ScriptTestKit().load("args: ()\nsay a")
 	}
 
@@ -258,7 +257,7 @@ class ScriptHeaderTest {
 
 	@Test
 	fun `args に使えない型をエラーにし、残りの引数も調べる`() {
-		for (type in listOf("char", "byte", "short", "Entity", "Vec3", "Entity[]", "int[]", "int?", "string[][]", "List<int>")) {
+		for (type in listOf("char", "byte", "short", "Entity", "Vec3", "Entity[]", "int[]", "int?", "string[][]", "List<int>", "lmc.mc.Entity", "lmc.mc.Entity[]")) {
 			assertErrors("Hello", "args: (a: $type, b: int)\n§ a + b\nfun f():\n    § a", error(1, ErrorKind.UNSUPPORTED_ARGS_TYPE, type))
 		}
 		assertErrors(
@@ -272,7 +271,7 @@ class ScriptHeaderTest {
 		assertErrors("Hello", "say a\nargs: (x: int)\n§ x + 1", error(2, ErrorKind.MISPLACED_HEADER, "args"))
 		assertErrors("Hello", "fun f():\n    § x\nargs: (x: int)", error(3, ErrorKind.MISPLACED_HEADER, "args"))
 		assertErrors("Hello", "if true:\n    args: (x: int)\n    § x", error(2, ErrorKind.MISPLACED_HEADER, "args"))
-		assertErrors("Hello", "say a\nimport a.B\nargs: (x: int)", error(2, ErrorKind.UNSUPPORTED_LINE, "import"), error(3, ErrorKind.MISPLACED_HEADER, "args"))
+		assertErrors("Hello", "say a\nimport a.B\nargs: (x: int)", error(2, ErrorKind.MISPLACED_HEADER, "import"), error(2, ErrorKind.UNKNOWN_PACKAGE, "a"), error(3, ErrorKind.MISPLACED_HEADER, "args"))
 		assertErrors("Hello", "args: (x: int)\nargs: (y: int, x: string)\n§ x + y", error(2, ErrorKind.DUPLICATE_HEADER, "args"))
 		assertErrors("Hello", "say a\nargs: (x: int)\nargs: (x: int)", error(2, ErrorKind.MISPLACED_HEADER, "args"), error(3, ErrorKind.DUPLICATE_HEADER, "args"))
 		assertErrors("a.Hello", "args: (x: int)\npackage a", error(2, ErrorKind.MISPLACED_HEADER, "package"))

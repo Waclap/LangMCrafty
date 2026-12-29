@@ -38,7 +38,7 @@ internal class SourceLine(val number: Int, val source: String) {
 			"struct", "enum", "interface", "constructor", "L", "^",
 		)
 
-		val STATEMENT_KEYWORDS = setOf("$", "const", "val", "var", "fun", "return")
+		val STATEMENT_KEYWORDS = setOf("$", "const", "val", "var", "fun", "return", "class", "constructor")
 	}
 }
 

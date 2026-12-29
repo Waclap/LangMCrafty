@@ -237,7 +237,7 @@ class ErrorReportTest {
 			SourceFile("First", "a/first.lmc", "\$ 1 / 0"),
 			SourceFile("Second", "second.lmc", "\n\n\$ 2 ** -1"),
 		)
-		for (source in sources) assertEquals(CompileResult.Success, kit.compile(source))
+		assertEquals(emptyList(), kit.compile(*sources.toTypedArray()))
 		kit.vm.confirm()
 
 		val errors = sources.map { source ->
@@ -304,7 +304,7 @@ class ErrorReportTest {
 	@Test
 	fun `まだ対応していない構文は、コマンドとして実行せずにエラーにする`() {
 		val expectedKinds = mapOf(
-			"\$ count === 1" to ErrorKind.UNSUPPORTED_SYNTAX,
+			"\$ count in 1" to ErrorKind.UNSUPPORTED_SYNTAX,
 			"data(message: string)" to ErrorKind.UNSUPPORTED_LINE,
 		)
 
@@ -693,7 +693,9 @@ class ErrorReportTest {
 				val (int, long, string) = sizes.mapIndexed { index, size -> if (short == index) size - 1 else size }
 				if (minOf(int, long, string) < 0) continue
 				val name = "$int, $long, $string: $source"
-				val kit = ScriptTestKit(vm = Mcvm.create(intStackSize = int, longStackSize = long, stringStackSize = string))
+				// 標準クラスは、この大きさの VM では使えない。
+				val vm = Mcvm.create(intStackSize = int, longStackSize = long, stringStackSize = string)
+				val kit = ScriptTestKit(vm = vm, library = StandardLibrary(emptyList(), emptyMap()))
 				if (short < 0) {
 					kit.load(source.withDollars())
 					kit.run()
@@ -771,15 +773,13 @@ class ErrorReportTest {
 	/** [source] のコンパイルが例外を投げず、エラーがあれば、行の順に重複なく並ぶことを確かめる。 */
 	private fun assertNoException(source: String) {
 		val kit = ScriptTestKit()
-		val result = try {
+		val errors = try {
 			kit.compile(source)
 		} catch (e: Throwable) {
 			throw AssertionError("コンパイルが例外を投げた:\n$source", e)
 		}
-		if (result is CompileResult.Failure) {
-			val errors = result.errors
+		if (errors.isNotEmpty()) {
 			assertEquals(errors.distinct().sortedBy { it.line }, errors, source)
-			assertTrue(errors.isNotEmpty(), source)
 			assertTrue(errors.all { it.line in 1..source.lines().size }, "$errors\n$source")
 			assertNull(kit.vm.findClass(ScriptTestKit.CLASS_NAME), source)
 		} else {

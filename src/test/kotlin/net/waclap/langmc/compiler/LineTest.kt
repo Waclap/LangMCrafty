@@ -38,19 +38,14 @@ class LineTest {
 	@Test
 	fun `まだ対応していないキーワードの行を、キーワードと行番号つきでエラーにする`() {
 		val heads = mapOf(
-			"import a.B" to "import",
 			"for 0..<10: (i)" to "for",
 			"try:" to "try",
 			"catch e: Exception:" to "catch",
 			"finally:" to "finally",
 			"throw new Exception()" to "throw",
 			"command public log:" to "command",
-			"class Counter" to "class",
 			"struct Message" to "struct",
 			"enum Type" to "enum",
-			"interface Vector3" to "interface",
-			"constructor():" to "constructor",
-			"L" to "L",
 			"^ x" to "^",
 			"data(message: string)" to "data",
 			"data<T>(value: T)" to "data",
@@ -68,7 +63,8 @@ class LineTest {
 			"1..2" to ".",
 			"{1, 2}" to "{",
 			"{ a, b -> a + b }" to "{",
-			"new Int(1)" to "new",
+			"new Int[1]" to "[",
+			"new Box<Int>()" to "<",
 			"\"1\".toInt()" to ".",
 			// 前置詞付き引数。
 			"f(at \"0 70 0\")" to "at",
@@ -78,7 +74,6 @@ class LineTest {
 			"f(at !b)" to "at",
 			"f(at {1, 2})" to "at",
 			"f(x !in y)" to "!",
-			"f(x !is Player)" to "!",
 			// infix 関数の呼び出し。
 			"a dot b" to "dot",
 			"1 + a dot -b * 2" to "dot",
@@ -198,7 +193,7 @@ class LineTest {
 	@Test
 	fun `対応していない構文のブロックを飛ばし、その後の行を続けて調べる`() {
 		val source = """
-			class Counter:
+			struct Counter:
 			    val count = 0
 
 			# コメント
@@ -213,7 +208,7 @@ class LineTest {
 		""".trimIndent()
 
 		assertEquals(
-			listOf(unsupported(1, "class"), unsupported(9, "try"), unsupported(12, "throw")),
+			listOf(unsupported(1, "struct"), unsupported(9, "try"), unsupported(12, "throw")),
 			compileErrors(source),
 		)
 	}
@@ -480,7 +475,7 @@ class LineTest {
 			CompileError("Test.lmc", line, ErrorKind.UNSUPPORTED_SYNTAX, listOf(text))
 
 		assertErrors("val x = 1\n  .f()\n.g()\n\$ 1 2", error(2, "."), unexpected(4, "2"))
-		assertErrors("val x = 1 // a\n\n  # b\n    ?.f(\n1)\n\$ 1 2", error(4, "?."), unexpected(6, "2"))
+		assertErrors("val x = 1 // a\n\n  # b\n    ?.f(\n1)\n\$ 1 2", CompileError("Test.lmc", 4, ErrorKind.INVALID_OPERAND, listOf("?.", "int")), unexpected(6, "2"))
 		assertErrors("throw a\n.f(\n)\n\$ 1 2", unsupported(1, "throw"), unexpected(4, "2"))
 		assertEquals(listOf("say a", ".b"), run("say a\n.b"))
 	}
@@ -499,7 +494,7 @@ class LineTest {
 		assertErrors("\$ print(1]\n\$ 1 2", unclosed(1, "("), unexpected(2, "2"))
 		assertErrors("\$ print([1)\n\$ 1 2", unclosed(1, "["), unexpected(2, "2"))
 		assertErrors("\$ print({\n1)\n\$ 1 2", unclosed(1, "{"), unexpected(3, "2"))
-		assertErrors("class A(\n    val b = (\nval c = 1 2", unsupported(1, "class"), unexpected(3, "2"))
+		assertErrors("class A(\n    val b = (\nval c = 1 2", unclosed(1, "("), unclosed(2, "("), unexpected(3, "2"))
 
 		val quotes = "\"\"\""
 		assertErrors("\$ f($quotes\nfor\n$quotes, 1\n\$ 1 2", unclosed(1, "("), unexpected(4, "2"))

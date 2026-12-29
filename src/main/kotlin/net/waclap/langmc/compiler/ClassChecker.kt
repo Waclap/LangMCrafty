@@ -1,0 +1,436 @@
+// Copyright 2026 Waclap
+// SPDX-License-Identifier: Apache-2.0
+
+package net.waclap.langmc.compiler
+
+/**
+ * 1 つのファイルの宣言を調べた結果。
+ *
+ * @property functions トップレベルとクラスの `fun` の宣言と、その関数。書かれた順に並ぶ。
+ * @property callableFunctions 名前だけで呼び出せる関数。間違いがあって呼び出し方が分からないものは null。
+ * @property fields 読み取れたフィールドの宣言。名前が重複したものも含み、書かれた順に並ぶ。
+ * @property constants 読み取れたクラス定数の宣言。並び方は [fields] と同じ。
+ * @property constructors コンストラクターの宣言と、その関数。クラスの定義があって、コンストラクターが書かれていなければ、宣言は null。
+ */
+internal class Declarations(
+	val main: Function,
+	val functions: List<Pair<FunctionDeclaration, Function>>,
+	val callableFunctions: Map<String, Function?>,
+	val fields: List<DeclaredField>,
+	val constants: List<DeclaredConstant>,
+	val constructors: List<Pair<ConstructorDeclaration?, Function>>,
+)
+
+/** フィールドの宣言と、そのうち検査する `get` と `set`。無ければ null。 */
+internal data class DeclaredField(
+	val declaration: FieldDeclaration,
+	val symbol: FieldSymbol,
+	val getter: AccessorDeclaration?,
+	val setter: AccessorDeclaration?,
+)
+
+/** クラス定数の宣言。 */
+internal data class DeclaredConstant(val declaration: FieldDeclaration, val symbol: ConstantSymbol)
+
+/** [scopes] のすべてのファイルの親クラスとインターフェースを決め、それらを使うクラスより前になるように並べ直す。 */
+internal fun resolveParents(scopes: List<FileScope>): List<FileScope> {
+	for (scope in scopes) resolveParent(scope)
+	val circular = findCircularClasses(scopes.map { it.file })
+	for (scope in scopes) {
+		if (scope.file !in circular) continue
+		val reference = scope.script.script.classDeclaration?.parents?.find { it?.isExtended == true } ?: continue
+		scope.report(reference.line, ErrorKind.CIRCULAR_INHERITANCE, scope.file.name)
+		scope.file.parent = null
+		scope.file.hasUnknownParent = true
+	}
+	val scopeOf = scopes.associateBy { it.file }
+	val ordered = linkedSetOf<ClassSymbol>()
+	for (scope in scopes) ordered += scope.file.lineage.filter { it !in ordered }.toList().asReversed()
+	return ordered.map(scopeOf::getValue)
+}
+
+private fun resolveParent(scope: FileScope) {
+	val definition = scope.script.script.classDeclaration ?: return
+	val references = definition.parents
+	val extended = references.filter { it?.isExtended == true }
+	extended.getOrNull(1)?.let { scope.report(it.line, ErrorKind.MULTIPLE_PARENTS) }
+	// 読み取れなかった `L` の行には、親クラスが書かれているかもしれない。
+	if (extended.isEmpty() && null !in references) scope.file.parent = scope.useObjectClass(definition.line)
+	for (reference in references) {
+		val symbol = reference?.let { scope.resolveDefinition(it.line, it.name) }
+		if (reference == null || symbol == null) {
+			scope.file.hasUnknownParent = true
+		} else if (reference.isExtended != (symbol.kind == ClassKind.CLASS)) {
+			scope.report(reference.line, ErrorKind.INVALID_PARENT, symbol.name, if (reference.isExtended) "class" else "interface")
+			scope.file.hasUnknownParent = true
+		} else if (!reference.isExtended) {
+			if (symbol !in scope.file.interfaces) scope.file.interfaces += symbol
+		} else if (extended.size > 1) {
+			// どちらを継承するつもりか分からない。
+			scope.file.hasUnknownParent = true
+		} else {
+			if (!symbol.isOpen) scope.report(reference.line, ErrorKind.CLASS_NOT_OPEN, symbol.name)
+			scope.file.parent = symbol
+		}
+	}
+}
+
+/** [files] のうち、親クラスをたどると自分自身に戻るもの。 */
+private fun findCircularClasses(files: List<ClassSymbol>): Set<ClassSymbol> {
+	val visited = mutableSetOf<ClassSymbol>()
+	val circular = mutableSetOf<ClassSymbol>()
+	for (file in files) {
+		val path = linkedSetOf<ClassSymbol>()
+		var symbol: ClassSymbol? = file
+		while (symbol != null && symbol !in visited && path.add(symbol)) symbol = symbol.parent
+		if (symbol in path) circular += path.dropWhile { it != symbol }
+		visited += path
+	}
+	return circular
+}
+
+/**
+ * [scope] のファイルの宣言を調べ、ほかのファイルからも使えるようにする。親クラスから順に調べる。関数の中身は [Checker] が調べる。
+ *
+ * [natives] は、`fun native` の処理がある関数の [Function.nativeKey]。`fun native` を書けない、利用者のファイルでは null。
+ */
+internal class ClassChecker(private val scope: FileScope, private val natives: Set<String>?) {
+	private val functions = mutableMapOf<String, Function?>()
+
+	/** [functions] のうち、読み取れない `fun` の行にあり、関数の名前かもしれないだけのもの。 */
+	private val uncertainNames = mutableSetOf<String>()
+	private val isInterface = scope.file.kind == ClassKind.INTERFACE
+
+	fun check(): Declarations {
+		val script = scope.script.script
+		checkPackage(script.packageDeclaration)
+		val definition = script.classDeclaration
+		if (definition != null) checkClassModifiers(definition)
+		val methods = definition?.functions.orEmpty().toSet()
+		val declared = (script.functions + methods).sortedBy { it.line }.map { declaration ->
+			val isMethod = declaration in methods
+			checkFunctionModifiers(declaration, definition.takeIf { isMethod })
+			declaration to declareFunction(declaration, isMethod)
+		}
+		val main = createFunction("main", script.parameters, listOf(Type.INT))
+		val isCallable = checkParameters(script.parameters)
+		scope.file.main = main.takeIf { isCallable && !scope.file.isUnreadable }
+		val methodNames = methods.flatMap { it.header.otherNames + it.header.name }.toSet()
+		scope.file.functions = functions.filterKeys { it in methodNames }
+		val (constants, fields) = definition?.fields.orEmpty().partition { it.kind == DeclarationKind.CONST }
+		val declaredFields = declareFields(fields)
+		val declaredConstants = declareConstants(constants, fields)
+		return Declarations(main, declared, functions, declaredFields, declaredConstants, definition?.takeUnless { isInterface }?.let(::declareConstructors).orEmpty())
+	}
+
+	private fun checkClassModifiers(definition: ClassDeclaration) {
+		val modifiers = definition.modifiers.orEmpty()
+		if (isInterface) return reportMisplaced(definition.line, modifiers - setOf(Modifier.PUBLIC, Modifier.PRIVATE), "interface")
+		val kind = if (Modifier.ABSTRACT in modifiers) Modifier.ABSTRACT else Modifier.OPEN
+		reportMisplaced(definition.line, modifiers - setOf(Modifier.PUBLIC, Modifier.PRIVATE, kind), "class")
+	}
+
+	/** [definition] は、関数を定義したクラス。トップレベルの `fun` では null。 */
+	private fun checkFunctionModifiers(declaration: FunctionDeclaration, definition: ClassDeclaration?) {
+		val modifiers = declaration.modifiers
+		val isNative = Modifier.NATIVE in modifiers
+		if (isNative && natives == null) return scope.report(declaration.line, ErrorKind.NATIVE_IN_SCRIPT)
+		if (definition == null) return reportMisplaced(declaration.line, modifiers, "fun")
+
+		val name = declaration.header.name.orEmpty()
+		// 読み取れなかった行では、本体の有無も分からない。
+		val hasBody = if (declaration.header.returnTypes == null) null else declaration.body != null
+		if (isInterface) {
+			reportMisplaced(declaration.line, modifiers - setOf(Modifier.PUBLIC, Modifier.STATIC), "fun")
+			if (hasBody == true) scope.report(declaration.line, ErrorKind.UNEXPECTED_BODY, name)
+			return
+		}
+		val isAbstract = Modifier.ABSTRACT in modifiers
+		// 上書きできる種類の関数か。子クラスから見えない関数と `static` の関数は、上書きできない。
+		val isVirtual = modifiers.access != Access.PRIVATE && Modifier.STATIC !in modifiers
+		// クラスの修飾子を読み取れなければ、どの種類のクラスか分からない。
+		val canBeAbstract = scope.file.isAbstract || definition.modifiers == null
+		val canBeOpen = scope.file.isOpen || definition.modifiers == null
+		val misplaced = mutableListOf<Modifier>()
+		if (Modifier.OPEN in modifiers && (isAbstract || !isVirtual || !canBeOpen)) misplaced += Modifier.OPEN
+		if (isAbstract && !isVirtual && canBeAbstract) misplaced += Modifier.ABSTRACT
+		if (isAbstract && isNative) misplaced += Modifier.NATIVE
+		reportMisplaced(declaration.line, misplaced, "fun")
+
+		if (isAbstract && !canBeAbstract) scope.report(declaration.line, ErrorKind.ABSTRACT_IN_CONCRETE_CLASS, name)
+		if ((isAbstract || isNative) && hasBody == true) scope.report(declaration.line, ErrorKind.UNEXPECTED_BODY, name)
+		if (!isAbstract && !isNative && hasBody == false) scope.report(declaration.line, ErrorKind.MISSING_BODY, name)
+	}
+
+	private fun reportMisplaced(line: Int, modifiers: Collection<Modifier>, target: String) {
+		for (modifier in modifiers) scope.report(line, ErrorKind.MISPLACED_MODIFIER, modifier.keyword, target)
+	}
+
+	/** [declarations] のフィールドを決め、名前で使えるようにする。省略された型は、[inferFieldTypes] が決める。 */
+	private fun declareFields(declarations: List<FieldDeclaration>): List<DeclaredField> {
+		val fields = mutableMapOf<String, FieldSymbol>()
+		val declared = mutableListOf<DeclaredField>()
+		for (declaration in declarations) {
+			val name = declaration.name
+			if (!declaration.isValid) {
+				fields.putIfAbsent(name, createUnknownField(name))
+				continue
+			}
+			val field = if (isInterface) declareProperty(declaration) else declareField(declaration)
+			declared += field
+			val inherited = scope.file.superclasses.drop(1).firstNotNullOfOrNull { it.fields[name] }
+			if (name in fields) {
+				scope.report(declaration.line, ErrorKind.DUPLICATE_MEMBER, name)
+			} else if (inherited != null) {
+				scope.report(declaration.line, ErrorKind.INHERITED_NAME, name, inherited.owner.name)
+			}
+			// `get` の無い `override` は、[ImplementationChecker] が報告する。
+			val isIncomplete = Modifier.OVERRIDE in declaration.modifiers && field.getter == null
+			// どの宣言のつもりか分からないので、使う場所の間違いを報告しない。
+			fields[name] = if (name in fields || isIncomplete) createUnknownField(name) else field.symbol
+		}
+		scope.file.fields = fields
+		return declared
+	}
+
+	/** [declarations] の定数を、名前で使えるようにする。[fields] は、[declareFields] で決めた後のフィールドの宣言。値は、[evaluateConstants] が決める。 */
+	private fun declareConstants(declarations: List<FieldDeclaration>, fields: List<FieldDeclaration>): List<DeclaredConstant> {
+		// 読み取れなかった宣言は、すでに報告している。
+		val fieldLines = fields.filter { it.isValid }.associate { it.name to it.line }
+		val topLevelLines = scope.script.script.statements.filterIsInstance<Statement.Declare>()
+			.filter { it.kind == DeclarationKind.CONST }.associate { it.name to it.line }
+		val constants = mutableMapOf<String, ConstantSymbol>()
+		val declared = declarations.map { declaration ->
+			val name = declaration.name
+			reportMisplaced(declaration.line, declaration.modifiers.filter { it.access == null }, declaration.kind.keyword)
+			val symbol = ConstantSymbol(scope.file, name, declaration.modifiers.access ?: Access.PUBLIC, declaration.line)
+			val duplicateLine = fieldLines[name] ?: constants[name]?.line
+			if (duplicateLine == null) {
+				constants[name] = symbol
+			} else {
+				scope.report(maxOf(declaration.line, duplicateLine), ErrorKind.DUPLICATE_MEMBER, name)
+				// どの宣言のつもりか分からないので、使う場所の間違いを報告しない。
+				constants[name] = ConstantSymbol(scope.file, name, Access.PUBLIC, declaration.line).apply { value = null }
+			}
+			topLevelLines[name]?.let { scope.report(maxOf(declaration.line, it), ErrorKind.DUPLICATE_MEMBER, name) }
+			scope.file.lineage.drop(1).firstNotNullOfOrNull { it.constants[name] }
+				?.let { scope.report(declaration.line, ErrorKind.INHERITED_NAME, name, it.owner.name) }
+			DeclaredConstant(declaration, symbol)
+		}
+		scope.file.constants = constants
+		return declared
+	}
+
+	private fun createUnknownField(name: String) =
+		FieldSymbol(scope.file, name, Access.PUBLIC, Access.PUBLIC, isReadOnly = false).apply { knownType = Type.UNKNOWN }
+
+	/** インターフェースのプロパティ。実装するクラスの `get` で読み取る。 */
+	private fun declareProperty(declaration: FieldDeclaration): DeclaredField {
+		reportMisplaced(declaration.line, declaration.modifiers - Modifier.PUBLIC, declaration.kind.keyword)
+		val access = Access.PUBLIC
+		val symbol = FieldSymbol(scope.file, declaration.name, access, access, isReadOnly = true, getterKind = access.methodKind)
+		symbol.knownType = scope.resolveType(declaration.type)
+		return DeclaredField(declaration, symbol, getter = null, setter = null)
+	}
+
+	private fun declareField(declaration: FieldDeclaration): DeclaredField {
+		val isReadOnly = declaration.kind == DeclarationKind.VAL
+		val isStatic = Modifier.STATIC in declaration.modifiers
+		// インターフェースのプロパティを実装できるのは、`val` だけ。
+		val misplacedModifiers = declaration.modifiers.filter { it.access == null && it != Modifier.STATIC && !(it == Modifier.OVERRIDE && isReadOnly) }
+		reportMisplaced(declaration.line, misplacedModifiers, declaration.kind.keyword)
+
+		val accessors = mutableMapOf<AccessorKind, AccessorDeclaration>()
+		for (accessor in declaration.accessors) {
+			val kind = accessor.kind
+			// 読み取りだけを制限することはできない。
+			val misplaced = accessor.modifiers.filter { it.access == null || kind == AccessorKind.GET }
+			reportMisplaced(accessor.line, misplaced, kind.keyword)
+			if (kind in accessors || kind == AccessorKind.SET && isReadOnly) {
+				scope.report(accessor.line, ErrorKind.INVALID_ACCESSOR, kind.keyword)
+			}
+			accessors.putIfAbsent(kind, accessor)
+		}
+
+		val access = declaration.modifiers.access ?: Access.PUBLIC
+		val setterAccess = maxOf(access, accessors[AccessorKind.SET]?.modifiers?.access ?: access)
+		val getter = accessors[AccessorKind.GET]?.takeIf { it.body != null }
+		val setter = accessors[AccessorKind.SET]?.takeIf { it.body != null }
+		val symbol = FieldSymbol(
+			scope.file,
+			declaration.name,
+			access,
+			setterAccess,
+			isReadOnly,
+			isStatic,
+			getter?.let { if (isStatic) FunctionKind.STATIC else access.methodKind },
+			setter?.let { if (isStatic) FunctionKind.STATIC else setterAccess.methodKind },
+			setter?.parameters.orEmpty(),
+		)
+		if (declaration.type != null) symbol.knownType = scope.resolveType(declaration.type)
+		symbol.isStored = getter == null || declaration.value != null
+		return DeclaredField(declaration, symbol, getter, setter)
+	}
+
+	/** [definition] のコンストラクターを決め、`new` で使えるようにする。 */
+	private fun declareConstructors(definition: ClassDeclaration): List<Pair<ConstructorDeclaration?, Function>> {
+		if (definition.constructors.isEmpty()) {
+			val function = createFunction(CONSTRUCTOR_NAME, emptyList(), emptyList(), FunctionKind.CONSTRUCTOR)
+			scope.file.constructor = function
+			return listOf(null to function)
+		}
+		return definition.constructors.mapIndexed { index, declaration ->
+			if (index > 0) scope.report(declaration.line, ErrorKind.MULTIPLE_CONSTRUCTORS)
+			reportMisplaced(declaration.line, declaration.modifiers, CONSTRUCTOR_NAME)
+			val function = createFunction(CONSTRUCTOR_NAME, declaration.parameters, emptyList(), FunctionKind.CONSTRUCTOR)
+			val hasValidParameters = checkParameters(declaration.parameters)
+			// どのコンストラクターのつもりか分からないときは、`new` の間違いを報告しない。
+			if (hasValidParameters && definition.constructors.size == 1) scope.file.constructor = function
+			declaration to function
+		}
+	}
+
+	/** スクリプト名が名前の規則に合い、[declaration] がフォルダの構成と一致することを確かめる。 */
+	private fun checkPackage(declaration: PackageDeclaration?) {
+		val names = scope.script.source.className.split('.')
+		for (name in names) {
+			if (!isValidName(name)) scope.report(1, ErrorKind.INVALID_SCRIPT_NAME, name)
+		}
+		val folders = names.dropLast(1)
+		val expected = folders.joinToString(".")
+		when {
+			folders.isEmpty() -> if (declaration != null) scope.report(declaration.line, ErrorKind.UNEXPECTED_PACKAGE)
+			// フォルダの名前を直すと、正しい `package` も変わる。
+			!folders.all(::isValidName) -> {}
+			declaration == null -> scope.report(1, ErrorKind.MISSING_PACKAGE, expected)
+			declaration.name != null && declaration.name != expected ->
+				scope.report(declaration.line, ErrorKind.PACKAGE_MISMATCH, expected)
+		}
+	}
+
+	/** [declaration] の引数と戻り値の型を決め、名前で呼び出せるようにする。 */
+	private fun declareFunction(declaration: FunctionDeclaration, isMethod: Boolean): Function {
+		val header = declaration.header
+		val returnTypes = header.returnTypes?.map(scope::resolveType) ?: listOf(Type.UNKNOWN)
+		val isStatic = !isMethod || Modifier.STATIC in declaration.modifiers
+		// インターフェースの関数は、修飾子が無くても `public` で、本体が無い。
+		val modifiers = if (isMethod && isInterface) setOf(Modifier.ABSTRACT) else declaration.modifiers
+		val access = modifiers.access ?: Access.PUBLIC
+		val kind = if (isStatic) FunctionKind.STATIC else access.methodKind
+		val overridden = if (isMethod) findOverridden(header.name.orEmpty()) else emptyList()
+		val function = createFunction(header.name.orEmpty(), header.parameters, returnTypes, kind, modifiers, overridden)
+		checkNative(declaration.line, function)
+		// どの名前のつもりか分からないので、どれを呼び出してもエラーを追加しない。
+		for (name in header.otherNames) {
+			if (name in functions) continue
+			functions[name] = null
+			uncertainNames += name
+		}
+		val name = header.name ?: return function
+		val isReserved = name == "main" || name in STANDARD_FUNCTIONS
+		// 継承した関数は、トップレベルの `fun` では上書きできない。
+		val isDuplicate = name in functions && !uncertainNames.remove(name) || !isMethod && findInherited(name) != null
+		if (isReserved) {
+			scope.report(declaration.line, ErrorKind.RESERVED_FUNCTION_NAME, name)
+		} else if (isDuplicate) {
+			scope.report(declaration.line, ErrorKind.DUPLICATE_FUNCTION, name)
+		} else if (isMethod && !isInterface && header.returnTypes != null) {
+			checkOverride(declaration, function, overridden)
+		}
+		val isOverride = Modifier.OVERRIDE in declaration.modifiers
+		val hasValidParameters = checkParameters(header.parameters, isOverride)
+		// デフォルト値は、上書きの元の関数にだけ書かれている。
+		val hasUnknownDefaults = isOverride && header.parameters.isNotEmpty() && isUnknownInherited(name)
+		// どの定義や引数のつもりか分からないときは、呼び出しの間違いを報告しない。
+		val isUnknown = isReserved || isDuplicate || Type.UNKNOWN in function.returnTypes || !hasValidParameters || hasUnknownDefaults
+		functions[name] = if (isUnknown) null else function
+		return function
+	}
+
+	/** [function] が `fun native` なら、対応する処理があることを確かめる。型に間違いがあれば、どの処理か分からないので調べない。 */
+	private fun checkNative(line: Int, function: Function) {
+		if (!function.isNative || function.isAbstract || natives == null || function.nativeKey in natives) return
+		val types = function.parameters.map { it.type } + function.returnTypes
+		if (Type.UNKNOWN !in types) scope.report(line, ErrorKind.MISSING_NATIVE, function.nativeKey)
+	}
+
+	/** 親クラスかインターフェースの、このクラスで使える関数 [name]。無いか、間違いがあって呼び出し方が分からなければ null。 */
+	private fun findInherited(name: String): Function? =
+		scope.file.findParentFunctionOwner(name)?.functions?.get(name)?.takeIf { it.access != Access.PRIVATE }
+
+	/** このクラスの関数 [name] が上書きする関数。間違いがあって呼び出し方が分からないものは含まない。 */
+	private fun findOverridden(name: String): List<Function> {
+		// 親クラスの関数が実装しているインターフェースとの違いは、そのクラスで報告する。
+		val checked = scope.file.findParentFunctionOwner(name)?.lineage?.toSet().orEmpty()
+		val interfaces = scope.file.allInterfaces.filter { it !in checked }
+		return listOfNotNull(findInherited(name)) + interfaces.mapNotNull { it.functions[name] }
+	}
+
+	/** [declaration] の [function] が、[overridden] を正しく上書きしていることを確かめる。 */
+	private fun checkOverride(declaration: FunctionDeclaration, function: Function, overridden: List<Function>) {
+		val line = declaration.line
+		val name = function.name
+		val isOverride = Modifier.OVERRIDE in declaration.modifiers
+		if (isOverride && overridden.isEmpty() && !isUnknownInherited(name)) scope.report(line, ErrorKind.NOTHING_TO_OVERRIDE, name)
+		val original = overridden.find { !it.isOpen } ?: overridden.firstOrNull() ?: return
+		if (!original.isOpen) return scope.report(line, ErrorKind.OVERRIDE_NOT_OPEN, name, original.owner.name)
+		val isStatic = function.kind == FunctionKind.STATIC
+		// `override` を付けても上書きできないので、先に調べる。
+		if (isStatic && overridden.any { it.kind != FunctionKind.STATIC }) return reportMisplaced(line, listOf(Modifier.STATIC), "fun")
+		if (!isOverride) return scope.report(line, ErrorKind.MISSING_OVERRIDE, name, original.owner.name)
+		if (!isStatic && overridden.any { it.kind == FunctionKind.STATIC }) {
+			return scope.report(line, ErrorKind.MISSING_MODIFIER, Modifier.STATIC.keyword, name)
+		}
+		if (name == EQUALS && Modifier.OPERATOR !in declaration.modifiers) {
+			scope.report(line, ErrorKind.MISSING_MODIFIER, Modifier.OPERATOR.keyword, name)
+		}
+		overridden.find { function.access > it.access }
+			?.let { scope.report(line, ErrorKind.NARROWER_ACCESS, name, it.access.name.lowercase()) }
+		overridden.find { !(function matches it) }
+			?.let { scope.report(line, ErrorKind.OVERRIDE_MISMATCH, name, it.owner.name, it.sourceSignature) }
+		for (parameter in declaration.header.parameters) {
+			if (parameter.default != null) scope.report(parameter.line, ErrorKind.OVERRIDE_DEFAULT_VALUE, parameter.name)
+		}
+	}
+
+	/** 関数 [name] を継承しているかもしれないが、間違いがあって分からないか。 */
+	private fun isUnknownInherited(name: String): Boolean =
+		scope.file.hasUnknownInheritance || scope.file.lineage.drop(1).any { name in it.functions && it.functions[name] == null }
+
+	/** [parameters] に値を渡す方法が決まれば true。デフォルト値の無い引数が、デフォルト値の書かれた引数より後にあれば報告する。 */
+	private fun checkParameters(parameters: List<Parameter>, isOverride: Boolean = false): Boolean {
+		val required = parameters.dropWhile { it.default == null }.find { it.default == null }
+		// 名前の重複は、引数を変数として宣言するときに報告する。上書きする関数には、デフォルト値そのものを書けない。
+		if (required == null || isOverride) return parameters.distinctBy { it.name }.size == parameters.size
+		scope.report(required.line, ErrorKind.MISSING_DEFAULT_VALUE, required.name)
+		return false
+	}
+
+	/** [declarations] の引数を持つ関数を作る。[overridden] は、上書きする関数。 */
+	private fun createFunction(
+		name: String,
+		declarations: List<Parameter>,
+		returnTypes: List<Type>,
+		kind: FunctionKind = FunctionKind.STATIC,
+		modifiers: Set<Modifier> = emptySet(),
+		overridden: List<Function> = emptyList(),
+	): Function {
+		val parameters = declarations.mapIndexed { index, parameter ->
+			val type = scope.resolveType(parameter.type)
+			// `:` は言語の名前に使えないので、スクリプトの関数と重ならない。
+			val default = parameter.default?.let { Function(scope.file, "$name:${parameter.name}", emptyList(), listOf(type)) }
+			val originalDefault = overridden.firstNotNullOfOrNull { it.parameters.getOrNull(index)?.default }
+			FunctionParameter(parameter.name, type, originalDefault ?: default)
+		}
+		val isAbstract = Modifier.ABSTRACT in modifiers
+		val isOpen = isAbstract || Modifier.OPEN in modifiers
+		return Function(scope.file, name, parameters, returnTypes, kind, modifiers.access ?: Access.PUBLIC, isOpen, isAbstract, Modifier.NATIVE in modifiers)
+	}
+}
+
+/** このアクセス修飾子が付いた、インスタンスの関数の種類。 */
+private val Access.methodKind: FunctionKind
+	get() = if (this == Access.PRIVATE) FunctionKind.PRIVATE else FunctionKind.VIRTUAL
+
+/** コンストラクターの、エラーに表示する名前。 */
+private const val CONSTRUCTOR_NAME = "constructor"

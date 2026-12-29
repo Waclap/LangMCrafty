@@ -88,6 +88,7 @@ class ScriptLoaderTest {
 		val project = Project(
 			"a",
 			"lmc/a",
+			isShared = true,
 			listOf(ScriptFile("A", "lmc/a/A.lmc", null), ScriptFile("B", "lmc/a/B.lmc", "unknown")),
 			"""{"load": ["A", "B"]}""",
 			listOf(unreadable),
@@ -115,6 +116,61 @@ class ScriptLoaderTest {
 	}
 
 	@Test
+	fun `止めたプロジェクトのクラスを使うプロジェクトも止め、関係の無いプロジェクトを動かす`() {
+		val loaded = load(
+			project("settings", "A" to "say ok", settings = """{"load": ["None"]}"""),
+			project("middle", "B" to "say ok\n§ A.main()", settings = """{"load": ["B"]}"""),
+			project("user", "C" to "§ B.main()", settings = """{"tick": ["C"]}""", isShared = false),
+			project("good", "D" to "§ E.main()", settings = """{"load": ["D"]}""", isShared = false),
+			project("base", "E" to "say ok"),
+		)
+
+		val stopped = "langmc.error.project_stopped"
+		assertEquals(
+			listOf(
+				LoadError("lmc/settings/settings.json", null, "langmc.settings.unknown_script", listOf("load", "None")),
+				LoadError("lmc/middle/B.lmc", 2, stopped, listOf("A", "lmc/settings")),
+				LoadError("lmc/user/C.lmc", 1, stopped, listOf("B", "lmc/settings")),
+			),
+			loaded.errors,
+		)
+		assertEquals(listOf("D"), loaded.load.map { it.name })
+		assertEquals(emptyList(), loaded.tick.map { it.name })
+	}
+
+	@Test
+	fun `重複したファイルと読み取れないファイルのクラスを使うプロジェクトも止める`() {
+		val unreadable = Project(
+			"u", "lmc/u", isShared = true, listOf(ScriptFile("U", "lmc/u/U.lmc", null)), null,
+			listOf(LoadError("lmc/u/U.lmc", null, "langmc.file.not_utf8")),
+		)
+		val loaded = load(
+			project("a", "Main" to "say ok"),
+			project("b", "Main" to "say ok"),
+			project("c", "C" to "§ Main.main(1)"),
+			project("d", "D" to "§ U.main(1)"),
+			unreadable,
+		)
+
+		assertEquals(
+			listOf(listOf("Main", "lmc/a"), listOf("U", "lmc/u")),
+			loaded.errors.filter { it.key == "langmc.error.project_stopped" }.map { it.args },
+		)
+		assertEquals(5, loaded.errors.size)
+	}
+
+	@Test
+	fun `共通側からワールド側のクラスを使うと、共通側だけを止める`() {
+		val loaded = load(
+			project("shared", "A" to "§ B.main()", settings = """{"load": ["A"]}"""),
+			project("world", "B" to "say ok", settings = """{"load": ["B"]}""", isShared = false),
+		)
+
+		assertEquals(listOf(LoadError("lmc/shared/A.lmc", 1, "langmc.error.shared_uses_world", listOf("B"))), loaded.errors)
+		assertEquals(listOf("B"), loaded.load.map { it.name })
+	}
+
+	@Test
 	fun `VM の組み込みのクラスと同じ名前のスクリプトを、エラーにする`() {
 		val loaded = load(project("a", "mcvm.lang.Exception" to "package mcvm.lang\nsay ok"))
 
@@ -122,6 +178,20 @@ class ScriptLoaderTest {
 			listOf(LoadError("lmc/a/mcvm/lang/Exception.lmc", null, "langmc.file.reserved_script", listOf("mcvm.lang.Exception"))),
 			loaded.errors,
 		)
+	}
+
+	@Test
+	fun `標準クラスと同じ名前のスクリプトをエラーにし、ほかのプロジェクトは標準クラスを使える`() {
+		val loaded = load(
+			project("a", "lmc.lang.Object" to "package lmc.lang\nsay ok"),
+			project("b", "B" to "val x: Object = new Object()", settings = """{"load": ["B"]}"""),
+		)
+
+		assertEquals(
+			listOf(LoadError("lmc/a/lmc/lang/Object.lmc", null, "langmc.file.reserved_script", listOf("lmc.lang.Object"))),
+			loaded.errors,
+		)
+		assertEquals(listOf("B"), loaded.load.map { it.name })
 	}
 
 	@Test
@@ -307,9 +377,15 @@ class ScriptLoaderTest {
 		}
 	}
 
-	private fun project(name: String, vararg scripts: Pair<String, String>, settings: String? = null) = Project(
+	private fun project(
+		name: String,
+		vararg scripts: Pair<String, String>,
+		settings: String? = null,
+		isShared: Boolean = true,
+	) = Project(
 		name,
 		"lmc/$name",
+		isShared,
 		scripts.map { (script, text) -> ScriptFile(script, "lmc/$name/${script.replace('.', '/')}.lmc", text.replace('§', '$')) },
 		settings,
 		emptyList(),

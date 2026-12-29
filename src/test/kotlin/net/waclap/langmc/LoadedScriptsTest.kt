@@ -16,7 +16,7 @@ import net.waclap.mcvm.minecraft.currentSource
 /** コマンドを使わないスクリプトの実行を確かめる。コマンドの実行には、サーバーが必要になる。 */
 class LoadedScriptsTest {
 	private var now = 0L
-	private val vm = Mcvm.create()
+	private val vm = Mcvm.create(maxInstruction = MAX_INSTRUCTIONS)
 	private val printed = mutableListOf<String>()
 	private val reported = mutableListOf<Message>()
 	private val printSources = mutableListOf<CommandSourceStack?>()
@@ -41,7 +41,7 @@ class LoadedScriptsTest {
 		assertEquals(
 			listOf(
 				"langmc.run.exception" to listOf("ArithmeticException: division by zero\n  lmc/a/Error.lmc:3"),
-				"langmc.run.instruction_limit" to listOf("Loop", "65536"),
+				"langmc.run.instruction_limit" to listOf("Loop", "262144"),
 			),
 			reported.map { it.key to it.args },
 		)
@@ -135,6 +135,7 @@ class LoadedScriptsTest {
 		val project = Project(
 			"a",
 			"lmc/a",
+			isShared = true,
 			scripts.map { (name, text) -> ScriptFile(name, "lmc/a/$name.lmc", text.replace('§', '$')) },
 			"""{"load": [$names], "tick": [$names]}""",
 			emptyList(),

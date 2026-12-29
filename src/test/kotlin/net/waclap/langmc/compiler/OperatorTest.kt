@@ -369,25 +369,27 @@ class OperatorTest {
 	)
 
 	@Test
+	fun `クラスへのキャストを、値の始まりによらずキャストとして読む`() {
+		for (value in listOf("(1)", "1", "\"a\"", "~1", "!true", "true")) {
+			assertErrors("\$ (Player) $value", error(1, ErrorKind.UNKNOWN_CLASS, "Player"))
+			assertErrors("\$ (Player?) $value", error(1, ErrorKind.UNKNOWN_CLASS, "Player"))
+		}
+		assertErrors("\$ (int?) 1", error(1, ErrorKind.NULLABLE_PRIMITIVE, "int"))
+		assertErrors("\$ (Player) :{1}", error(1, ErrorKind.UNSUPPORTED_SYNTAX, ":"))
+		assertErrors("val x = 1\n\$ (x) !is Player", error(2, ErrorKind.UNKNOWN_CLASS, "Player"))
+	}
+
+	@Test
 	fun `まだ対応していない型へのキャストを、そのことを示すエラーにする`() {
 		val errors = mapOf(
-			"(Player) entity" to "(Player)",
-			"(Player) (1)" to "(Player)",
-			"(Player) 1" to "(Player)",
-			"(Player) \"a\"" to "(Player)",
-			"(Player) ~1" to "(Player)",
-			"(Player) this" to "(Player)",
-			"(Player) :{1}" to "(Player)",
-			"(Player?) a" to "?",
 			"(Player[]) a" to "[",
-			"(Player?[]) a" to "?",
+			"(Player?[]) a" to "[",
 			"(List<Int>) a" to "<",
 			"(List<List<Int>>?) a" to "<",
 			"(Map<String, Int>) a" to "<",
 			"((int) -> bool) a" to "->",
 			"((Entity, int) -> Void) a" to "->",
 			"(int[]) 1" to "[",
-			"(int?) 1" to "?",
 			"(data)[0]" to "[",
 			"(data) in 1" to "in",
 		)
@@ -401,7 +403,7 @@ class OperatorTest {
 
 	@Test
 	fun `まだ対応していない演算子を、そのことを示すエラーにする`() {
-		for (operator in listOf("===", "!==", "in", "is", "?.", "?:", "??", "!in", "!is")) {
+		for (operator in listOf("in", "!in")) {
 			assertErrors("\$ 1 $operator 1", error(1, ErrorKind.UNSUPPORTED_SYNTAX, operator.takeWhile { it != 'i' }.ifEmpty { operator }))
 		}
 		assertErrors("\$ 1 + # 1", error(1, ErrorKind.UNSUPPORTED_SYNTAX, "#"))

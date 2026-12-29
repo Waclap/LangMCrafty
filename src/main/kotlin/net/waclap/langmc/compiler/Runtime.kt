@@ -31,6 +31,13 @@ internal const val COMMAND_FAILED = "commandFailed(^mcvm.lang.Exception;T;I)"
  */
 internal const val MODIFIERS_FAILED = "modifiersFailed(^mcvm.lang.Exception;T;T;I)"
 
+/**
+ * フィールドから読み取って Object スタックに積んだ値を、取り出さずに調べる関数。まだ値が入っていなければ、例外を起こす。
+ *
+ * 親クラスのコンストラクターが、子クラスで上書きしたメソッドを呼び出したときに起きる。
+ */
+internal const val REQUIRE_ASSIGNED = "requireAssigned()"
+
 /** VM の命令に無い処理を、[RUNTIME_CLASS] の関数として [vm] に登録する。 */
 internal fun registerRuntime(vm: Mcvm, host: CompilerHost) {
 	vm.createClass(RUNTIME_CLASS).apply {
@@ -48,6 +55,9 @@ internal fun registerRuntime(vm: Mcvm, host: CompilerHost) {
 			if (path == null || modifiers == null || message == null) return@setProcess
 			// VM は、構文の間違いも適用の失敗も同じ例外にするので、修飾を調べ直して見分ける。
 			if (host.findModifierError(modifiers) != null) host.warn(path, line, message)
+		}
+		createNativeFun(REQUIRE_ASSIGNED).setProcess {
+			if (it.peekObject() == null) it.throwException(BuiltinExceptionKind.NULL_POINTER, "field is read before a value is assigned")
 		}
 		createNativeFun("print(T)").setProcess { it.popString()?.let(host.print) }
 		createNativeFun("text(F)T").setProcess { it.pushString(toText(it.popFloat())) }

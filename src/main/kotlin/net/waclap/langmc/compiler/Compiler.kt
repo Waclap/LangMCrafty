@@ -28,11 +28,31 @@ class ParsedScript internal constructor(
 	internal val errors: List<CompileError>,
 ) {
 	/** `args` の引数。`args` が無いか、読み取れなければ空。 */
-	val parameters: List<ScriptParameter> = script.parameters.map { ScriptParameter(it.name, it.type, it.default != null) }
+	val parameters: List<ScriptParameter> = script.parameters.map { parameter ->
+		// 使えない型の引数は、構文木に残らない。
+		val type = parameter.type?.let { findBuiltInType(it.name) } ?: Type.UNKNOWN
+		ScriptParameter(parameter.name, type, parameter.default != null)
+	}
 
 	val hasErrors: Boolean
 		get() = errors.isNotEmpty()
 }
+
+/**
+ * まとめて止めるかどうかを決める、ファイルの集まり。
+ *
+ * @property path エラーに表示するパス。
+ * @property isShared 共通側のプロジェクトなら true。
+ * @property unknownScripts ファイルはあるが、読み取れないか重複していて、内容の分からないスクリプト名。空でなければ、[hasErrors] を true にする。
+ * @property hasErrors コンパイルの前に見つかった間違いがあり、止めることが決まっているか。
+ */
+class SourceProject(
+	val path: String,
+	val isShared: Boolean,
+	val scripts: List<ParsedScript>,
+	val unknownScripts: Set<String> = emptySet(),
+	val hasErrors: Boolean = false,
+)
 
 /** スクリプトを実行するときに値を渡す引数。 */
 class ScriptParameter(val name: String, val type: Type, val hasDefault: Boolean)
@@ -68,6 +88,14 @@ enum class ErrorKind {
 	CASE_AFTER_ELSE,
 	WRONG_CASE_SEPARATOR,
 	WHEN_NOT_AT_LINE_END,
+	INVALID_CLASS_LINE,
+	MULTIPLE_CLASSES,
+	MULTIPLE_CONSTRUCTORS,
+	DUPLICATE_MEMBER,
+	DUPLICATE_MODIFIER,
+	CONFLICTING_MODIFIERS,
+	MISPLACED_MODIFIER,
+	INVALID_ACCESSOR,
 	JUMP_OUTSIDE_LOOP,
 	SPACED_LABEL,
 	UNKNOWN_LABEL,
@@ -110,6 +138,51 @@ enum class ErrorKind {
 	CHAINED_COMPARISON,
 	INVALID_CAST,
 	BRANCH_TYPE_MISMATCH,
+	NULLABLE_PRIMITIVE,
+	UNKNOWN_NULL_TYPE,
+	NULLABLE_VALUE,
+	MISSING_NULL_VALUE,
+	INVALID_TYPE_CHECK,
+	UNKNOWN_CLASS,
+	UNKNOWN_PACKAGE,
+	AMBIGUOUS_CLASS,
+	DUPLICATE_IMPORT,
+	UNKNOWN_MEMBER,
+	MISSING_CLASS_DEFINITION,
+	CLASS_NOT_OPEN,
+	MULTIPLE_PARENTS,
+	INVALID_PARENT,
+	CIRCULAR_INHERITANCE,
+	INHERITED_NAME,
+	MISSING_SUPER_CALL,
+	MISPLACED_SUPER_CALL,
+	MISSING_OVERRIDE,
+	MISSING_MODIFIER,
+	NOTHING_TO_OVERRIDE,
+	OVERRIDE_NOT_OPEN,
+	OVERRIDE_MISMATCH,
+	OVERRIDE_DEFAULT_VALUE,
+	NARROWER_ACCESS,
+	ABSTRACT_INSTANCE,
+	NOT_IMPLEMENTED,
+	ABSTRACT_IN_CONCRETE_CLASS,
+	UNEXPECTED_BODY,
+	MISSING_BODY,
+	ABSTRACT_SUPER_CALL,
+	ABSTRACT_STATIC_CALL,
+	NATIVE_IN_SCRIPT,
+	MISSING_NATIVE,
+	INSTANCE_IN_STATIC,
+	MISSING_CLASS_NAME,
+	STATIC_THROUGH_INSTANCE,
+	INACCESSIBLE_CLASS,
+	INACCESSIBLE_MEMBER,
+	UNKNOWN_FIELD_TYPE,
+	MISSING_FIELD_VALUE,
+	UNASSIGNED_FIELD,
+	USE_BEFORE_ASSIGNED,
+	SHARED_USES_WORLD,
+	PROJECT_STOPPED,
 	INVALID_NAME,
 	UNKNOWN_VARIABLE,
 	TOP_LEVEL_VARIABLE,
@@ -122,6 +195,9 @@ enum class ErrorKind {
 	MISSING_CONSTANT_VALUE,
 	CONSTANT_ASSIGNMENT,
 	NOT_CONSTANT,
+	CIRCULAR_CONSTANT,
+	INVALID_CONSTANT_TYPE,
+	AMBIGUOUS_CONSTANT,
 	DIVISION_BY_ZERO,
 	NEGATIVE_EXPONENT,
 	CONSTANT_TEXT_TOO_LONG,
@@ -145,12 +221,12 @@ enum class ErrorKind {
 /** [args] は、文言の `%s` に順に入れる値。 */
 data class CompileError(val path: String, val line: Int, val kind: ErrorKind, val args: List<String> = emptyList())
 
-sealed interface CompileResult {
-	data object Success : CompileResult
-
-	/** [errors] は 1 件以上で、行番号の順に並ぶ。 */
-	data class Failure(val errors: List<CompileError>) : CompileResult
-}
+/**
+ * [errors] は、渡したすべてのプロジェクトのエラー。プロジェクトごとに、ファイルの順、行番号の順に並ぶ。
+ *
+ * [libraryErrors] は、標準クラスのエラー。mod に間違いが無ければ空。
+ */
+class CompileResult(val errors: Map<SourceProject, List<CompileError>>, val libraryErrors: List<CompileError>)
 
 /**
  * 実行時の例外。位置が分からないときは、[path] と [line] が null になる。
@@ -160,13 +236,23 @@ sealed interface CompileResult {
 data class ScriptError(val kind: String, val message: String?, val path: String?, val line: Int?)
 
 /** `.lmc` のファイルをコンパイルし、確定前の [vm] に登録する。1 つの [vm] に対して 1 つだけ作る。 */
-class Compiler(private val vm: Mcvm, private val host: CompilerHost) {
+class Compiler internal constructor(
+	private val vm: Mcvm,
+	private val host: CompilerHost,
+	private val library: StandardLibrary,
+) {
+	constructor(vm: Mcvm, host: CompilerHost) : this(vm, host, STANDARD_LIBRARY)
+
 	/** 登録した関数ごとの、行番号の対応表。 */
 	private val lineTables = mutableMapOf<McvmFunction, LineTable>()
 
 	init {
 		registerRuntime(vm, host)
 	}
+
+	/** [className] が、標準クラスか VM のクラスの名前で、スクリプト名には使えないか。[compile] より前に使う。 */
+	fun isReserved(className: String): Boolean =
+		vm.findClass(className) != null || library.sources.any { it.className == className }
 
 	/** [source] を構文木にする。VM は変更しない。 */
 	fun parse(source: SourceFile): ParsedScript {
@@ -175,33 +261,142 @@ class Compiler(private val vm: Mcvm, private val host: CompilerHost) {
 	}
 
 	/**
-	 * [script] を、トップレベルのコードを `main(<args の型>)I` に持つクラスとして登録する。
+	 * [projects] のすべてのファイルを調べ、構文エラーも含めて、見つかったエラーを返す。
 	 *
-	 * デフォルト値のある引数があれば、後ろから省略できる数ごとに、短い引数の `main` も登録する。
-	 * ソースに間違いがあるときは、何も登録せず、構文エラーも含めて返す。
+	 * [SourceProject.hasErrors] が false で、エラーが 1 件も無いプロジェクトのファイルだけを、VM に登録する。ファイルごとに、
+	 * トップレベルのコードを `main(<args の型>)I` に持つクラスになる。デフォルト値のある引数があれば、後ろから省略できる数ごとに、
+	 * 短い引数の `main` も登録する。
+	 *
+	 * 登録は取り消せないので、1 回だけ呼ぶ。スクリプト名は、すべてのプロジェクトを通して重複しないようにする。
 	 */
-	fun compile(script: ParsedScript): CompileResult {
-		val source = script.source
-		val checker = Checker(source, host)
-		val functions = checker.check(script.script)
-		// 1 つの行の複数の場所で同じ間違いが見つかったときは、1 件にまとめる。
-		val errors = (script.errors + checker.errors).distinct().sortedBy { it.line }
-		if (errors.isNotEmpty()) return CompileResult.Failure(errors)
+	fun compile(projects: List<SourceProject>): CompileResult {
+		val libraryProject = SourceProject("langmc/library", isShared = true, library.sources.map(::parse))
+		val table = ClassTable(listOf(libraryProject) + projects)
+		val scopes = table.files.map { (script, file) -> FileScope(table, script, file) }
+		// ほかのファイルの `main` も呼び出せるように、すべてのファイルの宣言を調べてから、中身を調べる。
+		val parentsFirst = resolveParents(scopes)
+		val declarations = parentsFirst.associateWith { scope ->
+			ClassChecker(scope, library.natives.keys.takeIf { scope.file.project == libraryProject }).check()
+		}
+		val createChecker = { scope: FileScope, declared: Declarations -> Checker(scope, declared, host) }
+		evaluateConstants(declarations, createChecker)
+		inferFieldTypes(declarations, createChecker)
+		val implementationCheckers = declarations.mapValues { (scope, declared) -> ImplementationChecker(scope, declared) }
+		for (checker in implementationCheckers.values) checker.check()
+		val checkedFiles = scopes.map { check(it, declarations.getValue(it)) }
+		for (scope in parentsFirst) scope.file.indexFields()
+		val files = checkSizes(checkedFiles).associateBy { it.symbol }
+		val filesByProject = files.values.groupBy { it.project }
+		val checked = (listOf(libraryProject) + projects).associateWith { filesByProject[it].orEmpty() }
 
+		val scopeOf = scopes.associateBy { it.file }
+		val causes = findStopCauses(checked)
+		val running = parentsFirst.map { files.getValue(it.file) }.filter { it.project !in causes }
+		val classes = running.map { file ->
+			val symbol = file.symbol
+			vm.createClass(symbol.name, symbol.parent?.let { vm.findClass(it.name) }, symbol.staticFields.size, symbol.storedFields.size)
+		}
+		for ((file, scriptClass) in running.zip(classes)) {
+			val scope = scopeOf.getValue(file.symbol)
+			for ((_, function) in declarations.getValue(scope).functions) {
+				if (function.isNative) scriptClass.createNativeFun(function.signature).setProcess(library.natives.getValue(function.nativeKey))
+			}
+			val bridges = implementationCheckers.getValue(scope).createBridges()
+			lineTables += generate(scriptClass, file.source, file.functions, bridges)
+		}
+		val errors = checked.mapValues { (project, files) ->
+			val isStoppedByOther = causes.getOrDefault(project, project) != project
+			files.flatMap { file -> if (isStoppedByOther) findStoppedUse(file, causes) else file.errors }
+		}
+		return CompileResult(errors - libraryProject, errors[libraryProject].orEmpty())
+	}
+
+	/**
+	 * 止めるプロジェクトと、その原因の、最初にエラーがあったプロジェクト。
+	 *
+	 * エラーのあるプロジェクトと、そのクラスを使うプロジェクトを、間に別のプロジェクトを挟む場合も含めて止める。
+	 */
+	private fun findStopCauses(checked: Map<SourceProject, List<CheckedFile>>): Map<SourceProject, SourceProject> {
+		val users = mutableMapOf<SourceProject, MutableSet<SourceProject>>()
+		// 原因が複数あるときも、渡された順によらず同じ結果になるように、パスの順に調べる。
+		for (project in checked.keys.sortedBy { it.path }) {
+			for (use in checked.getValue(project).flatMap { it.uses }) users.getOrPut(use.symbol.project, ::mutableSetOf) += project
+		}
+		val broken = checked.filter { (project, files) -> project.hasErrors || files.any { it.errors.isNotEmpty() } }.keys
+		val causes = broken.associateWith { it }.toMutableMap()
+		val queue = ArrayDeque(broken.sortedBy { it.path })
+		while (queue.isNotEmpty()) {
+			val stopped = queue.removeFirst()
+			for (user in users[stopped].orEmpty()) {
+				if (user in causes) continue
+				causes[user] = causes.getValue(stopped)
+				queue += user
+			}
+		}
+		return causes
+	}
+
+	/** [file] が、ほかの止めるプロジェクトのクラスを使っていれば、最初の 1 か所のエラー。 */
+	private fun findStoppedUse(file: CheckedFile, causes: Map<SourceProject, SourceProject>): List<CompileError> {
+		val use = file.uses.filter { it.symbol.project != file.project && it.symbol.project in causes }.minByOrNull { it.line }
+			?: return emptyList()
+		val cause = causes.getValue(use.symbol.project)
+		return listOf(CompileError(file.source.path, use.line, ErrorKind.PROJECT_STOPPED, listOf(use.symbol.name, cause.path)))
+	}
+
+	/** 検査を終えたファイル。[errors] が空でなければ、[functions] は出力できない。 */
+	private class CheckedFile(
+		val symbol: ClassSymbol,
+		val source: SourceFile,
+		val uses: List<ClassUse>,
+		val functions: List<CheckedFunction>,
+		val errors: List<CompileError>,
+	) {
+		val project: SourceProject
+			get() = symbol.project
+	}
+
+	private fun check(scope: FileScope, declarations: Declarations): CheckedFile {
+		val source = scope.script.source
+		val functions = Checker(scope, declarations, host).check()
+		// 1 つの行の複数の場所で同じ間違いが見つかったときは、1 件にまとめる。
+		val errors = (scope.script.errors + scope.errors).distinct().sortedBy { it.line }
+		return CheckedFile(scope.file, source, scope.uses, functions, errors)
+	}
+
+	/** 間違いの無いファイルに、大きすぎて実行できない関数のエラーを加える。 */
+	private fun checkSizes(files: List<CheckedFile>): List<CheckedFile> {
+		val users = mutableMapOf<ClassSymbol, MutableList<ClassSymbol>>()
+		for (file in files) for (use in file.uses) users.getOrPut(use.symbol, ::mutableListOf) += file.symbol
+		// ほかのファイルの間違いのために調べられなかった式は、出力できない。使っているクラスが使うクラスの間違いも影響する。
+		val broken = files.filter { it.errors.isNotEmpty() }.map { it.symbol }.toMutableSet()
+		broken += users.keys.filter { it.main == null }
+		val queue = ArrayDeque(broken)
+		while (queue.isNotEmpty()) {
+			for (user in users[queue.removeFirst()].orEmpty()) if (broken.add(user)) queue += user
+		}
+		return files.map { file ->
+			if (file.symbol in broken) return@map file
+			CheckedFile(file.symbol, file.source, file.uses, file.functions, findSizeErrors(file.source, file.functions))
+		}
+	}
+
+	/** [functions] のうち、大きすぎて実行できない関数のエラー。 */
+	private fun findSizeErrors(source: SourceFile, functions: List<CheckedFunction>): List<CompileError> {
 		// デフォルト値を計算する関数の名前は、`関数名:引数名`。これだけが大きすぎるときも、元の関数の行のエラーにする。
-		val largeNames = findTooLarge(vm.config, source, functions).map { it.function.name.substringBefore(':') }.toSet()
+		val largeNames = findTooLarge(vm.config, source, functions).map { large ->
+			val name = large.function.name
+			if (name == large.function.sourceName) name.substringBefore(':') else name
+		}.toSet()
 		// 省略できる引数の数ごとの `main` も、1 件にまとめる。
-		val sizeErrors = functions.filter { it.function.name in largeNames }
+		return functions.filter { it.function.name in largeNames }
 			.distinctBy { it.function.name }
 			.map { sizeError(source, it) }
-		if (sizeErrors.isNotEmpty()) return CompileResult.Failure(sizeErrors.sortedBy { it.line })
-
-		lineTables += generate(vm, source, functions)
-		return CompileResult.Success
+			.sortedBy { it.line }
 	}
 
 	private fun sizeError(source: SourceFile, large: CheckedFunction): CompileError {
-		val name = large.function.name
+		val name = large.function.sourceName
 		return if (name == "main") {
 			CompileError(source.path, large.line, ErrorKind.TOP_LEVEL_TOO_LARGE)
 		} else {
@@ -212,12 +407,21 @@ class Compiler(private val vm: Mcvm, private val host: CompilerHost) {
 	/** 実行を止めた [exception] の内容と、起きた行を返す。命令数の上限による例外は渡さない。 */
 	fun describe(exception: McvmRuntimeException): ScriptError {
 		val lines = lineTables[exception.originFunction]
+		// クラス名が無いのは、呼び出す関数の指定が正しくないときなど、例外のオブジェクトが無い場合だけ。
+		val kind = exception.exceptionClassName?.removePrefix(BUILTIN_PACKAGE) ?: "McvmRuntimeException"
+		val message = if (exception.exception == null) exception.message else exception.exceptionMessage
 		return ScriptError(
-			// クラス名が無いのは、呼び出す関数の指定が正しくないときなど、例外のオブジェクトが無い場合だけ。
-			exception.exceptionClassName?.removePrefix("mcvm.lang.") ?: "McvmRuntimeException",
-			if (exception.exception == null) exception.message else exception.exceptionMessage,
+			kind,
+			// 原因の例外のクラス名が、メッセージに含まれる。原因も初期化の失敗なら、さらにその原因が続く。
+			if (kind == "ClassInitializationException") message?.replace("$INITIALIZATION_FAILED$BUILTIN_PACKAGE", INITIALIZATION_FAILED) else message,
 			lines?.path,
 			lines?.lineAt(exception.originPc),
 		)
 	}
 }
+
+/** VM の組み込みの例外のパッケージ。 */
+private const val BUILTIN_PACKAGE = "mcvm.lang."
+
+/** VM の `ClassInitializationException` のメッセージの、クラス名と、原因の例外のクラス名の間の部分。 */
+private const val INITIALIZATION_FAILED = " initialization failed: "

@@ -27,12 +27,14 @@ import net.waclap.langmc.compiler.isValidName
  * 1 つのプロジェクト。
  *
  * @property path エラーに表示する、プロジェクトフォルダのパス。
+ * @property isShared すべてのワールドで使う共通側のプロジェクトなら true、ワールド側のプロジェクトなら false。
  * @property settingsText `settings.json` の内容。ファイルが無いか、読み取れなければ null。
  * @property errors 読み取れなかったファイルと、スクリプト名を決められないファイルのエラー。
  */
 class Project(
 	val name: String,
 	val path: String,
+	val isShared: Boolean,
 	val scripts: List<ScriptFile>,
 	val settingsText: String?,
 	val errors: List<LoadError>,
@@ -53,15 +55,16 @@ data class LoadError(val path: String, val line: Int?, val key: String, val args
 /** 共通側、ワールド側の順に、それぞれプロジェクト名の順で返す。 */
 fun findProjects(gameFolder: Path, worldFolder: Path): List<Project> {
 	val root = gameFolder.absolute().normalize()
-	return listOf(root, worldFolder.absolute().normalize()).flatMap { findProjectsIn(it.resolve("lmc"), root) }
+	return findProjectsIn(root.resolve("lmc"), root, isShared = true) +
+		findProjectsIn(worldFolder.absolute().normalize().resolve("lmc"), root, isShared = false)
 }
 
-private fun findProjectsIn(folder: Path, root: Path): List<Project> {
+private fun findProjectsIn(folder: Path, root: Path, isShared: Boolean): List<Project> {
 	if (!folder.isDirectory()) return emptyList()
 	// どのプロジェクトがあるか分からないので、フォルダを 1 つのプロジェクトとみなしてエラーを報告する。
 	fun unreadable(exception: IOException): List<Project> {
 		val path = displayPath(folder, root)
-		return listOf(Project(folder.name, path, emptyList(), null, listOf(readError(path, exception))))
+		return listOf(Project(folder.name, path, isShared, emptyList(), null, listOf(readError(path, exception))))
 	}
 	val entries = try {
 		folder.listDirectoryEntries()
@@ -71,10 +74,10 @@ private fun findProjectsIn(folder: Path, root: Path): List<Project> {
 		// 一覧の途中で読み取れなくなったとき。
 		return unreadable(exception.cause ?: IOException(exception))
 	}
-	return entries.filter { it.isDirectory() }.sortedBy { it.name }.map { readProject(it, root) }
+	return entries.filter { it.isDirectory() }.sortedBy { it.name }.map { readProject(it, root, isShared) }
 }
 
-private fun readProject(folder: Path, root: Path): Project {
+private fun readProject(folder: Path, root: Path, isShared: Boolean): Project {
 	val errors = mutableListOf<LoadError>()
 	fun reportFailure(path: Path, exception: IOException) {
 		errors += readError(displayPath(path, root), exception)
@@ -118,7 +121,7 @@ private fun readProject(folder: Path, root: Path): Project {
 	}
 	val settings = folder.resolve("settings.json")
 	val settingsText = if (settings.exists()) readText(settings) else null
-	return Project(folder.name, displayPath(folder, root), scripts, settingsText, errors)
+	return Project(folder.name, displayPath(folder, root), isShared, scripts, settingsText, errors)
 }
 
 private fun readError(path: String, exception: IOException): LoadError {

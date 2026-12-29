@@ -455,7 +455,9 @@ class FunctionTest {
 			"int = 1 2" to error(2, ErrorKind.UNEXPECTED_TOKEN, "2"),
 			"int = when 1:" to error(2, ErrorKind.WHEN_NOT_AT_LINE_END),
 			"int = C[0]" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "["),
-			"int? = null" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "?"),
+			"int? = null" to error(2, ErrorKind.NULLABLE_PRIMITIVE, "int"),
+			"int? = 1" to error(2, ErrorKind.NULLABLE_PRIMITIVE, "int"),
+			"Player = 1" to error(2, ErrorKind.UNKNOWN_CLASS, "Player"),
 		)
 		for ((default, expected) in errors) {
 			assertErrors(
@@ -1018,33 +1020,38 @@ class FunctionTest {
 	)
 
 	@Test
+	fun `型の決まらないトップレベルの変数を関数の中で使っても、ローカル変数の検査に影響しない`() {
+		val unknown = error(2, ErrorKind.UNKNOWN_VARIABLE, "none")
+		// 関数の中の変数 `y` と、トップレベルの変数 `b` は、どちらも 2 番目に宣言されている。
+		fun source(body: String) = "val a = 1\nval b = none\nfun f():\n    val x: int\n    val y: int\n$body"
+		assertErrors(source("    § print(b)\n    § y = 1"), unknown)
+		assertErrors(source("    § b = 1\n    § print(y)"), unknown, error(7, ErrorKind.UNASSIGNED_VARIABLE, "y"))
+	}
+
+	@Test
 	fun `まだ対応していない関数の書き方を、呼び出しや中身にエラーを追加せずに報告する`() {
 		val headers = mapOf(
-			"fun f() -> int, Player:" to "Player",
-			"fun f() -> int, int?:" to "?:",
+			"fun f() -> int, List<int>:" to "<",
 			"fun f() -> int[], int:" to "[",
-			"fun f(a: Player):" to "Player",
-			"fun f(a: int?):" to "?",
+			"fun f(a: a.Box<int>):" to "<",
 			"fun f(a: int[]):" to "[",
 			"fun f(a: (int) -> bool):" to "(",
 			"fun f([at] a: int):" to "[",
-			"fun f() -> Player:" to "Player",
-			"fun f() -> int?:" to "?:",
 			"fun <T> f(a: T) -> T:" to "<",
 			"fun string.f() -> string:" to ".",
 			"fun int[].f():" to "[",
 			"fun Box<int>.f():" to "<",
 			"fun infix f(a: int) -> int:" to "infix",
-			"fun public static f():" to "public",
 			"fun operator f(a: int):" to "operator",
 		)
 		for ((header, text) in headers) {
 			assertErrors("$header\n    return this.x, y\n§ f(1, 2)\n§ 1 2", error(1, ErrorKind.UNSUPPORTED_SYNTAX, text), error(4, ErrorKind.UNEXPECTED_TOKEN, "2"))
 		}
-		assertErrors(
-			"fun f() -> int, Player:\n    return 1\nval x, y = f()\nval z = f()\n§ print(x + y + z)",
-			error(1, ErrorKind.UNSUPPORTED_SYNTAX, "Player"),
-		)
+		for ((type, expected) in mapOf("Player" to error(1, ErrorKind.UNKNOWN_CLASS, "Player"), "int?" to error(1, ErrorKind.NULLABLE_PRIMITIVE, "int"))) {
+			val end = "\n    return 1\nval x, y = f(1)\nval z = f(1)\n§ print(x + y + z)"
+			assertErrors("fun f(a: int) -> int, $type:$end", expected)
+			assertErrors("fun f(a: $type) -> int:\n    § a + 1\n    return a\nval x: int = f(\"a\")", expected)
+		}
 	}
 
 	@Test

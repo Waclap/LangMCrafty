@@ -16,13 +16,21 @@ import net.minecraft.network.chat.Component
 import net.minecraft.server.MinecraftServer
 import net.minecraft.server.permissions.LevelBasedPermissionSet
 import net.minecraft.world.level.storage.LevelResource
-import net.waclap.langmc.compiler.CompileResult
+import net.waclap.langmc.compiler.CompileError
 import net.waclap.langmc.compiler.Compiler
 import net.waclap.langmc.compiler.CompilerHost
 import net.waclap.langmc.compiler.ParsedScript
 import net.waclap.langmc.compiler.SourceFile
+import net.waclap.langmc.compiler.SourceProject
 import net.waclap.mcvm.interpreter.Mcvm
 import net.waclap.mcvm.minecraft.currentSource
+
+/**
+ * 1 ティックに実行できる命令数の上限。
+ *
+ * 計算だけの処理なら数ミリ秒、コマンドを繰り返す処理でも、軽いものならおよそ 1 ティック（50 ms）に収まる。
+ */
+internal const val MAX_INSTRUCTIONS = 262_144
 
 /**
  * すべてのプロジェクトを読み込み、`/lmc` の構文を [command] で差し替えて、参加中のプレイヤーに送る。`load` の項目は実行しない。
@@ -30,7 +38,7 @@ import net.waclap.mcvm.minecraft.currentSource
  * サーバースレッドから、スクリプトの実行中でないときに呼ぶ。間違いは、例外にせずに [LoadedScripts.errors] に入れる。
  */
 fun loadScripts(server: MinecraftServer, command: LmcCommand): LoadedScripts {
-	val vm = Mcvm.create()
+	val vm = Mcvm.create(maxInstruction = MAX_INSTRUCTIONS)
 	val projects = findProjects(FabricLoader.getInstance().gameDir, server.getWorldPath(LevelResource.ROOT))
 	val repeatFilter = RepeatFilter { System.nanoTime() / 1_000_000 }
 	val loaded = compileProjects(
@@ -115,8 +123,8 @@ private fun findSyntaxError(
 /** `permissions` に指定の無いスクリプトを、`/lmc` で実行するのに必要な権限レベル。 */
 private const val DEFAULT_PERMISSION_LEVEL = 2
 
-/** [errors] が空でなければ、プロジェクトのどのスクリプトも実行しない。 */
-private class ParsedProject(val settings: Settings, val scripts: List<ParsedScript>, val errors: MutableList<LoadError>) {
+/** 構文解析を終えたプロジェクト。[errors] は、コンパイルの前に見つかった間違い。 */
+private class ParsedProject(val settings: Settings, val source: SourceProject, val errors: List<LoadError>) {
 	fun load(script: ParsedScript): LoadedScript {
 		val name = script.source.className
 		return LoadedScript(name, script.parameters, settings.permissions[name] ?: DEFAULT_PERMISSION_LEVEL)
@@ -144,20 +152,17 @@ internal fun compileProjects(
 	val compiler = Compiler(vm, host)
 	val duplicates = findDuplicates(projects).associateBy { it.path }
 	// どのファイルの `args` も分かっている状態でコマンド行を検査するため、すべての構文解析を先に終える。
-	val parsedProjects = projects.map { parseProject(it, duplicates, vm, compiler) }
-	registerScripts(parsedProjects.flatMap { project -> project.scripts.filterNot { it.hasErrors }.map(project::load) })
-	for (project in parsedProjects) {
-		for (script in project.scripts) {
-			val result = compiler.compile(script)
-			if (result is CompileResult.Failure) {
-				result.errors.mapTo(project.errors) { LoadError(it.path, it.line, it.kind.translationKey, it.args) }
-			}
-		}
-	}
+	val parsedProjects = projects.map { parseProject(it, duplicates, compiler) }
+	registerScripts(parsedProjects.flatMap { project -> project.source.scripts.filterNot { it.hasErrors }.map(project::load) })
+	val result = compiler.compile(parsedProjects.map { it.source })
 	vm.confirm()
 
-	val running = parsedProjects.filter { it.errors.isEmpty() }
-	val scripts = running.flatMap { project -> project.scripts.map(project::load) }.associateBy { it.name }
+	val errors = parsedProjects.associateWith { project ->
+		project.errors + result.errors[project.source].orEmpty().map(::toLoadError)
+	}
+	// エラーのあるプロジェクトでは、どのスクリプトも実行しない。
+	val running = parsedProjects.filter { errors[it].isNullOrEmpty() }
+	val scripts = running.flatMap { project -> project.source.scripts.map(project::load) }.associateBy { it.name }
 	registerScripts(scripts.values)
 	return LoadedScripts(
 		vm,
@@ -168,14 +173,15 @@ internal fun compileProjects(
 		scripts,
 		running.flatMap { it.settings.load }.map(scripts::getValue),
 		running.flatMap { it.settings.tick }.map(scripts::getValue),
-		parsedProjects.flatMap { it.errors },
+		result.libraryErrors.map(::toLoadError) + errors.values.flatten(),
 	)
 }
+
+private fun toLoadError(error: CompileError) = LoadError(error.path, error.line, error.kind.translationKey, error.args)
 
 private fun parseProject(
 	project: Project,
 	duplicates: Map<String, LoadError>,
-	vm: Mcvm,
 	compiler: Compiler,
 ): ParsedProject {
 	val errors = project.errors.toMutableList()
@@ -189,7 +195,7 @@ private fun parseProject(
 	val scripts = project.scripts.mapNotNull { script ->
 		val nameError = duplicates[script.path]
 			?: LoadError(script.path, null, "langmc.file.reserved_script", listOf(script.name))
-				.takeIf { vm.findClass(script.name) != null }
+				.takeIf { compiler.isReserved(script.name) }
 		if (nameError != null) errors += nameError
 		if (nameError != null || script.text == null) return@mapNotNull null
 		compiler.parse(SourceFile(script.name, script.path, script.text, settings.externalCommands))
@@ -201,5 +207,7 @@ private fun parseProject(
 			LoadError(settingsPath, null, "langmc.settings.required_args", listOf(item, it))
 		}
 	}
-	return ParsedProject(settings, scripts, errors)
+	val unknownScripts = project.scripts.map { it.name }.toSet() - scripts.map { it.source.className }.toSet()
+	val source = SourceProject(project.path, project.isShared, scripts, unknownScripts, hasErrors = errors.isNotEmpty())
+	return ParsedProject(settings, source, errors)
 }
