@@ -71,6 +71,12 @@ internal class AssignedNames {
 				addAll(statement.body)
 			}
 			is Statement.Return -> statement.values.forEach(::add)
+			is Statement.Try -> {
+				addAll(statement.body)
+				for (clause in statement.catches) addAll(clause.body)
+				addAll(statement.finallyBody.orEmpty())
+			}
+			is Statement.Throw -> add(statement.value)
 			is Statement.Jump, is Statement.Pass, is Statement.InvalidDeclare, is Statement.Invalid -> {}
 		}
 	}

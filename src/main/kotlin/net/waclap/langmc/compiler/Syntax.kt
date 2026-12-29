@@ -213,6 +213,17 @@ internal sealed interface Statement {
 	/** `return`。[values] は、書かれていなければ空。 */
 	class Return(override val line: Int, val values: List<Expression>) : Statement
 
+	/** `try` と、それに続く `catch` と `finally`。[finallyBody] は、書かれていなければ null。 */
+	class Try(
+		override val line: Int,
+		val body: List<Statement>,
+		val catches: List<CatchClause>,
+		val finallyBody: List<Statement>?,
+	) : Statement
+
+	/** `throw`。 */
+	class Throw(override val line: Int, val value: Expression) : Statement
+
 	/** 何もしない行。 */
 	class Pass(override val line: Int) : Statement
 
@@ -225,6 +236,9 @@ internal sealed interface Statement {
 
 /** [condition] が true のときに実行するブロック。`else` と、条件に間違いがあって読み取れなかったときは、[condition] が null。 */
 internal class Branch(val condition: Expression?, val body: List<Statement>)
+
+/** `catch` とそのブロック。[names] は変数の名前。行に間違いがあるか、書けない位置にあれば、[type] は null で、[names] は変数の名前かもしれない語のすべて。 */
+internal class CatchClause(val line: Int, val names: List<String>, val type: TypeReference?, val body: List<Statement>)
 
 /**
  * `when` の `case` か `else`。

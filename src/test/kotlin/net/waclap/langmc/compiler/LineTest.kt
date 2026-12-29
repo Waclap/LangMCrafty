@@ -39,10 +39,6 @@ class LineTest {
 	fun `まだ対応していないキーワードの行を、キーワードと行番号つきでエラーにする`() {
 		val heads = mapOf(
 			"for 0..<10: (i)" to "for",
-			"try:" to "try",
-			"catch e: Exception:" to "catch",
-			"finally:" to "finally",
-			"throw new Exception()" to "throw",
 			"command public log:" to "command",
 			"struct Message" to "struct",
 			"enum Type" to "enum",
@@ -199,16 +195,16 @@ class LineTest {
 			# コメント
 			        for 0..<10: (i)
 			  say ${'$'}name \
-			try:
+			enum A:
 			    say a
-			try:
+			enum A:
 			    say b
 			say c
-			throw e
+			^ e
 		""".trimIndent()
 
 		assertEquals(
-			listOf(unsupported(1, "struct"), unsupported(9, "try"), unsupported(12, "throw")),
+			listOf(unsupported(1, "struct"), unsupported(9, "enum"), unsupported(12, "^")),
 			compileErrors(source),
 		)
 	}
@@ -476,7 +472,7 @@ class LineTest {
 
 		assertErrors("val x = 1\n  .f()\n.g()\n\$ 1 2", error(2, "."), unexpected(4, "2"))
 		assertErrors("val x = 1 // a\n\n  # b\n    ?.f(\n1)\n\$ 1 2", CompileError("Test.lmc", 4, ErrorKind.INVALID_OPERAND, listOf("?.", "int")), unexpected(6, "2"))
-		assertErrors("throw a\n.f(\n)\n\$ 1 2", unsupported(1, "throw"), unexpected(4, "2"))
+		assertErrors("command a\n.f(\n)\n\$ 1 2", unsupported(1, "command"), unexpected(4, "2"))
 		assertEquals(listOf("say a", ".b"), run("say a\n.b"))
 	}
 

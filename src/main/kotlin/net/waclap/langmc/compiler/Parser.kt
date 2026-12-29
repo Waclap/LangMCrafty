@@ -16,7 +16,7 @@ internal class Parser(private val source: SourceFile) {
 	/** 今の行を囲むブロックと、`when` の `case` と式の段数。 */
 	private var depth = 0
 
-	/** 最後に読んだ `if` か `elif` に、ブロックの中身が無かったか。 */
+	/** 最後に読んだ `if`、`elif`、`try`、`catch` に、ブロックの中身が無かったか。 */
 	private var isBranchEmpty = false
 
 	/** 読み終えた関数。ブロックの中で定義されたものも含む。クラスの中を読んでいる間は、クラスの関数だけを集める。 */
@@ -47,6 +47,8 @@ internal class Parser(private val source: SourceFile) {
 		val statements = mutableListOf<Statement>()
 		// 中身を字下げしていない `if` があり、後に `elif` か `else` が続くかもしれなければ true。
 		var isIfOpen = false
+		// 同じように、後に `catch` か `finally` が続くかもしれなければ true。
+		var isTryOpen = false
 		readBlock(owner) { line, isAligned ->
 			val errorCount = errors.size
 			val isAllowed = line.head in allowedHeaders
@@ -55,9 +57,13 @@ internal class Parser(private val source: SourceFile) {
 			val isBranch = line.head in BRANCH_HEADS && isAligned
 			val isOrphan = isBranch && !isIfOpen
 			if (isOrphan) report(line.number, ErrorKind.ELSE_WITHOUT_IF, line.head)
+			val isHandler = line.head in HANDLER_HEADS && isAligned
+			if (isHandler && !isTryOpen) report(line.number, ErrorKind.CATCH_WITHOUT_TRY, line.head)
 			val statement = when {
 				isBranch -> parseIf(line, isOrphan).also { isIfOpen = isBranchEmpty }
 				line.head == "if" -> parseIf(line).also { isIfOpen = isIfOpen || isBranchEmpty }
+				isHandler -> parseTry(line, isOrphan = !isTryOpen).also { isTryOpen = isBranchEmpty }
+				line.head == "try" -> parseTry(line).also { isTryOpen = isTryOpen || isBranchEmpty }
 				line.head == "fun" -> {
 					functions += parseFunction(line, isTopLevel = owner == null)
 					null
@@ -119,8 +125,11 @@ internal class Parser(private val source: SourceFile) {
 		owner.indent.startsWith(line.indent) -> false
 		line.indent.startsWith(owner.indent) -> true
 		// スペースとタブが混在していて、深さを比べられない。混在のほかにエラーが出にくいように、中にあるとみなす。
-		else -> line.head !in BRANCH_HEADS && line.head != "case"
+		else -> line.head !in BRANCH_HEADS && line.head !in HANDLER_HEADS && line.head != "case"
 	}
+
+	/** この行のインデントが、[other] の行より浅いか。 */
+	private fun SourceLine.isShallowerThan(other: SourceLine): Boolean = indent != other.indent && other.indent.startsWith(indent)
 
 	/** [line] のインデントが、ファイルで最初に使われた文字だけなら true。混在は最初の 1 か所だけを報告する。 */
 	private fun checkIndentChars(line: SourceLine): Boolean {
@@ -136,6 +145,7 @@ internal class Parser(private val source: SourceFile) {
 	private fun parseLine(line: SourceLine): Statement? = when {
 		line.head == "*" -> parseCommand(line, line.indent.length + line.head.length)
 		line.head in BRANCH_HEADS -> parseIf(line)
+		line.head in HANDLER_HEADS -> parseTry(line)
 		line.head == "when" -> parseWhen(line)
 		line.head == "while" -> parseWhile(line)
 		line.isCode && line.head in SOURCE_KEYWORDS -> parseSourceBlock(line)
@@ -230,10 +240,10 @@ internal class Parser(private val source: SourceFile) {
 		fields: MutableList<FieldDeclaration>,
 		constructors: MutableList<ConstructorDeclaration>,
 	) {
-		var isAfterBranch = false
+		var continuedHeads = emptySet<String>()
 		readBlock(owner) { line, _ ->
-			// `if` に続く `elif` と `else` は、同じ間違いとみなす。
-			val isContinued = isAfterBranch && line.head in BRANCH_HEADS
+			// `if` に続く `elif` と `else` や、`try` に続く `catch` と `finally` は、同じ間違いとみなす。
+			val isContinued = line.head in continuedHeads
 			when (line.head.takeUnless { isInterface && it in CLASS_ONLY_HEADS }) {
 				"val", "var" -> fields += if (isInterface) parseProperty(line) else parseField(line)
 				"constructor" -> constructors += parseConstructor(line)
@@ -246,7 +256,13 @@ internal class Parser(private val source: SourceFile) {
 					skipStatement(line)
 				}
 			}
-			isAfterBranch = line.head == "if" || isContinued
+			if (!isContinued) {
+				continuedHeads = when (line.head) {
+					"if" -> BRANCH_HEADS
+					"try" -> HANDLER_HEADS
+					else -> emptySet()
+				}
+			}
 		}
 	}
 
@@ -371,8 +387,7 @@ internal class Parser(private val source: SourceFile) {
 		var last = first
 		while (last.head != "else") {
 			val next = reader.peek() ?: break
-			val isShallower = next.indent != last.indent && last.indent.startsWith(next.indent)
-			if (next.head !in BRANCH_HEADS || isShallower) break
+			if (next.head !in BRANCH_HEADS || next.isShallowerThan(last)) break
 			reader.next()
 			checkIndentChars(next)
 			branches += parseBranch(next)
@@ -381,20 +396,67 @@ internal class Parser(private val source: SourceFile) {
 		return Statement.If(first.number, branches)
 	}
 
-	/**
-	 * [line] の `if` か `elif` か `else` と、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。
-	 *
-	 * [isOrphan] なら、対応する `if` が無いことを報告済みなので、[line] のほかの間違いは報告しない。
-	 */
-	private fun parseBranch(line: SourceLine, isOrphan: Boolean = false): Branch {
+	/** [first] の行から、それに続く `catch` と `finally` のブロックまでを読む。[isOrphan] は、[first] に対応する `try` が無ければ true。 */
+	private fun parseTry(first: SourceLine, isOrphan: Boolean = false): Statement {
+		val errorCount = errors.size
+		var body = emptyList<Statement>()
+		val catches = mutableListOf<CatchClause>()
+		var finallyBody: List<Statement>? = null
+		var isMisplaced = isOrphan
+		var last = first
+		while (true) {
+			when {
+				last.head == "try" -> body = parseBranch(last).body
+				last.head == "catch" -> catches += parseCatch(last, isMisplaced)
+				// 2 つ目の `finally` は、中の間違いを調べるためだけに残す。
+				finallyBody != null -> catches += CatchClause(last.number, emptyList(), type = null, parseBranch(last, isMisplaced).body)
+				else -> finallyBody = parseBranch(last, isMisplaced).body
+			}
+			val next = reader.peek() ?: break
+			if (next.head !in HANDLER_HEADS || next.isShallowerThan(last)) break
+			reader.next()
+			checkIndentChars(next)
+			isMisplaced = finallyBody != null
+			if (isMisplaced) report(next.number, ErrorKind.CATCH_AFTER_FINALLY, next.head)
+			last = next
+		}
+		if (first.head == "try" && last == first && !isBranchEmpty) {
+			// インデントに間違いがあれば、ブロックの中に読んだ `catch` が、この `try` のものかもしれない。
+			val isUncertain = errors.subList(errorCount, errors.size).any { it.kind in INDENT_ERRORS }
+			if (!isUncertain) report(first.number, ErrorKind.TRY_WITHOUT_CATCH)
+		}
+		return Statement.Try(first.number, body, catches, finallyBody)
+	}
+
+	/** `catch` と、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。[isMisplaced] は、[parseBranchContent] と同じ。 */
+	private fun parseCatch(line: SourceLine, isMisplaced: Boolean): CatchClause {
+		val errorCount = errors.size
+		val lexer = createLexer(line)
+		val parser = StatementParser(lexer.tokenize(), depth)
+		val type = parseBlockStart(line, lexer, parser, { checkCatchStart() }) { parseCatchStart() }
+		val body = parseBranchContent(line, errorCount, isMisplaced)
+		return CatchClause(line.number, parser.declaredNames(), type.takeUnless { isMisplaced }, body)
+	}
+
+	/** [line] の `if` か `elif` か `else` か `try` か `finally` と、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。[isMisplaced] は、[parseBranchContent] と同じ。 */
+	private fun parseBranch(line: SourceLine, isMisplaced: Boolean = false): Branch {
 		val errorCount = errors.size
 		val condition = parseBlockStart(line) { parseBranchStart(line) }
-		if (isOrphan) errors.subList(errorCount, errors.size).clear()
+		return Branch(condition, parseBranchContent(line, errorCount, isMisplaced))
+	}
+
+	/**
+	 * [line] のブロックの中身を読む。[errorCount] は、[line] を読む前の間違いの数。
+	 *
+	 * [isMisplaced] なら、対応する `if` か `try` が無いなど、書けない位置にあることを報告済みなので、[line] のほかの間違いは報告しない。
+	 */
+	private fun parseBranchContent(line: SourceLine, errorCount: Int, isMisplaced: Boolean): List<Statement> {
+		if (isMisplaced) errors.subList(errorCount, errors.size).clear()
 		val isEmpty = !hasContent(line)
-		val body = parseContent(line, if (isOrphan) NO_EMPTY_CHECK else errorCount)
-		// 中身の `if` を読んだ後の値を、この行のものに戻す。
-		isBranchEmpty = isEmpty && line.head != "else"
-		return Branch(condition, body)
+		val body = parseContent(line, if (isMisplaced) NO_EMPTY_CHECK else errorCount)
+		// 中身の `if` や `try` を読んだ後の値を、この行のものに戻す。
+		isBranchEmpty = isEmpty && line.head != "else" && line.head != "finally"
+		return body
 	}
 
 	/** `while` と、そのブロックを読む。[line] に間違いがあっても、ブロックは読む。 */
@@ -518,6 +580,8 @@ internal class Parser(private val source: SourceFile) {
 				when (line.head) {
 					// `if` に続く `else` を、`when` のものとして読まないようにする。
 					"if" -> parseIf(line)
+					// 続く `catch` と `finally` も、同じ間違いとみなす。
+					"try" -> parseTry(line)
 					// ほかの場所からの呼び出しに、エラーを追加しない。
 					"fun" -> functions += parseFunction(line, isTopLevel = true)
 					else -> skipStatement(line)
@@ -653,15 +717,18 @@ internal class Parser(private val source: SourceFile) {
 	private companion object {
 		val CLOSING_BRACKETS = setOf(")", "]", "}")
 		val BRANCH_HEADS = setOf("elif", "else")
+		val HANDLER_HEADS = setOf("catch", "finally")
 		val CASE_HEADS = setOf("case", "else")
 		val DEFINITION_HEADS = setOf("fun", "class", "interface")
 
 		/** クラスには書けて、インターフェースには書けない行の、行頭の語。 */
 		val CLASS_ONLY_HEADS = setOf("L", "var", "constructor")
 
+		val INDENT_ERRORS = setOf(ErrorKind.INCONSISTENT_INDENT, ErrorKind.MIXED_INDENT)
+
 		/** [parseContent] で、中身が無いことを報告しないときに渡す間違いの数。 */
 		const val NO_EMPTY_CHECK = -1
 		val SUPPORTED_HEADS =
-			setOf("$", "pass", "return") + DeclarationKind.entries.map { it.keyword } + JumpKind.entries.map { it.keyword }
+			setOf("$", "pass", "return", "throw") + DeclarationKind.entries.map { it.keyword } + JumpKind.entries.map { it.keyword }
 	}
 }

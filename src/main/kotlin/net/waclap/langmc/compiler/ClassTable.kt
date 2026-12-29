@@ -50,6 +50,9 @@ internal class ClassTable(projects: List<SourceProject>, standardExceptions: Lis
 	val objectClass: ClassSymbol?
 		get() = classes[OBJECT_CLASS]
 
+	/** すべての例外の親になるクラス。 */
+	val exceptionClass: ClassSymbol = standardExceptions.single { it.parent == null }
+
 	/** パッケージから書いた [name] のクラス。無ければ null。 */
 	operator fun get(name: String): ClassSymbol? = classes[name]
 
@@ -176,6 +179,10 @@ internal class FileScope(private val table: ClassTable, val script: ParsedScript
 	/** すべてのクラスの親になるクラス。標準クラスに無ければ null。 */
 	val objectClass: ClassSymbol?
 		get() = table.objectClass
+
+	/** すべての例外の親になるクラス。 */
+	val exceptionClass: ClassSymbol
+		get() = table.exceptionClass
 
 	/** [line] の行で定義されたクラスの、書かれていない親として [objectClass] を使う。このファイルが [objectClass] なら null を返す。 */
 	fun useObjectClass(line: Int): ClassSymbol? = objectClass?.takeIf { it != file }?.let { use(line, it) }

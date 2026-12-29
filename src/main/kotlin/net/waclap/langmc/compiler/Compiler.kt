@@ -3,6 +3,7 @@
 
 package net.waclap.langmc.compiler
 
+import net.waclap.mcvm.interpreter.BuiltinExceptionKind
 import net.waclap.mcvm.interpreter.Mcvm
 import net.waclap.mcvm.interpreter.McvmRuntimeException
 import net.waclap.mcvm.model.McvmFunction
@@ -83,6 +84,9 @@ enum class ErrorKind {
 	BLOCK_ON_SAME_LINE,
 	EMPTY_BLOCK,
 	ELSE_WITHOUT_IF,
+	TRY_WITHOUT_CATCH,
+	CATCH_WITHOUT_TRY,
+	CATCH_AFTER_FINALLY,
 	MISSING_CASE,
 	INVALID_WHEN_LINE,
 	CASE_AFTER_ELSE,
@@ -99,6 +103,7 @@ enum class ErrorKind {
 	JUMP_OUTSIDE_LOOP,
 	SPACED_LABEL,
 	UNKNOWN_LABEL,
+	JUMP_OUT_OF_FINALLY,
 	DUPLICATE_LABEL,
 	UNSUPPORTED_LINE,
 	UNSUPPORTED_SYNTAX,
@@ -155,6 +160,8 @@ enum class ErrorKind {
 	CIRCULAR_INHERITANCE,
 	EXCEPTION_INTERFACE,
 	EXCEPTION_AS_TEXT,
+	INVALID_CATCH_TYPE,
+	UNREACHABLE_CATCH,
 	INHERITED_NAME,
 	MISSING_SUPER_CALL,
 	MISPLACED_SUPER_CALL,
@@ -233,7 +240,8 @@ class CompileResult(val errors: Map<SourceProject, List<CompileError>>, val libr
 /**
  * 実行時の例外。位置が分からないときは、[path] と [line] が null になる。
  *
- * @property kind 例外のクラス名。VM の組み込みの例外では、`mcvm.lang.` を除く。
+ * @property kind パッケージを除いた、例外のクラス名。
+ * @property message 例外のメッセージ。空なら null。
  */
 data class ScriptError(val kind: String, val message: String?, val path: String?, val line: Int?)
 
@@ -410,11 +418,12 @@ class Compiler internal constructor(
 	fun describe(exception: McvmRuntimeException): ScriptError {
 		val lines = lineTables[exception.originFunction]
 		// クラス名が無いのは、呼び出す関数の指定が正しくないときなど、例外のオブジェクトが無い場合だけ。
-		val kind = exception.exceptionClassName?.removePrefix(BUILTIN_PACKAGE) ?: "McvmRuntimeException"
+		val className = exception.exceptionClassName ?: "McvmRuntimeException"
 		val message = if (exception.exception == null) exception.message else exception.exceptionMessage
+		val isInitializationFailure = className == BuiltinExceptionKind.CLASS_INIT.className
 		return ScriptError(
-			kind,
-			if (kind == "ClassInitializationException") message?.let(::removeCausePackage) else message,
+			className.substringAfterLast('.'),
+			(if (isInitializationFailure) message?.let(::removeCausePackage) else message)?.ifEmpty { null },
 			lines?.path,
 			lines?.lineAt(exception.originPc),
 		)

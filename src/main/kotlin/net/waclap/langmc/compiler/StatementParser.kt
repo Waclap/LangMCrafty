@@ -61,6 +61,7 @@ internal class StatementParser(
 				}
 				Statement.Return(line.number, values)
 			}
+			line.head == "throw" -> Statement.Throw(line.number, parseExpression())
 			else -> {
 				// 宣言済みの変数での、複数の値の受け取り。
 				val targets = tokens.takeWhile { it is Token.Name || it.text == "," }
@@ -231,10 +232,10 @@ internal class StatementParser(
 		return values
 	}
 
-	/** `if` か `elif` か `else` か `when` か `while` の行を、行末の `:` まで読み、条件か調べる値を返す。`else` では null。 */
+	/** `if` か `elif` か `else` か `when` か `while` か `try` か `finally` の行を、行末の `:` まで読み、条件か調べる値を返す。書かない行では null。 */
 	fun parseBranchStart(line: SourceLine): Expression? {
 		var condition: Expression? = null
-		if (line.head != "else") {
+		if (line.head !in UNCONDITIONAL_HEADS) {
 			// `(a) b` をキャストとして読む前に、`:` が無いことを伝える。`?` があれば、三項演算子の間違いかもしれない。
 			if (separator == null && tokens.none { it.text == "?" }) throw missingBlockColon()
 			condition = parseExpression()
@@ -242,6 +243,26 @@ internal class StatementParser(
 		if (current is Token.End) throw missingBlockColon()
 		expect(":")
 		return condition
+	}
+
+	/** `catch` の直後に `(` があることを確かめる。無いときに、型の前の `:` を、ブロックを始めるものとして調べないようにする。 */
+	fun checkCatchStart() {
+		if (current.text != "(") fail(emptySet())
+	}
+
+	/** `catch` の行を、`(` から行末の `:` まで読み、型を返す。名前は [declaredNames] で読み取る。 */
+	fun parseCatchStart(): TypeReference {
+		expect("(")
+		val name = current
+		if (name !is Token.Name) fail(emptySet())
+		checkName(name)
+		index++
+		if (!accept(":")) fail(emptySet())
+		val type = parseType()
+		if (!accept(")")) fail(UNSUPPORTED_TYPE_SUFFIXES)
+		if (current is Token.End) throw missingBlockColon()
+		expect(":")
+		return type
 	}
 
 	/** 1 行に並んだ execute 的構文を、行末の `:` まで読む。 */
@@ -478,7 +499,7 @@ internal class StatementParser(
 		}
 	}
 
-	/** 宣言の途中に間違いがあっても読み取れる、変数の名前。 */
+	/** 宣言か `catch` の行の途中に間違いがあっても読み取れる、変数の名前。 */
 	fun declaredNames(): List<String> = tokens
 		.takeWhile { it is Token.Name || it.text in setOf(",", "(", ":") }
 		// `:` の後は型の名前。
@@ -984,6 +1005,9 @@ internal class StatementParser(
 		throw SyntaxException(token.line, ErrorKind.UNSUPPORTED_SYNTAX, token.text)
 
 	private companion object {
+		/** 条件も値も書かない、ブロックを始める行の行頭の語。 */
+		val UNCONDITIONAL_HEADS = setOf("else", "try", "finally")
+
 		/** `args` の引数に使える型。 */
 		val ARGS_TYPES = setOf(Type.STRING, Type.INT, Type.LONG, Type.FLOAT, Type.DOUBLE, Type.BOOL)
 

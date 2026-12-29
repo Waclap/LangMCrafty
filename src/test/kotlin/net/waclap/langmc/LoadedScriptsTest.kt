@@ -49,6 +49,43 @@ class LoadedScriptsTest {
 	}
 
 	@Test
+	fun `捕まえなかった例外を、パッケージを除いたクラス名で表示し、空のメッセージでは区切りを付けない`() {
+		val scripts = load(
+			"Custom" to "throw new GameError(\"no game\")",
+			"Empty" to "§ print(\"a\")\nthrow new GameError(\"\")",
+			"Standard" to "throw new Exception()",
+			"GameError" to "class:\n\tL extends Exception\n\tconstructor(text: string):\n\t\t§ super(text)",
+		)
+
+		scripts.runLoad(source)
+
+		assertEquals(
+			listOf(
+				"GameError: no game\n  lmc/a/Custom.lmc:1",
+				"GameError\n  lmc/a/Empty.lmc:2",
+				"Exception\n  lmc/a/Standard.lmc:1",
+			),
+			reported.map { it.args.single() },
+		)
+		assertEquals(reported, notified)
+	}
+
+	@Test
+	fun `捕まえた例外は、ログにもチャットにも表示しない`() {
+		val scripts = load(
+			"Caught" to "val zero = 0\ntry:\n\t§ print(1 / zero)\ncatch (e: Exception):\n\t§ print(e.message)\n§ print(\"next\")",
+			"Thrown" to "try:\n\tthrow new Exception(\"a\")\ncatch (e: ArithmeticException):\n\tpass\ncatch (e: Exception):\n\tpass",
+		)
+
+		scripts.runLoad(source)
+		scripts.runTick(source)
+
+		assertEquals(listOf("division by zero", "next", "division by zero", "next"), printed)
+		assertEquals(emptyList(), reported)
+		assertEquals(emptyList(), notified)
+	}
+
+	@Test
 	fun `load の項目ごとと、最後の項目の後に、命令数を数え直す`() {
 		// 1 つだけなら上限に達しないが、2 つの合計では上限を超える。
 		val heavy = "var i = 0\nwhile i < 4000:\n\t§ i += 1"

@@ -187,6 +187,28 @@ class ErrorReportTest {
 	}
 
 	@Test
+	fun `捕まえなかった独自の例外では、パッケージを除いたクラス名を返す`() {
+		val error = "a.b.GameError" to "package a.b\nclass open:\n    L extends Exception\n    constructor(text: string):\n        § super(text)"
+		val child = "a.ClassInitializationException" to
+			"package a\nclass:\n    L extends a.b.GameError\n    constructor(text: string):\n        § super(text)"
+		val cause = "x initialization failed: mcvm.lang.y"
+		val expected = mapOf(
+			"throw new a.b.GameError(\"no game\")" to ScriptError("GameError", "no game", "p/Test.lmc", 1),
+			"throw new a.b.GameError(\"\")" to ScriptError("GameError", null, "p/Test.lmc", 1),
+			// 標準の例外と同じ名前でも、メッセージは変えない。
+			"throw new a.ClassInitializationException(\"$cause\")" to ScriptError("ClassInitializationException", cause, "p/Test.lmc", 1),
+			"say a\nthrow new CommandException(\"b\")" to ScriptError("CommandException", "b", "p/Test.lmc", 2),
+			"throw new Exception()" to ScriptError("Exception", null, "p/Test.lmc", 1),
+		)
+		for ((source, scriptError) in expected) {
+			val kit = ScriptTestKit()
+			assertEquals(emptyList(), kit.compile(kit.project("p", "Test" to source, error, child)).values.single(), source)
+			kit.vm.confirm()
+			assertEquals(scriptError, kit.runError(), source)
+		}
+	}
+
+	@Test
 	fun `複数行の式では、例外が起きた演算子の行を返す`() = assertErrorLines(
 		"\$ print(\n1\n/\n0\n)" to 3,
 		"\$ print(1 +\n2 +\n3 / 0)" to 3,
@@ -572,6 +594,38 @@ class ErrorReportTest {
 	}
 
 	@Test
+	fun `try の入れ子を 256 段まで読み、捕まえた例外を外側へ順に投げ直す`() {
+		fun nest(depth: Int, last: String) = (0..<depth).joinToString("") { " ".repeat(it) + "try:\n" } + " ".repeat(depth) + last + "\n" +
+			(0..<depth).reversed().joinToString("") { " ".repeat(it) + "catch (e: Exception):\n" + " ".repeat(it + 1) + "throw e\n" }
+
+		onSmallStack("try") {
+			val kit = ScriptTestKit()
+			kit.load("val error = new Exception(\"a\")\n" + nest(256, "throw error"))
+			assertEquals(ScriptError("Exception", "a", "Test.lmc", 1 + 257 + 256 * 2), kit.runError())
+		}
+		onSmallStack("try") { assertErrors(nest(257, "§ y"), error(257, ErrorKind.NESTING_TOO_DEEP, "256"), error(259, ErrorKind.NESTING_TOO_DEEP, "256")) }
+	}
+
+	@Test
+	fun `finally のある try の入れ子を 256 段まで読む`() {
+		fun nest(depth: Int, header: String, trailer: String) =
+			(0..<depth).joinToString("") { (header + "\n").prependIndent(" ".repeat(it)).trimEnd(' ') } + " ".repeat(depth) + "return 5\n" +
+				(0..<depth).reversed().joinToString("") { trailer.prependIndent(" ".repeat(it)) + "\n" }
+
+		onSmallStack("try") {
+			val kit = ScriptTestKit()
+			kit.load("var count = 0\n" + nest(256, "try:", "finally:\n § count++").withDollars())
+			assertEquals(5, kit.run())
+		}
+		onSmallStack("finally") {
+			val kit = ScriptTestKit()
+			kit.load((0..<256).joinToString("") { val indent = " ".repeat(it); "${indent}try:\n$indent pass\n${indent}finally:\n" } + " ".repeat(256) + "say a")
+			kit.run()
+			assertEquals(listOf("say a"), kit.commands)
+		}
+	}
+
+	@Test
 	fun `when の入れ子では、case の行も 1 段と数える`() {
 		fun statements(depth: Int) = (0..<depth).joinToString("") {
 			" ".repeat(it * 2) + "when 1:\n" + " ".repeat(it * 2 + 1) + "case 1:\n"
@@ -857,6 +911,12 @@ class ErrorReportTest {
 			as("@a") positioned("~ §x ~"):
 			    at("@s"):
 			        say a
+			try:
+			    throw new ArithmeticException("a")
+			catch (e: ArithmeticException):
+			    say §{e.message}
+			catch (e: lmc.lang.Exception):
+			    throw e
 		""".trimIndent().withDollars()
 	}
 }

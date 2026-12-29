@@ -5,6 +5,7 @@ package net.waclap.langmc.compiler
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import net.waclap.mcvm.model.NativeProcess
 
 /** 標準の例外と、独自の例外クラス。 */
@@ -22,6 +23,96 @@ class ExceptionClassTest : ClassTestKit() {
 	)
 
 	// 標準の例外
+
+	@Test
+	fun `実行環境が起こした例外を、標準の例外の型で捕まえる`() {
+		val failures = listOf(
+			Triple("§ 1 / zero", "ArithmeticException", "division by zero"),
+			Triple("§ 1L % 0L", "ArithmeticException", "division by zero"),
+			Triple("§ floorDiv(1, zero)", "ArithmeticException", "division by zero"),
+			Triple("§ 2 ** (zero - 1)", "ArithmeticException", "negative exponent"),
+			Triple("§ runOrThrow(\"fail\")", "CommandException", "command failed: fail: nothing changed"),
+			Triple("§ runOrThrow(\"invalid\")", "CommandException", "unknown command: invalid"),
+			Triple("§ new Child()", "NullPointerException", "field is read before a value is assigned"),
+		)
+		val classes = arrayOf(
+			"Base" to "class open:\n    constructor():\n        § show()\n    fun open show():\n        pass",
+			"Child" to "class:\n    L extends Base\n    var child: Base = new Base()\n    fun override show():\n        val x = child",
+		)
+		for ((line, name, message) in failures) {
+			for (caught in listOf(name, "Exception")) {
+				val kit = load(
+					"Test" to """
+						val zero = 0
+						try:
+						    $line
+						    say skipped
+						catch (e: IndexOutOfBoundsException):
+						    say wrong
+						catch (e: $caught):
+						    say §{e is $name} §{e.message}
+						say next
+					""",
+					*classes,
+				)
+				kit.run()
+				assertEquals(listOf("say true $message", "say next"), kit.commands.filter { it.startsWith("say") }, line)
+			}
+		}
+	}
+
+	@Test
+	fun `キャストの失敗を捕まえる`() = assertCommands(
+		"""
+			val e: Exception = new Foo()
+			try:
+			    § (Bar) e
+			    say skipped
+			catch (error: ClassCastException):
+			    say caught §{error.message != ""}
+		""",
+		"say caught true",
+		others = arrayOf(foo, bar),
+	)
+
+	@Test
+	fun `深すぎる呼び出しを StackOverflowException として捕まえ、その後も呼び出せる`() = assertCommands(
+		"""
+			fun endless(depth: int) -> int:
+			    return endless(depth + 1) + 1
+			fun nested(depth: int) -> int:
+			    try:
+			        return nested(depth + 1) + 1
+			    catch (e: ArithmeticException):
+			        return 0
+			fun sum(count: int) -> int:
+			    return count == 0 ? 0 : sum(count - 1) + count
+			try:
+			    § endless(0)
+			catch (e: StackOverflowException):
+			    say endless
+			try:
+			    § nested(0)
+			catch (e: StackOverflowException):
+			    say nested
+			say §{sum(10)}
+		""",
+		"say endless", "say nested", "say 55",
+	)
+
+	@Test
+	fun `標準の例外の一覧に無い VM の例外は、Exception として捕まえる`() {
+		val source = SourceFile("lmc.lang.Raw", "Raw.lmc", "package lmc.lang\nclass:\n    fun native static fail()")
+		val fail = NativeProcess { error("broken") }
+		val kit = ScriptTestKit(library = libraryWith(source, natives = mapOf("lmc.lang.Raw.fail()" to fail)))
+		val others = listOf("ArithmeticException", "CommandException", "ClassInitializationException")
+		val clauses = others.joinToString("") { "catch (e: $it):\n    say wrong\n" }
+
+		load("Test" to "try:\n    § Raw.fail()\n    say skipped\n${clauses}catch (e: Exception):\n    say §{e.message}", kit = kit).run()
+
+		assertEquals(1, kit.commands.size)
+		assertTrue("broken" in kit.commands.single(), kit.commands.single())
+	}
 
 	@Test
 	fun `標準の例外を import 無しで作り、Exception としてメッセージを読み取る`() {
