@@ -661,7 +661,7 @@ class DataClassTest : ClassTestKit() {
 			"Same" to "data(val x: int):\n    L Equal",
 			"Equal" to "interface:\n    fun static equals(other: Object) -> bool",
 			expected = listOf(
-				fileError("Item", 1, ErrorKind.OVERRIDE_MISMATCH, "toString", "Text", "toString(indent: int) -> string"),
+				fileError("Item", 1, ErrorKind.NOT_IMPLEMENTED, "toString", "Text"),
 				fileError("Same", 1, ErrorKind.NOT_IMPLEMENTED, "equals", "Equal"),
 			),
 		)

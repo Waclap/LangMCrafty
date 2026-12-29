@@ -89,13 +89,13 @@ class ClassTest : ClassTestKit() {
 				        § a = ""
 				    fun a():
 				        pass
-				    fun a(x: int):
+				    fun a():
 				        pass
 				    fun main():
 				        pass
 				    fun print():
 				        pass
-				    constructor():
+				    constructor(x: int):
 				        pass
 				    constructor(x: int):
 				        § x + ""
@@ -108,8 +108,7 @@ class ClassTest : ClassTestKit() {
 			error(7, ErrorKind.DUPLICATE_FUNCTION, "f"),
 			error(11, ErrorKind.DUPLICATE_FUNCTION, "a"),
 			error(13, ErrorKind.RESERVED_FUNCTION_NAME, "main"),
-			error(15, ErrorKind.RESERVED_FUNCTION_NAME, "print"),
-			error(19, ErrorKind.MULTIPLE_CONSTRUCTORS),
+			error(19, ErrorKind.DUPLICATE_FUNCTION, "constructor"),
 			error(20, ErrorKind.INVALID_OPERANDS, "+", "int", "string"),
 		)
 	}

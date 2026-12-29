@@ -976,17 +976,15 @@ class FunctionTest {
 
 	@Test
 	fun `使えない関数名と重複した定義をエラーにし、呼び出しにはエラーを追加しない`() {
-		for (name in listOf("main", "print", "run", "runOrThrow", "test", "max", "min", "floorDiv", "floorMod", "format")) {
-			assertErrors(
-				"fun $name(a: int, b: int, c: int):\n    pass\n§ $name(1, 2, 3)",
-				error(1, ErrorKind.RESERVED_FUNCTION_NAME, name),
-			)
-		}
+		assertErrors(
+			"fun main(a: int, b: int, c: int):\n    pass\n§ main(1, 2, 3)",
+			error(1, ErrorKind.RESERVED_FUNCTION_NAME, "main"),
+		)
 		for (name in listOf("_", "if", "int", "return")) {
 			assertErrors("fun $name():\n    § x", error(1, ErrorKind.INVALID_NAME, name), error(2, ErrorKind.UNKNOWN_VARIABLE, "x"))
 		}
 		assertErrors(
-			"fun f(a: int):\n    § x\nfun f(a: string) -> int:\n    return 1l\nfun f():\n    pass\n§ f(\"a\") + f()",
+			"fun f(a: int):\n    § x\nfun f(b: int) -> int:\n    return 1l\nfun f(a: int):\n    pass\n§ f(\"a\") + f()",
 			error(2, ErrorKind.UNKNOWN_VARIABLE, "x"),
 			error(3, ErrorKind.DUPLICATE_FUNCTION, "f"),
 			error(4, ErrorKind.TYPE_MISMATCH, "int", "long"),

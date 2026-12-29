@@ -451,7 +451,7 @@ internal enum class BinaryOperator(val symbol: String, val rank: Int) {
 		get() = rank == LESS.rank || rank == EQUAL.rank
 }
 
-/** 標準関数の名前。同じ名前の関数は定義できない。 */
+/** 標準関数の名前。 */
 internal val STANDARD_FUNCTIONS =
 	setOf("run", "runOrThrow", "test", "print", "max", "min", "floorDiv", "floorMod", "format")
 

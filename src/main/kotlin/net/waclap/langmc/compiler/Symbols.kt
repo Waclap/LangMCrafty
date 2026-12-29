@@ -87,7 +87,7 @@ internal class ClassSymbol(
 	var main: Function? = null
 
 	/** コンストラクター。クラスの定義が無いか、間違いがあって呼び出し方が分からなければ null。 */
-	var constructor: Function? = null
+	var constructors: List<Function>? = null
 
 	/** クラスの中で定義されたフィールド。`static` 変数も含む。 */
 	var fields = emptyMap<String, FieldSymbol>()
@@ -107,8 +107,15 @@ internal class ClassSymbol(
 	/** 親クラスのものも含む、インスタンスに値を保存するフィールドの数。[isBuiltIn] のクラスのほかは、[indexFields] が決める。 */
 	var instanceFieldCount = 0
 
-	/** クラスの中で定義された関数。間違いがあって呼び出し方が分からないものは null。 */
-	var functions = emptyMap<String, Function?>()
+	/** クラスの中で定義された関数。間違いがあって呼び出し方が分からない名前では null。 */
+	var functions = emptyMap<String, List<Function>?>()
+
+	/** [functions] のうち、呼び出し方が分かるもの。 */
+	val knownFunctions: List<Function>
+		get() = functions.values.filterNotNull().flatten()
+
+	/** 上書きか実装のつもりの関数の型が、元の関数と合わないことを報告した名前。同じ原因で、実装が無いことを報告しない。 */
+	val mismatchedFunctions = mutableSetOf<String>()
 
 	/** [other] か、その子クラスか、[other] を実装するクラスか。親クラスに分からないものがあれば、[other] かもしれないので true にする。 */
 	infix fun isChildOf(other: ClassSymbol): Boolean = hasUnknownInheritance || lineage.any { it === other }
@@ -135,14 +142,19 @@ internal class ClassSymbol(
 		return members.ifEmpty { listOfNotNull(lineage.firstNotNullOfOrNull(::find)) }
 	}
 
-	/** 継承したものも含む関数 [name] が定義されたクラス。ほかのファイルからは使えないものも返す。無ければ null。 */
-	fun findFunctionOwner(name: String): ClassSymbol? = if (name in functions) this else findParentFunctionOwner(name)
+	/** 継承したものも含む関数 [name]。引数の型が同じものは、近いクラスのものだけを含む。ほかのファイルからは使えないものも含む。 */
+	fun findFunctions(name: String): FoundFunctions = findFunctions(name, lineage)
 
-	/** [findFunctionOwner] と同じだが、このクラスの関数を除いて探す。 */
-	fun findParentFunctionOwner(name: String): ClassSymbol? {
-		val owners = lineage.drop(1).filter { name in it.functions }
-		// `private` の関数は継承しないので、ほかにあればそちらを優先する。
-		return owners.find { it.functions[name]?.access != Access.PRIVATE } ?: owners.firstOrNull()
+	/** [findFunctions] と同じだが、このクラスの関数を除いて探す。 */
+	fun findParentFunctions(name: String): FoundFunctions = findFunctions(name, lineage.drop(1))
+
+	private fun findFunctions(name: String, symbols: Sequence<ClassSymbol>): FoundFunctions {
+		val declared = symbols.filter { name in it.functions }.map { it.functions[name] }.toList()
+		val (inherited, hidden) = declared.filterNotNull().flatten().partition { it.owner === this || it.access != Access.PRIVATE }
+		val nearest = mutableListOf<Function>()
+		for (function in inherited) if (nearest.none { it hasSameParameters function }) nearest += function
+		// `private` の関数は継承しないので、ほかに無いときだけ返す。
+		return FoundFunctions(nearest.ifEmpty { hidden }, isUncertain = null in declared)
 	}
 
 	/** [storedFields] の番号を、親クラスのフィールドに続けて決め、[staticFields] の番号を 0 から決める。親クラスから順に呼び出す。 */
@@ -153,6 +165,9 @@ internal class ClassSymbol(
 		instanceFieldCount = start + storedFields.size
 	}
 }
+
+/** 同じ名前の関数。[isUncertain] は、間違いのある宣言のために、ほかにも同じ名前の関数があるかもしれなければ true。 */
+internal class FoundFunctions(val functions: List<Function>, val isUncertain: Boolean)
 
 /** クラスの中で、名前を共有するフィールドと定数。 */
 internal sealed interface MemberSymbol {
@@ -251,6 +266,7 @@ internal enum class FunctionKind { STATIC, VIRTUAL, PRIVATE, CONSTRUCTOR, INITIA
  * @property isOpen 子クラスで上書きできるか。`abstract` でも true。
  * @property isAbstract 本体が無く、子クラスで上書きする必要があるか。
  * @property isNative 本体が無く、[StandardLibrary.natives] の処理を実行するか。
+ * @property isTopLevel トップレベルに書かれたか。
  */
 internal class Function(
 	val owner: ClassSymbol,
@@ -262,15 +278,23 @@ internal class Function(
 	val isOpen: Boolean = false,
 	val isAbstract: Boolean = false,
 	val isNative: Boolean = false,
+	val isTopLevel: Boolean = false,
 ) {
-	/** ソースに書かれた引数。[createEnumParameter] で作ったものを除く。 */
+	/** ソースに書かれた引数。[createEnumParameter] と [createExtraParameter] で作ったものを除く。 */
 	val writtenParameters: List<FunctionParameter>
 		get() = parameters.filterNot { ':' in it.name }
 
 	/** VM に登録するシグネチャ。 */
-	val signature = (if (kind == FunctionKind.CONSTRUCTOR) "" else name) +
+	val signature = (if (kind == FunctionKind.CONSTRUCTOR) "" else name + nullableMark) +
 		"(${parameters.joinToString(";") { it.type?.signature.orEmpty() }})" +
 		returnTypes.joinToString(";") { it.signature }
+
+	/** nullable 型の引数の位置を表す、VM での名前の末尾。型の表記には null の可否が入らないので、`f(a: A)` と `f(a: A?)` を区別するために付ける。 */
+	private val nullableMark: String
+		get() {
+			val positions = parameters.indices.filter { parameters[it].type?.isNullable == true }
+			return if (positions.isEmpty()) "" else positions.joinToString(",", prefix = ":?")
+		}
 
 	/** [StandardLibrary.natives] でのキー。 */
 	val nativeKey: String
@@ -283,10 +307,16 @@ internal class Function(
 	/** エラーに表示する、名前、引数、戻り値の型。 */
 	val sourceSignature: String
 		get() {
-			val parameters = parameters.joinToString { "${it.name}: ${it.type?.sourceName}" }
+			val parameters = writtenParameters.joinToString { "${it.name}: ${it.type?.sourceName}" }
 			val returnType = if (returnTypes.isEmpty()) "" else " -> ${returnTypes.joinToString { it.sourceName }}"
 			return "$sourceName($parameters)$returnType"
 		}
+
+	/** 引数の数と型が [other] と同じか。間違いのある型は、どの型とも違うとみなす。 */
+	infix fun hasSameParameters(other: Function): Boolean = hasParameterTypes(other.writtenParameters.map { it.type })
+
+	/** 引数の型が、順に [types] と同じか。間違いのある型は、どの型とも違うとみなす。 */
+	fun hasParameterTypes(types: List<Type?>): Boolean = Type.UNKNOWN !in types && writtenParameters.map { it.type } == types
 
 	/** 引数と戻り値の型が、[original] を上書きできるものか。戻り値の型は、`static` でなければ、子クラスにもできる。間違いのある型は調べない。 */
 	infix fun matches(original: Function): Boolean {
@@ -300,6 +330,13 @@ internal class Function(
 
 /** 列挙型の `name` か `ordinal` の [field] の値を受け取る、コンストラクターの引数。`:` は言語の名前に使えないので、ソースに書かれた引数と重ならない。 */
 internal fun createEnumParameter(field: FieldSymbol) = FunctionParameter("enum:${field.name}", field.type)
+
+/**
+ * VM でのシグネチャが、同じクラスのほかのコンストラクターと重ならないように加える引数。値は使わない。
+ *
+ * `(a: A)` と `(a: A?)` は、VM では同じ型になる。コンストラクターには、関数と違って、区別するための名前を付けられない。
+ */
+internal fun createExtraParameter() = FunctionParameter("extra:", Type.INT)
 
 /**
  * 呼び出すときに値を渡す引数。
