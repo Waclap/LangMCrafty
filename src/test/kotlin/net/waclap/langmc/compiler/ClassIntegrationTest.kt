@@ -196,7 +196,7 @@ class ClassIntegrationTest : ClassTestKit() {
 		).map { (name, source) -> name to source.trimIndent() }
 		val expected = listOf(
 			fileError("User", 2, ErrorKind.UNKNOWN_CLASS, "shop.Missing"),
-			fileError("User", 4, ErrorKind.UNKNOWN_MEMBER, "shop.Item", "unknown"),
+			// `item.unknown()` は、読み取れない `shop.Broken` の拡張関数かもしれないので、報告しない。
 			fileError("User", 5, ErrorKind.INACCESSIBLE_MEMBER, "price", "protected"),
 			fileError("User", 5, ErrorKind.UNKNOWN_VARIABLE, "x"),
 			fileError("User", 6, ErrorKind.TYPE_MISMATCH, "string", "int"),

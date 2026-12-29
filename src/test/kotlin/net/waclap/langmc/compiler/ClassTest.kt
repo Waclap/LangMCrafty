@@ -185,8 +185,8 @@ class ClassTest : ClassTestKit() {
 
 	@Test
 	fun `まだ対応していないクラスの構文を、使った場所にエラーを追加せずに報告する`() = assertErrors(
-		"class:\n    fun operator x():\n        § 1 2\n    fun f():\n        § x()\n§ new Test().x()\n§ Test.x()",
-		error(2, ErrorKind.UNSUPPORTED_SYNTAX, "operator"),
+		"class:\n    fun source x():\n        § 1 2\n    fun f():\n        § x()\n§ new Test().x()\n§ Test.x()",
+		error(2, ErrorKind.UNSUPPORTED_SYNTAX, "source"),
 	)
 
 	@Test

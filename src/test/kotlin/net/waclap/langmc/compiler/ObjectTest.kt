@@ -235,7 +235,7 @@ class ObjectTest : ClassTestKit() {
 			"fun operator equals(other: Object) -> bool:" to listOf(error(2, ErrorKind.MISSING_OVERRIDE, "equals", "lmc.lang.Object")),
 			"fun override operator equals(other: Test) -> bool:" to
 				listOf(error(2, ErrorKind.OVERRIDE_MISMATCH, "equals", "lmc.lang.Object", "equals(other: Object) -> bool")),
-			"fun override operator hash() -> int:" to listOf(error(2, ErrorKind.UNSUPPORTED_SYNTAX, "operator")),
+			"fun override operator hash() -> int:" to listOf(error(2, ErrorKind.UNKNOWN_OPERATOR_FUNCTION, "hash")),
 			"fun private override toString() -> string:" to listOf(error(2, ErrorKind.NARROWER_ACCESS, "toString", "public")),
 			"fun toString() -> string:" to listOf(error(2, ErrorKind.MISSING_OVERRIDE, "toString", "lmc.lang.Object")),
 		)

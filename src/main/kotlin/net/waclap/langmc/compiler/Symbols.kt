@@ -110,6 +110,9 @@ internal class ClassSymbol(
 	/** クラスの中で定義された関数。間違いがあって呼び出し方が分からない名前では null。 */
 	var functions = emptyMap<String, List<Function>?>()
 
+	/** クラスの中で定義された拡張関数。null の意味は [functions] と同じ。 */
+	var extensions = emptyMap<String, List<Function>?>()
+
 	/** [functions] のうち、呼び出し方が分かるもの。 */
 	val knownFunctions: List<Function>
 		get() = functions.values.filterNotNull().flatten()
@@ -166,8 +169,12 @@ internal class ClassSymbol(
 	}
 }
 
-/** 同じ名前の関数。[isUncertain] は、間違いのある宣言のために、ほかにも同じ名前の関数があるかもしれなければ true。 */
-internal class FoundFunctions(val functions: List<Function>, val isUncertain: Boolean)
+/**
+ * 同じ名前の関数。[isUncertain] は、間違いのある宣言のために、ほかにも同じ名前の関数があるかもしれなければ true。
+ *
+ * [uncertainClasses] は、拡張関数で、ほかにも定義しているかもしれないほかのファイルのクラス。
+ */
+internal class FoundFunctions(val functions: List<Function>, val isUncertain: Boolean, val uncertainClasses: List<ClassSymbol> = emptyList())
 
 /** クラスの中で、名前を共有するフィールドと定数。 */
 internal sealed interface MemberSymbol {
@@ -261,12 +268,16 @@ internal enum class FunctionKind { STATIC, VIRTUAL, PRIVATE, CONSTRUCTOR, INITIA
  * 呼び出せる関数。
  *
  * @property owner 関数を登録するクラス。
+ * @property name VM での名前。拡張関数では、[EXTENSION_PREFIX] を付けたもの。
  * @property parameters 引数。`this` は含まない。
  * @property returnTypes 戻り値の型を返す順に並べたもの。戻り値が無ければ空。
  * @property isOpen 子クラスで上書きできるか。`abstract` でも true。
  * @property isAbstract 本体が無く、子クラスで上書きする必要があるか。
  * @property isNative 本体が無く、[StandardLibrary.natives] の処理を実行するか。
  * @property isTopLevel トップレベルに書かれたか。
+ * @property receiver 拡張する型。拡張関数でなければ null。拡張関数は [FunctionKind.STATIC] で、`this` の値を、[parameters] の前に渡す。
+ * @property isOperator `operator` が付いていて、演算子から呼び出せるか。
+ * @property isInfix `infix` が付いていて、`a 名前 b` の形で呼び出せるか。
  */
 internal class Function(
 	val owner: ClassSymbol,
@@ -279,6 +290,9 @@ internal class Function(
 	val isAbstract: Boolean = false,
 	val isNative: Boolean = false,
 	val isTopLevel: Boolean = false,
+	val receiver: Type? = null,
+	val isOperator: Boolean = false,
+	val isInfix: Boolean = false,
 ) {
 	/** ソースに書かれた引数。[createEnumParameter] と [createExtraParameter] で作ったものを除く。 */
 	val writtenParameters: List<FunctionParameter>
@@ -286,7 +300,7 @@ internal class Function(
 
 	/** VM に登録するシグネチャ。 */
 	val signature = (if (kind == FunctionKind.CONSTRUCTOR) "" else name + nullableMark) +
-		"(${parameters.joinToString(";") { it.type?.signature.orEmpty() }})" +
+		"(${(listOf(receiver).filterNotNull() + parameters.map { it.type }).joinToString(";") { it?.signature.orEmpty() }})" +
 		returnTypes.joinToString(";") { it.signature }
 
 	/** nullable 型の引数の位置を表す、VM での名前の末尾。型の表記には null の可否が入らないので、`f(a: A)` と `f(a: A?)` を区別するために付ける。 */
@@ -307,13 +321,17 @@ internal class Function(
 	/** エラーに表示する、名前、引数、戻り値の型。 */
 	val sourceSignature: String
 		get() {
-			val parameters = writtenParameters.joinToString { "${it.name}: ${it.type?.sourceName}" }
+			val parameters = writtenParameters.joinToString { parameter ->
+				"${parameter.preposition?.let { "[$it] " }.orEmpty()}${parameter.name}: ${parameter.type?.sourceName}"
+			}
 			val returnType = if (returnTypes.isEmpty()) "" else " -> ${returnTypes.joinToString { it.sourceName }}"
-			return "$sourceName($parameters)$returnType"
+			val receiverName = receiver?.let { "${it.sourceName}." }.orEmpty()
+			return "$receiverName$sourceName($parameters)$returnType"
 		}
 
-	/** 引数の数と型が [other] と同じか。間違いのある型は、どの型とも違うとみなす。 */
-	infix fun hasSameParameters(other: Function): Boolean = hasParameterTypes(other.writtenParameters.map { it.type })
+	/** 引数の数と型と、[receiver] が [other] と同じか。間違いのある型は、どの型とも違うとみなす。 */
+	infix fun hasSameParameters(other: Function): Boolean =
+		receiver == other.receiver && receiver != Type.UNKNOWN && hasParameterTypes(other.writtenParameters.map { it.type })
 
 	/** 引数の型が、順に [types] と同じか。間違いのある型は、どの型とも違うとみなす。 */
 	fun hasParameterTypes(types: List<Type?>): Boolean = Type.UNKNOWN !in types && writtenParameters.map { it.type } == types
@@ -327,6 +345,9 @@ internal class Function(
 			returnTypes.zip(original.returnTypes).all { (type, other) -> isSame(type, other) || canNarrow && type is Type.Reference && type widensTo other }
 	}
 }
+
+/** 拡張関数の、VM での名前の先頭。`:` は言語の名前に使えないので、同じ名前と引数の普通の関数と重ならない。 */
+internal const val EXTENSION_PREFIX = "extension::"
 
 /** 列挙型の `name` か `ordinal` の [field] の値を受け取る、コンストラクターの引数。`:` は言語の名前に使えないので、ソースに書かれた引数と重ならない。 */
 internal fun createEnumParameter(field: FieldSymbol) = FunctionParameter("enum:${field.name}", field.type)
@@ -344,5 +365,12 @@ internal fun createExtraParameter() = FunctionParameter("extra:", Type.INT)
  * @property type どの型の値も渡せる標準関数の引数では null。
  * @property default 引数が省略されたときに呼び出し、デフォルト値を計算する関数。無ければ null。
  * @property copiedField データクラスの [COPY] の引数で、省略されたときに、呼び出したインスタンスから値を読むフィールド。ほかの引数では null。
+ * @property preposition 名前の代わりに、`前置詞 値` の形で渡すときの前置詞。無ければ null。
  */
-internal class FunctionParameter(val name: String, val type: Type?, val default: Function? = null, val copiedField: FieldSymbol? = null)
+internal class FunctionParameter(
+	val name: String,
+	val type: Type?,
+	val default: Function? = null,
+	val copiedField: FieldSymbol? = null,
+	val preposition: String? = null,
+)

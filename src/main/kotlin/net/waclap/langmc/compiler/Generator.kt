@@ -885,7 +885,7 @@ private fun FrameImage.appendUnary(operator: UnaryOperator, type: Type) {
 			UnaryOperator.COMPLEMENT -> if (type == Type.LONG) I.LINV else I.IINV
 			// 0 なら 1、それ以外なら 0 にする。
 			UnaryOperator.NOT -> I.FE
-			UnaryOperator.PLUS -> error("$operator has no instruction")
+			UnaryOperator.PLUS, UnaryOperator.LENGTH -> error("$operator has no instruction")
 		},
 	)
 	appendNarrow(type)

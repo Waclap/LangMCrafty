@@ -46,6 +46,9 @@ internal class StatementParser(
 	var modifiers = emptySet<Modifier>()
 		private set
 
+	/** [checkFunctionStart] で読んだ、拡張する型。拡張関数でなければ null。 */
+	private var receiver: TypeReference? = null
+
 	fun parseStatement(line: SourceLine): Statement {
 		val declaration = DeclarationKind.of(line.head)
 		val jump = JumpKind.of(line.head)
@@ -110,7 +113,7 @@ internal class StatementParser(
 	fun parseArgs(): List<Parameter> {
 		expect(":")
 		expect("(")
-		return parseParameters { parseArgsType() }
+		return parseList({ parseParameter(::parseArgsType) }) { it.default }
 	}
 
 	/** `args` の引数の型を読む。使えない型は [recoveredErrors] に加え、残りの引数を続けて読めるようにする。 */
@@ -307,7 +310,7 @@ internal class StatementParser(
 			if (name !is Token.Name) fail(emptySet())
 			checkName(name)
 			index++
-			entries += EnumEntry(name.line, name.text, if (accept("(")) parseArguments(name.text) else emptyList())
+			entries += EnumEntry(name.line, name.text, if (accept("(")) parseArguments() else emptyList())
 		} while (accept(","))
 		accept(";")
 		if (current !is Token.End) fail(emptySet())
@@ -350,11 +353,12 @@ internal class StatementParser(
 
 	private fun parseComponent(): FieldDeclaration {
 		val kind = DeclarationKind.of(current.text)
-		if (current !is Token.Name || kind == null || kind == DeclarationKind.CONST) fail(emptySet())
+		// `[` は、前置詞付き引数の始まり。
+		if (current !is Token.Name || kind == null || kind == DeclarationKind.CONST) fail(setOf("["))
 		index++
 		parseModifiers(unsupported = emptySet()) { it is Token.Name }
 		val name = current
-		if (name !is Token.Name) fail(emptySet())
+		if (name !is Token.Name) fail(setOf("["))
 		checkName(name)
 		index++
 		if (!accept(":")) fail(emptySet())
@@ -392,7 +396,7 @@ internal class StatementParser(
 	fun parseConstructorStart(): List<Parameter> {
 		parseModifiers(unsupported = emptySet()) { true }
 		expect("(")
-		val parameters = parseParameters { parseType() }
+		val parameters = parseParameters()
 		if (current is Token.End) throw missingBlockColon()
 		if (!accept(":")) fail(emptySet())
 		return parameters
@@ -447,18 +451,29 @@ internal class StatementParser(
 	}
 
 	/** `fun` の後の修飾子を読み、その後が、まだ対応していない書き方の始まりではないことを確かめる。 */
-	fun checkFunctionStart(isMember: Boolean) {
-		parseModifiers(if (isMember) UNSUPPORTED_METHOD_MODIFIERS else UNSUPPORTED_FUNCTION_MODIFIERS) { it is Token.Name }
-		val name = current
-		// 対応している演算子の関数は、`equals` だけ。
-		if (Modifier.OPERATOR in modifiers && name.text != EQUALS) {
-			throw SyntaxException(name.line, ErrorKind.UNSUPPORTED_SYNTAX, Modifier.OPERATOR.keyword)
-		}
-		if (name.text in UNSUPPORTED_FUNCTION_STARTS) unsupported(name)
-		if (name !is Token.Name) return
-		val next = tokens[index + 1]
-		// 拡張関数。
-		if (next.text in UNSUPPORTED_RECEIVER_SUFFIXES) unsupported(next)
+	fun checkFunctionStart() {
+		parseModifiers(UNSUPPORTED_FUNCTION_MODIFIERS) { it is Token.Name }
+		val start = current
+		if (start.text in UNSUPPORTED_FUNCTION_STARTS) unsupported(start)
+		receiver = if (start is Token.Name) parseReceiver(start) else null
+		if (Modifier.OPERATOR in modifiers && current.text == LITERAL) unsupported(current)
+	}
+
+	/** `fun` の行の [start] から、関数の名前の前に書かれた、拡張する型を読む。書かれていなければ、何も読まずに null を返す。 */
+	private fun parseReceiver(start: Token.Name): TypeReference? {
+		val end = qualifiedNameEnd(index)
+		// 字句解析では、`Foo?.` の `?.` が 1 つの記号になる。
+		val typeEnd = if (tokens[end].text == "?") end + 1 else end
+		if (tokens[typeEnd].text in UNSUPPORTED_RECEIVER_SUFFIXES) unsupported(tokens[typeEnd])
+		// `string.(` のように、後に名前の無い `.` か、nullable 型の後の `.`。
+		val hasSeparator = tokens[end].text == "?." || tokens[typeEnd].text == "."
+		// 最後の `.` の後は、関数の名前。
+		val nameEnd = if (hasSeparator) end else end - 2
+		if (nameEnd <= index) return null
+		if (start.text in INVALID_NAMES && findBuiltInType(start.text) == null) fail(emptySet())
+		val name = tokens.subList(index, nameEnd).joinToString("") { it.text }
+		index = if (hasSeparator) typeEnd + 1 else end - 1
+		return TypeReference(start.line, name, isNullable = hasSeparator && tokens[end].text != ".")
 	}
 
 	/** `fun` の行を、関数の名前から行末の `:` まで読む。[canOmitBody] なら、`:` が無ければ本体の無い関数とみなす。 */
@@ -467,8 +482,8 @@ internal class StatementParser(
 		if (name !is Token.Name) fail(emptySet())
 		index++
 		checkName(name)
-		expect("(")
-		val parameters = parseParameters { parseType() }
+		if (!accept("(")) fail(emptySet())
+		val parameters = parseParameters()
 		val returnTypes = mutableListOf<TypeReference>()
 		if (accept("->")) {
 			do returnTypes += parseType() while (accept(","))
@@ -477,20 +492,31 @@ internal class StatementParser(
 				checkBlockContent(index - 1)
 				val last = returnTypes.removeLast()
 				returnTypes += TypeReference(last.line, last.name, isNullable = true)
-				return FunctionHeader(name.text, parameters, returnTypes)
+				return FunctionHeader(name.text, parameters, returnTypes, receiver = receiver)
 			}
 		}
 		if (current is Token.End) {
 			if (!canOmitBody) throw missingBlockColon()
-			return FunctionHeader(name.text, parameters, returnTypes, hasBlock = false)
+			return FunctionHeader(name.text, parameters, returnTypes, hasBlock = false, receiver = receiver)
 		}
 		if (!accept(":")) fail(if (returnTypes.isEmpty()) emptySet() else UNSUPPORTED_TYPE_SUFFIXES)
-		return FunctionHeader(name.text, parameters, returnTypes)
+		return FunctionHeader(name.text, parameters, returnTypes, receiver = receiver)
 	}
 
-	/** 引数を、`(` の次から `)` まで読む。型は [parseType] で読む。 */
-	private fun parseParameters(parseType: () -> TypeReference): List<Parameter> =
-		parseList({ parseParameter(parseType) }) { it.default }
+	/** 関数かコンストラクターの引数を、`(` の次から `)` まで読む。 */
+	private fun parseParameters(): List<Parameter> =
+		parseList({ parseParameter(::parseType, parsePreposition()) }) { it.default }
+
+	/** 引数の名前の前の `[前置詞]` を読む。書かれていなければ、何も読まずに null を返す。 */
+	private fun parsePreposition(): String? {
+		if (!accept("[")) return null
+		val name = current
+		if (name !is Token.Name) fail(emptySet())
+		checkName(name)
+		index++
+		if (!accept("]")) fail(emptySet())
+		return name.text
+	}
 
 	/** `,` で区切った引数か定義フィールドを、[parse] で 1 つずつ、`(` の次から `)` まで読む。[default] は、読んだもののデフォルト値。 */
 	private fun <T> parseList(parse: () -> T, default: (T) -> Expression?): List<T> {
@@ -504,15 +530,16 @@ internal class StatementParser(
 		return items
 	}
 
-	private fun parseParameter(parseType: () -> TypeReference): Parameter {
+	/** 引数を、名前から読む。型は [parseType] で読む。[preposition] は、名前の前に書かれた前置詞。 */
+	private fun parseParameter(parseType: () -> TypeReference, preposition: String? = null): Parameter {
 		val name = current
-		// `[` は、前置詞付き引数の始まり。
-		if (name !is Token.Name) fail(setOf("["))
+		// `[` は、前置詞付き引数の始まり。`args` では使えない。
+		if (name !is Token.Name) fail(if (preposition == null) setOf("[") else emptySet())
 		checkName(name)
 		index++
 		if (!accept(":")) fail(emptySet())
 		val type = parseType()
-		return Parameter(name.line, name.text, type, if (accept("=")) parseExpression() else null)
+		return Parameter(name.line, name.text, type, if (accept("=")) parseExpression() else null, preposition)
 	}
 
 	/** 間違いのある `fun` や `set` などの行 [line] から、読み取れる名前だけを集める。 */
@@ -539,12 +566,13 @@ internal class StatementParser(
 				if (previous.text == "(" || previous.text == ",") isBeforeType = true
 				if (token.text == ":" || token.text == "=") isBeforeType = false
 				// `int a` や `val a` のように余分な語があれば、名前に使える語はどれも引数の名前かもしれない。
-				if (isBeforeType && token is Token.Name && token.text !in INVALID_NAMES) {
+				val isPreposition = previous.text == "["
+				if (isBeforeType && !isPreposition && token is Token.Name && token.text !in INVALID_NAMES) {
 					parameters += Parameter(token.line, token.text, type = null, default = null)
 				}
 			}
 		}
-		return FunctionHeader(names.lastOrNull(), parameters, returnTypes = null, names.dropLast(1))
+		return FunctionHeader(names.lastOrNull(), parameters, returnTypes = null, names.dropLast(1), receiver = receiver)
 	}
 
 	private fun missingBlockColon() = SyntaxException(tokens.last().line, ErrorKind.MISSING_BLOCK_COLON)
@@ -726,16 +754,22 @@ internal class StatementParser(
 				continue
 			}
 			if (isDataStart && AccessorKind.of(token.text) != null) return left
-			// infix 関数の呼び出し。
 			if (token is Token.Name && token.text !in INVALID_NAMES && (tokens[index + 1].text in SIGNS || startsValue(index + 1))) {
-				unsupported(token)
+				if (weakestRank < INFIX_RANK) return left
+				previousRank = INFIX_RANK
+				deepen(token)
+				index++
+				left = Expression.Infix(token.line, left, token.text, parseNested(INFIX_RANK - 1))
+				continue
 			}
-			val operator = BinaryOperator.entries.find { it.symbol == token.text }
+			// `!in` は、2 つのトークンになる。
+			val isNotIn = token.text == "!" && tokens[index + 1].text == BinaryOperator.IN.symbol
+			val operator = if (isNotIn) BinaryOperator.NOT_IN else BinaryOperator.entries.find { it.symbol == token.text }
 			if (operator == null || operator.rank > weakestRank) return left
-			if (operator.isComparison) checkChain(token, operator.rank, previousRank)
+			if (operator.isComparison) checkChain(token, operator.rank, previousRank, operator.symbol)
 			previousRank = operator.rank
 			deepen(token)
-			index++
+			index += if (isNotIn) 2 else 1
 			val right = parseNested(if (operator.isRightAssociative) operator.rank else operator.rank - 1)
 			left = Expression.Binary(token.line, operator, left, right)
 		}
@@ -819,7 +853,7 @@ internal class StatementParser(
 		index++
 		if (current.text == "<" && startsTypeArguments(index)) unsupported(current)
 		return if (accept("(")) {
-			Expression.Call(name.line, name.text, parseArguments(name.text), receiver, isSafe)
+			Expression.Call(name.line, name.text, parseArguments(), receiver, isSafe)
 		} else {
 			Expression.Member(name.line, receiver, name.text, isSafe)
 		}
@@ -979,7 +1013,7 @@ internal class StatementParser(
 		checkName(name)
 		if (current.text == "<" && startsTypeArguments(index)) unsupported(current)
 		return if (accept("(")) {
-			Expression.Call(name.line, name.text, parseArguments(name.text))
+			Expression.Call(name.line, name.text, parseArguments())
 		} else {
 			Expression.Variable(name.line, name.text)
 		}
@@ -987,14 +1021,14 @@ internal class StatementParser(
 
 	/** `super` の次から、引数の `)` までを読む。 */
 	private fun parseSuper(line: Int): Expression {
-		if (accept("(")) return Expression.SuperCall(line, name = null, parseArguments("super"))
+		if (accept("(")) return Expression.SuperCall(line, name = null, parseArguments())
 		if (!accept(".")) fail(emptySet())
 		val name = current
 		if (name !is Token.Name) fail(emptySet())
 		index++
 		// 型引数。
 		if (!accept("(")) fail(setOf("<"))
-		return Expression.SuperCall(name.line, name.text, parseArguments(name.text))
+		return Expression.SuperCall(name.line, name.text, parseArguments())
 	}
 
 	/** `instance` の次から、定義フィールドの名前までを読む。 */
@@ -1022,7 +1056,7 @@ internal class StatementParser(
 		val className = parseClassName(name)
 		// 型引数と、配列の作成。
 		if (!accept("(")) fail(setOf("<", "["))
-		return Expression.New(line, className, parseArguments("new"))
+		return Expression.New(line, className, parseArguments())
 	}
 
 	/** 値としての `when` の、[name] の次から、`case` の最後までを読む。 */
@@ -1052,35 +1086,43 @@ internal class StatementParser(
 		return subject
 	}
 
-	/** 関数 [name] の引数を、`(` の次から `)` まで読む。 */
-	private fun parseArguments(name: String): List<Argument> {
+	/** 呼び出しの引数を、`(` の次から `)` まで読む。 */
+	private fun parseArguments(): List<Argument> {
 		if (accept(")")) return emptyList()
 
 		val arguments = mutableListOf<Argument>()
 		parseInParentheses(isInList = true) {
-			do {
-				// 標準関数には、前置詞付き引数が無い。
-				if (name !in STANDARD_FUNCTIONS && isAtPreposition()) unsupported(current)
-				arguments += parseArgument()
-			} while (accept(","))
+			do arguments += parseArgument() while (accept(","))
 		}
 		expect(")")
 		return arguments
 	}
 
-	/** [current] が、引数の前置詞か。`at (x)` は関数の呼び出し、`x !in y` は計算として読む。 */
+	/**
+	 * [current] が、引数の前置詞か。
+	 *
+	 * 引数の先頭から、間に何も挟まずに並ぶ値を数える。infix 関数の式は「値、名前、値」なので奇数、前置詞の後に値があれば偶数になる。
+	 * 名前の直後の `(` `[` `-` `+` は、`at (x)` や `x - y` のように、その名前に続く呼び出しや計算とみなす。
+	 */
 	private fun isAtPreposition(): Boolean {
-		if (current !is Token.Name || current.text in INVALID_NAMES || tokens[index + 1].text == "(") return false
-		return startsValue(index + 1)
+		var end = index
+		while (tokens[end].let { it is Token.Name && it.text !in INVALID_NAMES }) end++
+		// 値の後には、infix 関数の名前も続くことがあるが、個数が奇数か偶数かは変わらない。
+		val hasOtherValue = end > index && tokens[end].text != "(" && startsValue(end)
+		val count = end - index + if (hasOtherValue) 1 else 0
+		return count > 0 && count % 2 == 0
 	}
 
 	private fun parseArgument(): Argument {
-		val name = current
-		// 代入の式は、括弧で囲めば渡せる。
-		if (name !is Token.Name || tokens[index + 1].text != "=") return Argument(name.line, null, parseNested())
-		checkName(name)
-		index += 2
-		return Argument(name.line, name.text, parseNested())
+		val start = current
+		if (start is Token.Name && tokens[index + 1].text == "=") {
+			// 代入の式は、括弧で囲めば渡せる。
+			checkName(start)
+			index += 2
+			return Argument(start.line, start.text, parseNested())
+		}
+		val preposition = if (isAtPreposition()) start.text.also { index++ } else null
+		return Argument(start.line, name = null, parseNested(), preposition)
 	}
 
 	private fun accept(symbol: String): Boolean {
@@ -1098,8 +1140,7 @@ internal class StatementParser(
 		val token = current
 		if (token is Token.End) throw SyntaxException(token.line, ErrorKind.UNEXPECTED_END)
 		if (token.text in unsupported) unsupported(token)
-		// `!in`。
-		if (token.text == "!" && tokens[index + 1].text in unsupported) unsupported(token)
+
 		throw SyntaxException(token.line, ErrorKind.UNEXPECTED_TOKEN, token.text)
 	}
 
@@ -1117,30 +1158,33 @@ internal class StatementParser(
 		const val OPERAND_RANK = 0
 		const val CAST_RANK = 4
 
+		/** `*` と同じ優先順位の、infix 関数。 */
+		val INFIX_RANK = BinaryOperator.MULTIPLY.rank
+
 		/** `<` と同じ優先順位の `is` と `!is`。 */
 		val TYPE_CHECK_RANK = BinaryOperator.LESS.rank
 
-		/** `|` より弱く、`<` より強い `?:`。 */
-		const val ELVIS_RANK = 10
+		/** `..` より弱く、`<` より強い `?:`。 */
+		const val ELVIS_RANK = 11
 
 		/** `==` と同じ優先順位の `??`。 */
 		val NULL_CHECK_RANK = BinaryOperator.EQUAL.rank
-		const val CONDITIONAL_RANK = 15
-		const val ASSIGNMENT_RANK = 16
+		const val CONDITIONAL_RANK = 16
+		const val ASSIGNMENT_RANK = 17
 
 		val VALUE_ENDS = setOf(")", "]", "}", ",")
 
 		/** 代入の記号と、複合代入で計算に使う演算子。 */
 		val ASSIGNMENTS: Map<String, BinaryOperator?> =
-			mapOf("=" to null) + BinaryOperator.entries.filter { it.rank <= BinaryOperator.OR.rank }.associateBy { "${it.symbol}=" }
+			mapOf("=" to null) + BinaryOperator.entries.filter { it.hasAssignment }.associateBy { "${it.symbol}=" }
 
 		val INCREMENTS = mapOf("++" to BinaryOperator.ADD, "--" to BinaryOperator.SUBTRACT)
 
 		/** 式の後に続くもののうち、まだ対応していないものの最初の記号または語。 */
-		val UNSUPPORTED_OPERATORS = setOf(".", "[", "{", "in")
+		val UNSUPPORTED_OPERATORS = setOf(".", "[", "{")
 
 		/** 式を始めるもののうち、まだ対応していないものの最初の記号。 */
-		val UNSUPPORTED_PREFIXES = setOf("#", "[", "{", ":")
+		val UNSUPPORTED_PREFIXES = setOf("[", "{", ":")
 
 		/** 型の名前の後に続くもののうち、まだ対応していないものの最初の記号。 */
 		val UNSUPPORTED_TYPE_SUFFIXES = setOf("[")
@@ -1148,15 +1192,14 @@ internal class StatementParser(
 		/** `fun` の後に続くもののうち、まだ対応していないものの最初の記号。型引数と、関数型の拡張関数。 */
 		val UNSUPPORTED_FUNCTION_STARTS = setOf("<", "(")
 
-		/** 拡張関数の型の名前の後に続く記号。 */
-		val UNSUPPORTED_RECEIVER_SUFFIXES = setOf(".", "?.", "?", "[", "<")
+		/** 関数か、拡張する型の名前の後に続くもののうち、まだ対応していないものの最初の記号。型引数と、配列の拡張関数。 */
+		val UNSUPPORTED_RECEIVER_SUFFIXES = setOf("[", "<")
 
 		/** `fun` に書ける修飾子のうち、まだ対応していないもの。 */
-		val UNSUPPORTED_FUNCTION_MODIFIERS =
-			setOf(Modifier.OPERATOR, Modifier.INFIX, Modifier.SOURCE, Modifier.LITERAL)
+		val UNSUPPORTED_FUNCTION_MODIFIERS = setOf(Modifier.SOURCE, Modifier.LITERAL)
 
-		/** クラスの `fun` に書ける修飾子のうち、まだ対応していないもの。 */
-		val UNSUPPORTED_METHOD_MODIFIERS = UNSUPPORTED_FUNCTION_MODIFIERS - Modifier.OPERATOR
+		/** `:{...}` で値を作る `operator` 関数の名前。まだ対応していない。 */
+		const val LITERAL = "literal"
 
 		/** クラスへキャストする値を始める記号。ほかの記号は、括弧で囲んだ変数の後にも続くことがある。 */
 		val CAST_VALUE_START = setOf("(", "~", "!", "#")

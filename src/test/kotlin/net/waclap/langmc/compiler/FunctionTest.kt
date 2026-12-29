@@ -1034,13 +1034,10 @@ class FunctionTest {
 			"fun f(a: a.Box<int>):" to "<",
 			"fun f(a: int[]):" to "[",
 			"fun f(a: (int) -> bool):" to "(",
-			"fun f([at] a: int):" to "[",
 			"fun <T> f(a: T) -> T:" to "<",
-			"fun string.f() -> string:" to ".",
 			"fun int[].f():" to "[",
 			"fun Box<int>.f():" to "<",
-			"fun infix f(a: int) -> int:" to "infix",
-			"fun operator f(a: int):" to "operator",
+			"fun source f(a: int) -> int:" to "source",
 		)
 		for ((header, text) in headers) {
 			assertErrors("$header\n    return this.x, y\n§ f(1, 2)\n§ 1 2", error(1, ErrorKind.UNSUPPORTED_SYNTAX, text), error(4, ErrorKind.UNEXPECTED_TOKEN, "2"))

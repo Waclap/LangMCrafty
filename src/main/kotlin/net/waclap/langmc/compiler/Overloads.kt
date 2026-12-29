@@ -9,18 +9,19 @@ internal class MatchError(val line: Int, val kind: ErrorKind, vararg val args: S
 /** 引数と、渡す先の対応。当てはめられなければ、[errors] に間違いを入れる。 */
 internal class ArgumentMatch(val parameters: Map<Argument, FunctionParameter>, val errors: List<MatchError>)
 
-/** [line] の行での [name] の呼び出しの [arguments] を、[parameters] に当てはめる。名前付きの引数を先に、残りを順に当てはめる。 */
+/** [line] の行での [name] の呼び出しの [arguments] を、[parameters] に当てはめる。名前か前置詞の付いた引数を先に、残りを順に当てはめる。 */
 internal fun matchArguments(line: Int, name: String, arguments: List<Argument>, parameters: List<FunctionParameter>): ArgumentMatch {
 	val errors = mutableListOf<MatchError>()
 	val matched = mutableMapOf<Argument, FunctionParameter>()
-	val (positional, named) = arguments.partition { it.name == null }
-	for (argument in named) {
-		val argumentName = argument.name.orEmpty()
-		val parameter = parameters.find { it.name == argumentName }
+	val (positional, specified) = arguments.partition { it.name == null && it.preposition == null }
+	for (argument in specified) {
+		val preposition = argument.preposition
+		val parameter = parameters.find { if (preposition == null) it.name == argument.name else it.preposition == preposition }
 		if (parameter == null) {
-			errors += MatchError(argument.line, ErrorKind.UNKNOWN_ARGUMENT, name, argumentName)
+			val kind = if (preposition == null) ErrorKind.UNKNOWN_ARGUMENT else ErrorKind.UNKNOWN_PREPOSITION
+			errors += MatchError(argument.line, kind, name, preposition ?: argument.name.orEmpty())
 		} else if (parameter in matched.values) {
-			errors += MatchError(argument.line, ErrorKind.DUPLICATE_ARGUMENT, name, argumentName)
+			errors += MatchError(argument.line, ErrorKind.DUPLICATE_ARGUMENT, name, parameter.name)
 		} else {
 			matched[argument] = parameter
 		}
@@ -31,14 +32,14 @@ internal fun matchArguments(line: Int, name: String, arguments: List<Argument>, 
 	if (extra != null) errors += MatchError(extra.line, ErrorKind.TOO_MANY_ARGUMENTS, name, "${parameters.size}", "${arguments.size}")
 	matched += positional.zip(rest)
 	val missing = rest.drop(positional.size).filter { it.default == null && it.copiedField == null }
-	// 名前の間違いがあれば、その引数に渡すつもりだったかもしれない。
+	// 名前か前置詞の間違いがあれば、その引数に渡すつもりだったかもしれない。
 	if (missing.isNotEmpty() && errors.isEmpty()) {
 		errors += MatchError(line, ErrorKind.MISSING_ARGUMENT, name, missing.joinToString { it.name })
 	}
 	return ArgumentMatch(matched, errors)
 }
 
-/** 選択の候補。[parameterTypes] は、書かれた値の順に並べた、渡す先の型。 */
+/** 選択の候補。[parameterTypes] は、書かれた値の順に並べた、渡す先の型。拡張関数では、最初に [Function.receiver] を含む。 */
 internal class Candidate(val function: Function, val parameterTypes: List<Type>)
 
 /** [selectFunction] の結果。 */

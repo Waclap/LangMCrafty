@@ -585,7 +585,7 @@ class OverloadTest : ClassTestKit() {
 			fileError("C", 5, ErrorKind.DUPLICATE_FUNCTION, "h"),
 			fileError("D", 3, ErrorKind.MISSING_OVERRIDE, "f", "I"),
 			fileError("D", 5, ErrorKind.OVERRIDE_MISMATCH, "f", "I", "f(a: int)"),
-			fileError("E", 2, ErrorKind.UNSUPPORTED_SYNTAX, "operator"),
+			fileError("E", 2, ErrorKind.INVALID_EQUALS_OPERATOR),
 		),
 	)
 

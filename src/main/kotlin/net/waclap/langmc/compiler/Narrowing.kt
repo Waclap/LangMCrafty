@@ -110,6 +110,10 @@ internal class AssignedNames {
 				add(expression.left)
 				add(expression.right)
 			}
+			is Expression.Infix -> {
+				add(expression.left)
+				add(expression.right)
+			}
 			is Expression.IsNull -> add(expression.value)
 			is Expression.Elvis -> {
 				add(expression.left)

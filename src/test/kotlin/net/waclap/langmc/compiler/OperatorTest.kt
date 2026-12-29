@@ -391,7 +391,7 @@ class OperatorTest {
 			"((Entity, int) -> Void) a" to "->",
 			"(int[]) 1" to "[",
 			"(data)[0]" to "[",
-			"(data) in 1" to "in",
+
 		)
 
 		assertErrors(
@@ -402,11 +402,12 @@ class OperatorTest {
 	}
 
 	@Test
-	fun `まだ対応していない演算子を、そのことを示すエラーにする`() {
-		for (operator in listOf("in", "!in")) {
-			assertErrors("\$ 1 $operator 1", error(1, ErrorKind.UNSUPPORTED_SYNTAX, operator.takeWhile { it != 'i' }.ifEmpty { operator }))
+	fun `プリミティブ型に使えない演算子を、エラーにする`() {
+		for (operator in listOf("in", "!in", "..", "..<")) {
+			assertErrors("\$ 1 $operator 1", error(1, ErrorKind.INVALID_OPERANDS, operator, "int", "int"))
+			assertErrors("val x = 1\n\$ (x) $operator 1", error(2, ErrorKind.INVALID_OPERANDS, operator, "int", "int"))
 		}
-		assertErrors("\$ 1 + # 1", error(1, ErrorKind.UNSUPPORTED_SYNTAX, "#"))
+		assertErrors("\$ 1 + # 1", error(1, ErrorKind.INVALID_OPERAND, "#", "int"))
 	}
 
 	@Test
