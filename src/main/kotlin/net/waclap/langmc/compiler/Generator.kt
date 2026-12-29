@@ -454,6 +454,9 @@ private fun FrameImage.appendTry(statement: CheckedStatement.Try, output: Output
 		lines.mark(codeSize, statement.line)
 		output.stack.push(listOf(Type.NULL))
 		output.stack.holding(Type.NULL) { appendStore(statement.caught, output.stack) }
+		// 後で起きる別の例外が VM の値を変える前に、残しておく。
+		appendCall(RUNTIME_CLASS, ORIGIN)
+		output.stack.holding(Type.NULL) { appendStore(statement.origin, output.stack) }
 	}
 
 	output.activeBlocks += block
@@ -477,8 +480,7 @@ private fun FrameImage.appendTry(statement: CheckedStatement.Try, output: Output
 	} else {
 		output.activeBlocks.removeLast()
 		appendCatches(statement, output, ::appendCompletion)
-		appendLoad(statement.caught)
-		append(I.THROW)
+		appendRethrow(statement, output)
 	}
 
 	val entries = listOfNotNull(bodyRange, catchRange).map { range ->
@@ -509,8 +511,16 @@ private fun FrameImage.appendTry(statement: CheckedStatement.Try, output: Output
 	if (block is ActiveBlock.Finally) {
 		for (child in statement.finallyBody.orEmpty()) appendStatement(child, output)
 		lines.mark(codeSize, statement.line)
-		appendDispatch(block, statement.caught, output)
+		appendDispatch(block, statement, output)
 	}
+}
+
+/** [statement] が捕まえた例外を、最初に起きた位置を残して投げ直す。次へは進まない。 */
+private fun FrameImage.appendRethrow(statement: CheckedStatement.Try, output: Output) {
+	output.stack.push(listOf(Type.NULL, Type.NULL))
+	appendLoad(statement.caught)
+	appendLoad(statement.origin)
+	appendCall(RUNTIME_CLASS, RETHROW)
 }
 
 /** [Try.caught][CheckedStatement.Try.caught] の例外に型の合う、最初の `catch` を実行し、[appendCompletion] の出力で抜ける。どれにも合わなければ、次へ進む。 */
@@ -532,8 +542,8 @@ private fun FrameImage.appendCatches(statement: CheckedStatement.Try, output: Ou
 	output.lines.mark(codeSize, statement.line)
 }
 
-/** `finally` の終わりで、[block] を抜けた理由に合わせて、次の文へ進むか、続きのブロックを抜けるか、[caught] を投げ直す。 */
-private fun FrameImage.appendDispatch(block: ActiveBlock.Finally, caught: LocalVariable, output: Output) {
+/** `finally` の終わりで、[block] を抜けた理由に合わせて、次の文へ進むか、続きのブロックを抜けるか、[statement] が捕まえた例外を投げ直す。 */
+private fun FrameImage.appendDispatch(block: ActiveBlock.Finally, statement: CheckedStatement.Try, output: Output) {
 	val completed = createAnchor()
 	appendLoad(block.exit)
 	append(I.SETF, I.JEL)
@@ -549,9 +559,7 @@ private fun FrameImage.appendDispatch(block: ActiveBlock.Finally, caught: LocalV
 		appendExit(exit, output)
 		placeAnchor(next)
 	}
-	output.stack.push(listOf(Type.NULL))
-	appendLoad(caught)
-	append(I.THROW)
+	appendRethrow(statement, output)
 	placeAnchor(completed)
 }
 

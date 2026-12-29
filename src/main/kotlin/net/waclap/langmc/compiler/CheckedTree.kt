@@ -125,7 +125,7 @@ internal sealed interface CheckedStatement {
 	/**
 	 * [body] で起きた例外を、[catches] のうち、最初に型の合うもので捕まえる。[body] と [catches] をどのように抜けても、[finallyBody] を実行する。
 	 *
-	 * [caught] は捕まえた例外を、[exit] は抜けた理由を置く一時変数。[finallyBody] と [exit] は、`finally` が無ければ null。
+	 * [caught] は捕まえた例外を、[origin] はその例外が最初に起きた位置を、[exit] は抜けた理由を置く一時変数。[finallyBody] と [exit] は、`finally` が無ければ null。
 	 */
 	class Try(
 		override val line: Int,
@@ -133,6 +133,7 @@ internal sealed interface CheckedStatement {
 		val catches: List<CheckedCatch>,
 		val finallyBody: List<CheckedStatement>?,
 		val caught: LocalVariable,
+		val origin: LocalVariable,
 		val exit: LocalVariable?,
 	) : CheckedStatement
 

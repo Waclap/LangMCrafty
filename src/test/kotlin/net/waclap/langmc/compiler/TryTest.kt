@@ -357,10 +357,9 @@ class TryTest : ClassTestKit() {
 			"say outer x",
 			others = arrayOf(gameError, childError),
 		)
-		// 発生位置の復元に対応するまでは、try 文の行になる。
 		assertStops(
 			"say a\ntry:\n    throw new Exception(\"b\")\ncatch (e: ArithmeticException):\n    say c\nsay d",
-			ScriptError("Exception", "b", "lmc/p/Test.lmc", 2),
+			ScriptError("Exception", "b", "lmc/p/Test.lmc", 3),
 			"say a",
 		)
 	}
@@ -418,6 +417,150 @@ class TryTest : ClassTestKit() {
 			ScriptError("Exception", "a", "lmc/p/Test.lmc", 5),
 			"say b",
 		)
+	}
+
+	@Test
+	fun `外側へ伝わった例外では、try 文を何回通っても、最初に起きた行を発生位置にする`() {
+		// 合わない catch、finally、その両方がある try 文と、ほかのファイルの関数を通る。
+		val work = "a.Work" to """
+			package a
+			class:
+			    fun static divide(n: int) -> int:
+			        try:
+			            say divide
+			            return 1 / n
+			        catch (e: CommandException):
+			            say skipped
+			        return 0
+			    fun static start(n: int) -> int:
+			        try:
+			            return divide(n)
+			        catch (e: ClassCastException):
+			            say skipped
+			        finally:
+			            say run
+			        return 0
+		"""
+		assertStops(
+			"""
+				import a.Work
+				try:
+				    try:
+				        say §{Work.start(0)}
+				    finally:
+				        say inner
+				catch (e: NullPointerException):
+				    say skipped
+			""",
+			ScriptError("ArithmeticException", "division by zero", "lmc/p/a/Work.lmc", 6),
+			"say divide", "say run", "say inner",
+			others = arrayOf(work),
+		)
+	}
+
+	@Test
+	fun `投げ直す前に別の例外を捕まえても、最初に起きた行を発生位置にする`() {
+		assertStops(
+			"""
+				fun fail():
+				    try:
+				        throw new Exception("other")
+				    finally:
+				        say fail
+				try:
+				    § 1 / 0
+				finally:
+				    try:
+				        § fail()
+				    catch (e: Exception):
+				        say §{e.message}
+				    try:
+				        crash
+				    catch (e: Exception):
+				        say §{e.message}
+			""",
+			ScriptError("ArithmeticException", "division by zero", "lmc/p/Test.lmc", 7),
+			"say fail", "say other", "crash", "say crashed",
+		)
+		// ループの中で繰り返しても、前の回の位置は残らない。
+		assertStops(
+			"""
+				var i = 0
+				while true:
+				    § i++
+				    try:
+				        try:
+				            if i < 3:
+				                throw new CommandException("a")
+				            § 1 / 0
+				        finally:
+				            say §i
+				    catch (e: CommandException):
+				        say §{e.message}
+			""",
+			ScriptError("ArithmeticException", "division by zero", "lmc/p/Test.lmc", 8),
+			"say 1", "say a", "say 2", "say a", "say 3",
+		)
+	}
+
+	@Test
+	fun `catch と finally の中で起きた例外は、その行を発生位置にする`() {
+		assertStops(
+			"""
+				try:
+				    § 1 / 0
+				catch (e: ArithmeticException):
+				    say a
+				    throw new Exception("b")
+				finally:
+				    say c
+			""",
+			ScriptError("Exception", "b", "lmc/p/Test.lmc", 5),
+			"say a", "say c",
+		)
+		// スクリプトの `throw` で投げ直した行は、外側の try 文を通っても残る。
+		assertStops(
+			"""
+				try:
+				    try:
+				        § 1 / 0
+				    catch (e: Exception):
+				        throw e
+				finally:
+				    say a
+			""",
+			ScriptError("ArithmeticException", "division by zero", "lmc/p/Test.lmc", 5),
+			"say a",
+		)
+		assertStops(
+			"""
+				try:
+				    § 1 / 0
+				finally:
+				    say a
+				    throw new Exception("b")
+			""",
+			ScriptError("Exception", "b", "lmc/p/Test.lmc", 5),
+			"say a",
+		)
+	}
+
+	@Test
+	fun `コマンドで起きた例外と深すぎる呼び出しも、try 文を通った後に、最初に起きた行を発生位置にする`() {
+		assertStops(
+			"try:\n    say a\n    crash\nfinally:\n    say b",
+			ScriptError("ArithmeticException", "crashed", "lmc/p/Test.lmc", 3),
+			"say a", "crash", "say b",
+		)
+		assertStops(
+			"try:\n    § runOrThrow(\"fail\")\ncatch (e: ArithmeticException):\n    say a",
+			ScriptError("CommandException", COMMAND_FAILURES.getValue("fail"), "lmc/p/Test.lmc", 2),
+			"fail",
+		)
+		val kit = load("Test" to "fun f(n: int) -> int:\n    return f(n + 1) + 1\ntry:\n    § f(0)\nfinally:\n    say a")
+		val error = kit.runError()
+		assertEquals(listOf("StackOverflowException", "lmc/p/Test.lmc", 2), listOf(error.kind, error.path, error.line))
+		assertEquals(listOf("say a"), kit.commands)
 	}
 
 	@Test
@@ -729,10 +872,9 @@ class TryTest : ClassTestKit() {
 			""",
 			"say inner", "say outer", "say true", "say b", "say c",
 		)
-		// 発生位置の復元に対応するまでは、try 文の行になる。
 		assertStops(
 			"say a\ntry:\n    throw new Exception(\"b\")\nfinally:\n    say c\nsay d",
-			ScriptError("Exception", "b", "lmc/p/Test.lmc", 2),
+			ScriptError("Exception", "b", "lmc/p/Test.lmc", 3),
 			"say a", "say c",
 		)
 	}
@@ -1482,10 +1624,10 @@ class TryTest : ClassTestKit() {
 				holder("try:\n    § this.value = 1\n    if kind == 0:\n        return\nfinally:\n    pass\n    § this.value = 2\n    say a\n    § this.value = 3"),
 			),
 		)
-		// `finally` が必ず例外を投げれば、戻ることは無い。発生位置の復元に対応するまでは、外側の try 文の行になる。
+		// `finally` が必ず例外を投げれば、戻ることは無い。
 		assertStops(
 			"§ new a.Holder(0)",
-			ScriptError("Exception", "x", "lmc/p/a/Holder.lmc", 5),
+			ScriptError("Exception", "x", "lmc/p/a/Holder.lmc", 11),
 			others = arrayOf(holder(source("throw new Exception(\"x\")", "pass"))),
 		)
 	}

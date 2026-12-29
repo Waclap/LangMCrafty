@@ -5,11 +5,14 @@ package net.waclap.langmc.compiler
 
 import net.waclap.mcvm.interpreter.BuiltinExceptionKind
 import net.waclap.mcvm.interpreter.Mcvm
+import net.waclap.mcvm.interpreter.McvmRuntimeException
 import net.waclap.mcvm.interpreter.throwException
+import net.waclap.mcvm.memory.McvmObject
 import net.waclap.mcvm.memory.popDouble
 import net.waclap.mcvm.memory.popFloat
 import net.waclap.mcvm.memory.pushDouble
 import net.waclap.mcvm.memory.pushFloat
+import net.waclap.mcvm.model.McvmFunction
 import net.waclap.mcvm.model.McvmInstance
 import net.waclap.mcvm.model.McvmModel
 
@@ -37,6 +40,16 @@ internal const val MODIFIERS_FAILED = "modifiersFailed(^mcvm.lang.Exception;T;T;
  * 親クラスのコンストラクターが、子クラスで上書きしたメソッドを呼び出したときに起きる。
  */
 internal const val REQUIRE_ASSIGNED = "requireAssigned()"
+
+/**
+ * 最後に投げられた例外が最初に起きた位置を、Object スタックに積む関数。
+ *
+ * 次の例外が起きると値が変わるので、例外を捕まえた直後に呼び出す。
+ */
+internal const val ORIGIN = "origin()^$RUNTIME_CLASS"
+
+/** 捕まえた例外と、[ORIGIN] で残した位置を受け取り、その位置で起きた例外として投げ直す関数。 */
+internal const val RETHROW = "rethrow(^mcvm.lang.Exception;^$RUNTIME_CLASS)"
 
 /** VM の組み込みの例外のパッケージ。 */
 internal const val BUILTIN_PACKAGE = "mcvm.lang."
@@ -72,6 +85,11 @@ internal fun registerRuntime(vm: Mcvm, host: CompilerHost) {
 		}
 		createNativeFun(REQUIRE_ASSIGNED).setProcess {
 			if (it.peekObject() == null) it.throwException(BuiltinExceptionKind.NULL_POINTER, "field is read before a value is assigned")
+		}
+		createNativeFun(ORIGIN).setProcess { it.pushObject(Origin(vm)) }
+		createNativeFun(RETHROW).setProcess {
+			val origin = it.popObject() as Origin
+			throw Rethrow(vm, it.popObject(), origin)
 		}
 		createNativeFun("print(T)").setProcess { it.popString()?.let(host.print) }
 		createNativeFun("text(F)T").setProcess { it.pushString(toText(it.popFloat())) }
@@ -151,12 +169,28 @@ internal fun removeCausePackage(message: String): String =
 /** VM の `ClassInitializationException` のメッセージの、クラス名と、原因の例外のクラス名の間の部分。 */
 private const val INITIALIZATION_FAILED = " initialization failed: "
 
-/** 捕まえた例外を取り出し、コマンドの失敗ならメッセージを返す。ほかの例外は投げ直す。 */
+/** [vm] で最後に投げられた例外が、最初に起きた位置。不明なら [function] は null。 */
+private class Origin(vm: Mcvm) : McvmObject() {
+	val function: McvmFunction? = vm.originFunction
+	val pc: Int = vm.originPc
+}
+
+/** ネイティブ関数から投げると、VM が [exception] と [origin] に戻す例外。VM の外には出ないので、スタックトレースを作らない。 */
+private class Rethrow(vm: Mcvm, exception: McvmObject?, origin: Origin) :
+	McvmRuntimeException("rethrow", exception, null, null, origin.function, origin.pc, vm = vm) {
+	override fun fillInStackTrace(): Throwable = this
+}
+
+/**
+ * 捕まえた例外を取り出し、コマンドの失敗ならメッセージを返す。ほかの例外は、最初に起きた位置を残して投げ直す。
+ *
+ * 例外を捕まえてから、別の例外が起きる前に呼び出す。
+ */
 private fun McvmModel.popCommandFailure(vm: Mcvm): String? {
 	val exception = popObject() ?: return null
 	val isCommandFailure =
 		exception is McvmInstance && exception.mcvmClass isChildOf vm.builtins[BuiltinExceptionKind.COMMAND]
-	if (!isCommandFailure) throwException(exception)
+	if (!isCommandFailure) throw Rethrow(vm, exception, Origin(vm))
 	return vm.builtins.messageOf(exception).orEmpty()
 }
 

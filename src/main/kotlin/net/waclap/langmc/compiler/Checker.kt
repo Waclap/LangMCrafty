@@ -611,6 +611,7 @@ internal class Checker(
 		return CheckedStatement.Try(
 			statement.line, body, catches, checkedFinally,
 			caught = locals.add(Type.NULL, isReadOnly = false),
+			origin = locals.add(Type.NULL, isReadOnly = false),
 			exit = if (finallyBody == null) null else locals.add(Type.INT, isReadOnly = false),
 		)
 	}
