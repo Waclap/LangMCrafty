@@ -43,10 +43,12 @@ internal fun resolveParents(scopes: List<FileScope>): List<FileScope> {
 		scope.file.parent = null
 		scope.file.hasUnknownParent = true
 	}
+	for (scope in scopes) if (scope.file.isException) removeInterfaces(scope)
 	val scopeOf = scopes.associateBy { it.file }
 	val ordered = linkedSetOf<ClassSymbol>()
 	for (scope in scopes) ordered += scope.file.lineage.filter { it !in ordered }.toList().asReversed()
-	return ordered.map(scopeOf::getValue)
+	// 標準の例外にはファイルが無い。
+	return ordered.mapNotNull(scopeOf::get)
 }
 
 private fun resolveParent(scope: FileScope) {
@@ -73,6 +75,20 @@ private fun resolveParent(scope: FileScope) {
 			scope.file.parent = symbol
 		}
 	}
+}
+
+/** 例外クラスが実装しようとしたインターフェースを報告し、[resolveParent] で見つからなかったものと同じように扱う。 */
+private fun removeInterfaces(scope: FileScope) {
+	val file = scope.file
+	if (file.interfaces.isEmpty()) return
+	// 名前の間違いは、報告済み。
+	val names = scope.copy()
+	for (reference in scope.script.script.classDeclaration?.parents.orEmpty()) {
+		if (reference == null || names.resolveDefinition(reference.line, reference.name) !in file.interfaces) continue
+		scope.report(reference.line, ErrorKind.EXCEPTION_INTERFACE, file.name)
+	}
+	file.interfaces = emptyList()
+	file.hasUnknownParent = true
 }
 
 /** [files] のうち、親クラスをたどると自分自身に戻るもの。 */

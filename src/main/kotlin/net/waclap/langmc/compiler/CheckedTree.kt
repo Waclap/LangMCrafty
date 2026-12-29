@@ -115,8 +115,30 @@ internal sealed interface CheckedStatement {
 	/** [loop] を抜けるか、[loop] の条件の確認か次の対象に進む。[loop] は、この文を囲むループのどれか。 */
 	class Jump(override val line: Int, val kind: JumpKind, val loop: Loop) : CheckedStatement
 
-	/** 関数から戻る。[values] の型は、[Function.returnTypes] と同じ。 */
-	class Return(override val line: Int, val values: List<CheckedExpression>) : CheckedStatement
+	/** 関数から戻る。[values] の型は、[Function.returnTypes] と同じ。[saved] は、`finally` を実行する間、[values] を残す変数。`finally` を通らなければ null。 */
+	class Return(
+		override val line: Int,
+		val values: List<CheckedExpression>,
+		val saved: List<LocalVariable>? = null,
+	) : CheckedStatement
+
+	/**
+	 * [body] で起きた例外を、[catches] のうち、最初に型の合うもので捕まえる。[body] と [catches] をどのように抜けても、[finallyBody] を実行する。
+	 *
+	 * [caught] は捕まえた例外を、[origin] はその例外が最初に起きた位置を、[exit] は抜けた理由を置く一時変数。[finallyBody] と [exit] は、`finally` が無ければ null。
+	 */
+	class Try(
+		override val line: Int,
+		val body: List<CheckedStatement>,
+		val catches: List<CheckedCatch>,
+		val finallyBody: List<CheckedStatement>?,
+		val caught: LocalVariable,
+		val origin: LocalVariable,
+		val exit: LocalVariable?,
+	) : CheckedStatement
+
+	/** 例外 [value] を投げる。[value] は null にならない。 */
+	class Throw(override val line: Int, val value: CheckedExpression) : CheckedStatement
 }
 
 /**
@@ -128,6 +150,9 @@ internal class Loop(val labels: List<String>)
 
 /** `bool` の [condition] が true のときに実行するブロック。`else` では、[condition] が null。 */
 internal class CheckedBranch(val condition: CheckedExpression?, val body: List<CheckedStatement>)
+
+/** [variable] の型の例外を捕まえ、[variable] に入れて [body] を実行する `catch`。 */
+internal class CheckedCatch(val variable: LocalVariable, val body: List<CheckedStatement>)
 
 /**
  * `when` の、調べる値と `case`。[cases] を上から順に調べ、最初に合ったものだけを使う。

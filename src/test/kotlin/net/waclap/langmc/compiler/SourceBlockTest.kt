@@ -644,6 +644,196 @@ class SourceBlockTest {
 		}
 	}
 
+	@Test
+	fun `ブロックの中の例外を外側で捕まえると、残りの対象を飛ばし、try 文に入ったときの文脈で続ける`() = assertEvents(
+		"""
+		fun fail():
+		    as("@a"):
+		        at("@s"):
+		            say deep
+		            throw new Exception()
+		at("@s"):
+		    try:
+		        as("@a"):
+		            at("@s"):
+		                say a
+		                crash
+		            say never
+		    catch (e: ArithmeticException):
+		        say caught
+		    say b
+		    try:
+		        § fail()
+		    catch (e: Exception):
+		        say caught
+		say c
+		""",
+		"server/here/alice/here" to "say a",
+		"server/here/alice/here" to "crash",
+		"server/here" to "say caught",
+		"server/here" to "say b",
+		"server/here/alice/here" to "say deep",
+		"server/here" to "say caught",
+		"server" to "say c",
+	)
+
+	@Test
+	fun `ブロックの中で例外を捕まえると、今の対象の文脈で続け、残りの対象も実行する`() = assertEvents(
+		"""
+		as("@a"):
+		    try:
+		        at("@s"):
+		            say a
+		            throw new Exception()
+		    catch (e: Exception):
+		        say caught
+		    say b
+		say c
+		""",
+		"server/alice/here" to "say a", "server/alice" to "say caught", "server/alice" to "say b",
+		"server/bob/here" to "say a", "server/bob" to "say caught", "server/bob" to "say b",
+		"server" to "say c",
+	)
+
+	@Test
+	fun `ブロックと try を break、continue、return で抜けると、抜けた先の文脈に戻る`() {
+		assertEvents(
+			"""
+			as("@a"):
+			    try:
+			        say a
+			        continue
+			    catch (e: Exception):
+			        say never
+			as("@a"):
+			    try:
+			        throw new Exception()
+			    catch (e: Exception):
+			        say b
+			        break
+			say c
+			""",
+			"server/alice" to "say a", "server/bob" to "say a", "server/alice" to "say b", "server" to "say c",
+		)
+		assertEvents(
+			"""
+			var i = 0
+			while@outer i < 2:
+			    § i++
+			    try:
+			        as("@a"):
+			            try:
+			                at("@s"):
+			                    say §i
+			                    if i == 1:
+			                        continue@outer
+			                    break@outer
+			            catch (e: Exception):
+			                say never
+			    catch (e: Exception):
+			        say never
+			say a
+			""",
+			"server/alice/here" to "say 1", "server/alice/here" to "say 2", "server" to "say a",
+		)
+		assertEvents(
+			"""
+			fun find() -> string, int:
+			    as("@a"):
+			        try:
+			            at("@s"):
+			                try:
+			                    say a
+			                    return "x", 1
+			                catch (e: Exception):
+			                    say never
+			        catch (e: Exception):
+			            say never
+			    return "y", 2
+			try:
+			    val text, number = find()
+			    say §text §number
+			    crash
+			catch (e: Exception):
+			    say caught
+			""",
+			"server/alice/here" to "say a", "server" to "say x 1", "server" to "crash", "server" to "say caught",
+		)
+	}
+
+	@Test
+	fun `ブロックを抜けて finally を実行するときは、try 文に入ったときの文脈になる`() {
+		for (jump in listOf("return 1", "break@outer", "throw new Exception()", "crash")) {
+			val commands = if (jump == "crash") arrayOf("server/here/alice/here" to "crash") else emptyArray()
+			assertEvents(
+				"""
+				fun f() -> int:
+				    while@outer true:
+				        at("@s"):
+				            try:
+				                as("@a"):
+				                    try:
+				                        at("@s"):
+				                            say a
+				                            $jump
+				                    finally:
+				                        say inner
+				                    say never
+				            catch (e: Exception):
+				                say caught
+				                return 1
+				            finally:
+				                as("@a"):
+				                    say outer
+				                    break
+				                say end
+				    return 1
+				say §{f()}
+				""",
+				"server/here/alice/here" to "say a",
+				*commands,
+				"server/here/alice" to "say inner",
+				*(if ("@outer" in jump || "return" in jump) emptyArray() else arrayOf("server/here" to "say caught")),
+				"server/here/alice" to "say outer",
+				"server/here" to "say end",
+				"server" to "say 1",
+			)
+		}
+		// `continue` では、`finally` の後で次の対象へ進む。
+		assertEvents(
+			"""
+			as("@a"):
+			    try:
+			        at("@s"):
+			            say a
+			            throw new Exception()
+			    catch (e: Exception):
+			        continue
+			    finally:
+			        say b
+			    say never
+			say c
+			""",
+			"server/alice/here" to "say a", "server/alice" to "say b",
+			"server/bob/here" to "say a", "server/bob" to "say b",
+			"server" to "say c",
+		)
+	}
+
+	@Test
+	fun `try の中で修飾の適用に失敗しても、例外にならずに次へ進む`() = assertEvents(
+		"""
+		try:
+		    in("none"):
+		        say never
+		    say a
+		catch (e: Exception):
+		    say never
+		say b
+		""",
+		"server" to "say a", "server" to "say b",
+	)
+
 	/** [source] を実行し、文脈とコマンドか表示の組が [expected] の順に並び、警告が無く、元の文脈に戻ることを確かめる。[modifiers] があれば、展開した修飾とその順序も調べる。 */
 	private fun assertEvents(source: String, vararg expected: Pair<String, String>, modifiers: List<String>? = null) {
 		val kit = createKit()

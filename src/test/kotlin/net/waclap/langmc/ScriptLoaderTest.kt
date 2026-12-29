@@ -183,12 +183,14 @@ class ScriptLoaderTest {
 	@Test
 	fun `標準クラスと同じ名前のスクリプトをエラーにし、ほかのプロジェクトは標準クラスを使える`() {
 		val loaded = load(
-			project("a", "lmc.lang.Object" to "package lmc.lang\nsay ok"),
-			project("b", "B" to "val x: Object = new Object()", settings = """{"load": ["B"]}"""),
+			project("a", "lmc.lang.Exception" to "package lmc.lang\nsay ok", "lmc.lang.Object" to "package lmc.lang\nsay ok"),
+			project("b", "B" to "val x: Object = new Object()\nval e: Exception = new Exception()", settings = """{"load": ["B"]}"""),
 		)
 
 		assertEquals(
-			listOf(LoadError("lmc/a/lmc/lang/Object.lmc", null, "langmc.file.reserved_script", listOf("lmc.lang.Object"))),
+			listOf("Exception", "Object").map {
+				LoadError("lmc/a/lmc/lang/$it.lmc", null, "langmc.file.reserved_script", listOf("lmc.lang.$it"))
+			},
 			loaded.errors,
 		)
 		assertEquals(listOf("B"), loaded.load.map { it.name })

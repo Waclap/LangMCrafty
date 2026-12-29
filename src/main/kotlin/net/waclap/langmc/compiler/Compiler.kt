@@ -3,6 +3,7 @@
 
 package net.waclap.langmc.compiler
 
+import net.waclap.mcvm.interpreter.BuiltinExceptionKind
 import net.waclap.mcvm.interpreter.Mcvm
 import net.waclap.mcvm.interpreter.McvmRuntimeException
 import net.waclap.mcvm.model.McvmFunction
@@ -83,6 +84,9 @@ enum class ErrorKind {
 	BLOCK_ON_SAME_LINE,
 	EMPTY_BLOCK,
 	ELSE_WITHOUT_IF,
+	TRY_WITHOUT_CATCH,
+	CATCH_WITHOUT_TRY,
+	CATCH_AFTER_FINALLY,
 	MISSING_CASE,
 	INVALID_WHEN_LINE,
 	CASE_AFTER_ELSE,
@@ -99,6 +103,7 @@ enum class ErrorKind {
 	JUMP_OUTSIDE_LOOP,
 	SPACED_LABEL,
 	UNKNOWN_LABEL,
+	JUMP_OUT_OF_FINALLY,
 	DUPLICATE_LABEL,
 	UNSUPPORTED_LINE,
 	UNSUPPORTED_SYNTAX,
@@ -153,6 +158,10 @@ enum class ErrorKind {
 	MULTIPLE_PARENTS,
 	INVALID_PARENT,
 	CIRCULAR_INHERITANCE,
+	EXCEPTION_INTERFACE,
+	EXCEPTION_AS_TEXT,
+	INVALID_CATCH_TYPE,
+	UNREACHABLE_CATCH,
 	INHERITED_NAME,
 	MISSING_SUPER_CALL,
 	MISPLACED_SUPER_CALL,
@@ -231,7 +240,8 @@ class CompileResult(val errors: Map<SourceProject, List<CompileError>>, val libr
 /**
  * 実行時の例外。位置が分からないときは、[path] と [line] が null になる。
  *
- * @property kind 例外のクラス名。VM の組み込みの例外では、`mcvm.lang.` を除く。
+ * @property kind パッケージを除いた、例外のクラス名。
+ * @property message 例外のメッセージ。空なら null。
  */
 data class ScriptError(val kind: String, val message: String?, val path: String?, val line: Int?)
 
@@ -252,7 +262,7 @@ class Compiler internal constructor(
 
 	/** [className] が、標準クラスか VM のクラスの名前で、スクリプト名には使えないか。[compile] より前に使う。 */
 	fun isReserved(className: String): Boolean =
-		vm.findClass(className) != null || library.sources.any { it.className == className }
+		vm.findClass(className) != null || isStandardException(className) || library.sources.any { it.className == className }
 
 	/** [source] を構文木にする。VM は変更しない。 */
 	fun parse(source: SourceFile): ParsedScript {
@@ -271,7 +281,7 @@ class Compiler internal constructor(
 	 */
 	fun compile(projects: List<SourceProject>): CompileResult {
 		val libraryProject = SourceProject("langmc/library", isShared = true, library.sources.map(::parse))
-		val table = ClassTable(listOf(libraryProject) + projects)
+		val table = ClassTable(listOf(libraryProject) + projects, createStandardExceptions(libraryProject))
 		val scopes = table.files.map { (script, file) -> FileScope(table, script, file) }
 		// ほかのファイルの `main` も呼び出せるように、すべてのファイルの宣言を調べてから、中身を調べる。
 		val parentsFirst = resolveParents(scopes)
@@ -294,7 +304,7 @@ class Compiler internal constructor(
 		val running = parentsFirst.map { files.getValue(it.file) }.filter { it.project !in causes }
 		val classes = running.map { file ->
 			val symbol = file.symbol
-			vm.createClass(symbol.name, symbol.parent?.let { vm.findClass(it.name) }, symbol.staticFields.size, symbol.storedFields.size)
+			vm.createClass(symbol.vmName, symbol.parent?.let { vm.findClass(it.vmName) }, symbol.staticFields.size, symbol.storedFields.size)
 		}
 		for ((file, scriptClass) in running.zip(classes)) {
 			val scope = scopeOf.getValue(file.symbol)
@@ -370,7 +380,7 @@ class Compiler internal constructor(
 		for (file in files) for (use in file.uses) users.getOrPut(use.symbol, ::mutableListOf) += file.symbol
 		// ほかのファイルの間違いのために調べられなかった式は、出力できない。使っているクラスが使うクラスの間違いも影響する。
 		val broken = files.filter { it.errors.isNotEmpty() }.map { it.symbol }.toMutableSet()
-		broken += users.keys.filter { it.main == null }
+		broken += users.keys.filter { it.main == null && !it.isBuiltIn }
 		val queue = ArrayDeque(broken)
 		while (queue.isNotEmpty()) {
 			for (user in users[queue.removeFirst()].orEmpty()) if (broken.add(user)) queue += user
@@ -408,20 +418,14 @@ class Compiler internal constructor(
 	fun describe(exception: McvmRuntimeException): ScriptError {
 		val lines = lineTables[exception.originFunction]
 		// クラス名が無いのは、呼び出す関数の指定が正しくないときなど、例外のオブジェクトが無い場合だけ。
-		val kind = exception.exceptionClassName?.removePrefix(BUILTIN_PACKAGE) ?: "McvmRuntimeException"
+		val className = exception.exceptionClassName ?: "McvmRuntimeException"
 		val message = if (exception.exception == null) exception.message else exception.exceptionMessage
+		val isInitializationFailure = className == BuiltinExceptionKind.CLASS_INIT.className
 		return ScriptError(
-			kind,
-			// 原因の例外のクラス名が、メッセージに含まれる。原因も初期化の失敗なら、さらにその原因が続く。
-			if (kind == "ClassInitializationException") message?.replace("$INITIALIZATION_FAILED$BUILTIN_PACKAGE", INITIALIZATION_FAILED) else message,
+			className.substringAfterLast('.'),
+			(if (isInitializationFailure) message?.let(::removeCausePackage) else message)?.ifEmpty { null },
 			lines?.path,
 			lines?.lineAt(exception.originPc),
 		)
 	}
 }
-
-/** VM の組み込みの例外のパッケージ。 */
-private const val BUILTIN_PACKAGE = "mcvm.lang."
-
-/** VM の `ClassInitializationException` のメッセージの、クラス名と、原因の例外のクラス名の間の部分。 */
-private const val INITIALIZATION_FAILED = " initialization failed: "

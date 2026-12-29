@@ -3,8 +3,8 @@
 
 package net.waclap.langmc.compiler
 
-/** [projects] のすべてのクラス。 */
-internal class ClassTable(projects: List<SourceProject>) {
+/** [projects] のすべてのクラスと、ファイルの無い [standardExceptions]。 */
+internal class ClassTable(projects: List<SourceProject>, standardExceptions: List<ClassSymbol>) {
 	/** 検査するファイルと、そのクラス。渡された順に並ぶ。 */
 	val files: Map<ParsedScript, ClassSymbol> = projects.flatMap { project ->
 		project.scripts.map { it to createSymbol(it, project) }
@@ -19,7 +19,7 @@ internal class ClassTable(projects: List<SourceProject>) {
 		val unknownClasses = projects
 			.sortedWith(compareBy({ !it.isShared }, { it.path }))
 			.flatMap { project -> project.unknownScripts.map { createUnknownSymbol(it, project) } }
-		classes = (unknownClasses.asReversed() + files.values).associateBy { it.name }
+		classes = (unknownClasses.asReversed() + files.values + standardExceptions).associateBy { it.name }
 		packages = classes.values.map { it.packageName }.toSet()
 	}
 
@@ -49,6 +49,9 @@ internal class ClassTable(projects: List<SourceProject>) {
 	/** [OBJECT_CLASS] のクラス。 */
 	val objectClass: ClassSymbol?
 		get() = classes[OBJECT_CLASS]
+
+	/** すべての例外の親になるクラス。 */
+	val exceptionClass: ClassSymbol = standardExceptions.single { it.parent == null }
 
 	/** パッケージから書いた [name] のクラス。無ければ null。 */
 	operator fun get(name: String): ClassSymbol? = classes[name]
@@ -176,6 +179,10 @@ internal class FileScope(private val table: ClassTable, val script: ParsedScript
 	/** すべてのクラスの親になるクラス。標準クラスに無ければ null。 */
 	val objectClass: ClassSymbol?
 		get() = table.objectClass
+
+	/** すべての例外の親になるクラス。 */
+	val exceptionClass: ClassSymbol
+		get() = table.exceptionClass
 
 	/** [line] の行で定義されたクラスの、書かれていない親として [objectClass] を使う。このファイルが [objectClass] なら null を返す。 */
 	fun useObjectClass(line: Int): ClassSymbol? = objectClass?.takeIf { it != file }?.let { use(line, it) }

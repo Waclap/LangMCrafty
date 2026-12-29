@@ -35,7 +35,7 @@ sealed class Type(val signature: String, val sourceName: String) {
 	data class Reference internal constructor(
 		internal val symbol: ClassSymbol,
 		override val isNullable: Boolean = false,
-	) : Type("^${symbol.name}", if (isNullable) "${symbol.name}?" else symbol.name)
+	) : Type("^${symbol.vmName}", if (isNullable) "${symbol.name}?" else symbol.name)
 
 	/** null を入れられる型か。 */
 	open val isNullable: Boolean

@@ -23,6 +23,8 @@ private operator fun BitSet.minus(index: Int): BitSet = copy().apply { clear(ind
 
 private operator fun BitSet.plus(other: BitSet): BitSet = copy().apply { or(other) }
 
+private infix fun BitSet.intersect(other: BitSet): BitSet = copy().apply { and(other) }
+
 private fun BitSet.copy() = clone() as BitSet
 
 /** 2 つの道筋が合流した後の状態。到達しない道筋は null で表し、結果に影響しない。 */
@@ -71,8 +73,17 @@ internal class AssignmentChecker(
 	/** 一番内側の `while` か execute 的構文の外で宣言された変数と、フィールド。ブロックの中で代入すると、2 回以上実行される可能性がある。 */
 	private var outerVariables = BitSet()
 
-	/** `while` か execute 的構文を `break` で抜けるときの状態。 */
-	private val breakStates = mutableMapOf<Loop, Assignments?>()
+	/** `while` か execute 的構文を `break` で抜けるときの状態。`finally` のある `try` 文の中では、その `finally` へ進むときの状態を別に集める。 */
+	private var breakStates = mutableMapOf<Loop, Assignments?>()
+
+	/** 囲んでいる `try` 文に、`return` で戻る前に実行する `finally` があるか。 */
+	private var returnsThroughFinally = false
+
+	/** `return` で、一番内側の `finally` へ進むときの状態。 */
+	private var returnState: Assignments? = null
+
+	/** 一番内側の `try` 文でここまでに代入した変数とフィールド。その後で到達しなくなった道筋での代入も含む。 */
+	private var assignedInTry = BitSet()
 
 	private val names = mutableMapOf<LocalVariable, String>()
 
@@ -137,10 +148,80 @@ internal class AssignmentChecker(
 			}
 			is CheckedStatement.Return -> {
 				for (value in statement.values) checkExpression(value)
-				checkMissingFields()
+				leaveFunction()
+			}
+			is CheckedStatement.Try -> {
+				val finallyBody = statement.finallyBody
+				if (finallyBody == null) checkCatches(statement) else checkFinally(statement, finallyBody)
+			}
+			is CheckedStatement.Throw -> {
+				checkExpression(statement.value)
 				state = null
 			}
 		}
+	}
+
+	/** `return` の値を計算した後の状態で、関数から戻る。 */
+	private fun leaveFunction() {
+		if (returnsThroughFinally) returnState = returnState or state else checkMissingFields()
+		state = null
+	}
+
+	/** [statement] の `try` と `catch` を調べる。 */
+	private fun checkCatches(statement: CheckedStatement.Try) {
+		val start = state
+		val outerAssigned = assignedInTry
+		assignedInTry = BitSet()
+		checkBlock(statement.body)
+		var end = state
+		// `try` の途中のどこからでも、`catch` へ進むことがある。
+		val caught = start?.let { Assignments(it.unassigned, it.assigned + assignedInTry) }
+		assignedInTry = outerAssigned + assignedInTry
+		for (clause in statement.catches) {
+			state = caught
+			checkBlock(clause.body)
+			end = end or state
+		}
+		state = end
+	}
+
+	/** [statement] の `try` と `catch` の後に、`finally` の [body] を調べ、抜けた先ごとの状態に反映する。 */
+	private fun checkFinally(statement: CheckedStatement.Try, body: List<CheckedStatement>) {
+		val start = state
+		val outerBreakStates = breakStates
+		val outerReturnsThroughFinally = returnsThroughFinally
+		val outerReturnState = returnState
+		val outerAssigned = assignedInTry
+		breakStates = mutableMapOf()
+		returnsThroughFinally = true
+		returnState = null
+		assignedInTry = BitSet()
+		checkCatches(statement)
+		val end = state
+		val innerBreakStates = breakStates
+		val innerReturnState = returnState
+		val assignedInContent = assignedInTry
+		breakStates = outerBreakStates
+		returnsThroughFinally = outerReturnsThroughFinally
+		returnState = outerReturnState
+
+		// `try` と `catch` の途中のどこからでも、`finally` へ進むことがある。
+		state = start?.let { Assignments(it.unassigned, it.assigned + assignedInContent) }
+		assignedInTry = BitSet()
+		checkBlock(body)
+		val finallyEnd = state
+		val assignedInFinally = assignedInTry
+		assignedInTry = outerAssigned + assignedInContent + assignedInFinally
+
+		// `finally` の終わりに到達しなければ、抜けた先へも進まない。
+		fun afterFinally(exit: Assignments?): Assignments? {
+			if (exit == null || finallyEnd == null) return null
+			return Assignments(exit.unassigned intersect finallyEnd.unassigned, exit.assigned + assignedInFinally)
+		}
+		for ((loop, exit) in innerBreakStates) breakStates[loop] = breakStates[loop] or afterFinally(exit)
+		state = afterFinally(innerReturnState)
+		leaveFunction()
+		state = afterFinally(end)
 	}
 
 	private fun checkWhile(statement: CheckedStatement.While) {
@@ -338,6 +419,7 @@ internal class AssignmentChecker(
 			reportError(line, ErrorKind.READ_ONLY_VARIABLE, name())
 		}
 		state = Assignments(current.unassigned - index, current.assigned + index)
+		assignedInTry += index
 	}
 
 	private companion object {

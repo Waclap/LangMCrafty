@@ -63,8 +63,17 @@ internal class Checker(
 	/** 今の場所の状態。 */
 	private var flow = Flow()
 
-	/** `while` を `break` で抜けるときの状態。 */
-	private val breakFlows = mutableMapOf<Loop, Flow>()
+	/** `while` を `break` で抜けるときの状態。`finally` のある `try` 文の中では、その `finally` へ進むときの状態を別に集める。 */
+	private var breakFlows = mutableMapOf<Loop, Flow>()
+
+	/** 今の行が `finally` の中なら、一番内側の `finally` を囲む [loops] の数。`break` と `continue` で、そのループへは抜けられない。 */
+	private var loopCountOutsideFinally: Int? = null
+
+	/** 今の行から `return` で戻る前に、`finally` を実行するか。 */
+	private var returnsThroughFinally = false
+
+	/** `finally` を通って戻るときに、戻り値を残す変数。関数ごとに 1 組だけ作る。 */
+	private var savedResults: List<LocalVariable>? = null
 
 	/** 最初の要素は、トップレベルのコードを持つ `main`。 */
 	fun check(): List<CheckedFunction> {
@@ -74,7 +83,7 @@ internal class Checker(
 		val statements = script.statements.mapNotNull { checkStatement(it) }
 		AssignmentChecker(::report).checkBlock(statements)
 		// 最後まで進んだときは、値の無い `return` と同じ値を返す。
-		val main = CheckedFunction(1, function, parameters, statements + returnDefault(1), locals)
+		val main = CheckedFunction(1, function, parameters, statements + CheckedStatement.Return(1, listOf(defaultResult(1))), locals)
 
 		// トップレベルの定数は、宣言の位置によらず、すべての関数で使える。
 		topLevelVariables = variables
@@ -217,6 +226,7 @@ internal class Checker(
 		if (isInClass) constants.keys.removeIf { name -> scope.file.findMembers(name).any(::isInherited) }
 		self = if (kind == FunctionKind.STATIC) null else locals.add(Type.Reference(scope.file), isReadOnly = true)
 		accessorField = null
+		savedResults = null
 	}
 
 	/** [member] が、このファイルのクラスのメンバーか、継承して使えるメンバーか。 */
@@ -391,15 +401,19 @@ internal class Checker(
 	}
 
 	/** [statements] を調べ、その中で宣言された変数と定数を、使えない状態に戻す。 */
-	private fun checkBlock(statements: List<Statement>): List<CheckedStatement> {
+	private fun checkBlock(statements: List<Statement>): List<CheckedStatement> =
+		inNewScope { statements.mapNotNull { checkStatement(it) } }
+
+	/** [check] の中で宣言された変数と定数を、終わった後に、使えない状態に戻す。 */
+	private inline fun <T> inNewScope(check: () -> T): T {
 		val outerVariables = variables
 		val outerConstants = constants
 		variables = outerVariables.toMutableMap()
 		constants = outerConstants.toMutableMap()
-		val checked = statements.mapNotNull { checkStatement(it) }
-		variables = outerVariables
-		constants = outerConstants
-		return checked
+		return check().also {
+			variables = outerVariables
+			constants = outerConstants
+		}
 	}
 
 	private fun checkStatement(statement: Statement): CheckedStatement? = when (statement) {
@@ -432,7 +446,21 @@ internal class Checker(
 		is Statement.While -> checkWhile(statement)
 		is Statement.SourceBlock -> checkSourceBlock(statement)
 		is Statement.Jump -> checkJump(statement)
-		is Statement.Return -> checkReturn(statement).also { flow = flow.unreachable }
+		is Statement.Return -> {
+			val values = checkReturnValues(statement)
+			flow = flow.unreachable
+			if (loopCountOutsideFinally != null) {
+				reportLeavingFinally(statement.line, "return", values)
+			} else {
+				CheckedStatement.Return(statement.line, values, if (returnsThroughFinally) saveResults() else null)
+			}
+		}
+		is Statement.Try -> checkTry(statement)
+		is Statement.Throw -> {
+			val value = checkValue(statement.value, Type.Reference(scope.exceptionClass))
+			flow = flow.unreachable
+			CheckedStatement.Throw(statement.line, value)
+		}
 		is Statement.Pass -> null
 		is Statement.InvalidDeclare -> {
 			for (name in statement.names) addUnknownVariable(name)
@@ -506,8 +534,13 @@ internal class Checker(
 
 	private fun checkJump(statement: Statement.Jump): CheckedStatement {
 		val label = statement.label
-		val loop = loops.lastOrNull { label == null || label in it.labels }
-		if (loop != null && statement.kind == JumpKind.BREAK) breakFlows[loop] = breakFlows[loop]?.let { it or flow } ?: flow
+		val index = loops.indexOfLast { label == null || label in it.labels }
+		val loop = loops.getOrNull(index)
+		if (loop != null && index < (loopCountOutsideFinally ?: 0)) {
+			flow = flow.unreachable
+			return reportLeavingFinally(statement.line, statement.kind.keyword)
+		}
+		if (loop != null && statement.kind == JumpKind.BREAK) addBreak(loop, flow)
 		flow = flow.unreachable
 		when {
 			loop != null -> return CheckedStatement.Jump(statement.line, statement.kind, loop)
@@ -517,22 +550,122 @@ internal class Checker(
 		return unreadable(statement.line)
 	}
 
-	private fun checkReturn(statement: Statement.Return): CheckedStatement {
+	/** [state] の場所から、[loop] を `break` で抜けることを記録する。 */
+	private fun addBreak(loop: Loop, state: Flow) {
+		breakFlows[loop] = breakFlows[loop]?.let { it or state } ?: state
+	}
+
+	/**
+	 * `finally` の外へ抜ける [keyword] の行を報告する。[values] は、抜ける前に計算する値。
+	 *
+	 * 余計なエラーを出さないように、行き先には進まず、後の行にも進まないものとして扱う。
+	 */
+	private fun reportLeavingFinally(line: Int, keyword: String, values: List<CheckedExpression> = emptyList()): CheckedStatement {
+		report(line, ErrorKind.JUMP_OUT_OF_FINALLY, keyword)
+		return CheckedStatement.Throw(line, CheckedExpression.Invalid(line, values))
+	}
+
+	/** [savedResults] を、まだ無ければ作って返す。 */
+	private fun saveResults(): List<LocalVariable> {
+		val types = function?.returnTypes ?: listOf(Type.INT)
+		return savedResults ?: types.map { locals.add(it, isReadOnly = false) }.also { savedResults = it }
+	}
+
+	private fun checkTry(statement: Statement.Try): CheckedStatement {
+		val finallyBody = statement.finallyBody
+		val outerReturnsThroughFinally = returnsThroughFinally
+		val outerBreakFlows = breakFlows
+		if (finallyBody != null) {
+			returnsThroughFinally = true
+			breakFlows = mutableMapOf()
+		}
+		// `finally` へは、`try` と `catch` の途中のどこからでも進むことがある。
+		val finallyStart = flow - findAssigned {
+			addAll(statement.body)
+			for (clause in statement.catches) addAll(clause.body)
+		}
+		// `try` の途中のどこからでも、`catch` へ進むことがある。
+		val start = flow - findAssigned { addAll(statement.body) }
+		val body = checkBlock(statement.body)
+		var end = flow
+		val caughtTypes = mutableListOf<Type.Reference>()
+		val catches = statement.catches.map { clause ->
+			flow = start
+			checkCatch(clause, caughtTypes).also { end = end or flow }
+		}
+		returnsThroughFinally = outerReturnsThroughFinally
+		val innerBreakFlows = breakFlows
+		breakFlows = outerBreakFlows
+		val checkedFinally = finallyBody?.let {
+			flow = finallyStart
+			val checked = checkFinally(it)
+			val assigned = AssignedNames().apply { addAll(it) }.names.mapNotNull { name -> variables[name] }.toSet()
+			// `finally` の終わりに到達しなければ、抜けた先へも進まない。
+			val isEndReached = flow.isReachable
+			fun afterFinally(state: Flow) = (state - assigned).let { after -> if (isEndReached) after else after.unreachable }
+			for ((loop, state) in innerBreakFlows) addBreak(loop, afterFinally(state))
+			end = afterFinally(end)
+			checked
+		}
+		flow = end
+		return CheckedStatement.Try(
+			statement.line, body, catches, checkedFinally,
+			caught = locals.add(Type.NULL, isReadOnly = false),
+			origin = locals.add(Type.NULL, isReadOnly = false),
+			exit = if (finallyBody == null) null else locals.add(Type.INT, isReadOnly = false),
+		)
+	}
+
+	private fun checkFinally(body: List<Statement>): List<CheckedStatement> {
+		val outerLoopCount = loopCountOutsideFinally
+		loopCountOutsideFinally = loops.size
+		return checkBlock(body).also { loopCountOutsideFinally = outerLoopCount }
+	}
+
+	/** [clause] を調べ、その型を [caughtTypes] に加える。[caughtTypes] は、同じ `try` 文の前の `catch` の型。 */
+	private fun checkCatch(clause: CatchClause, caughtTypes: MutableList<Type.Reference>): CheckedCatch {
+		val line = clause.line
+		val type = scope.resolveType(clause.type)
+		val caughtType = (type as? Type.Reference)?.takeIf { !it.isNullable && it.symbol.isException }
+		if (caughtType != null) {
+			val previous = caughtTypes.find { caughtType.symbol isChildOf it.symbol }
+			if (previous != null) report(line, ErrorKind.UNREACHABLE_CATCH, caughtType.sourceName, previous.sourceName)
+			caughtTypes += caughtType
+		} else if (type != Type.UNKNOWN) {
+			report(line, ErrorKind.INVALID_CATCH_TYPE, type.sourceName)
+		}
+
+		val variable = locals.add(caughtType ?: Type.UNKNOWN, isReadOnly = true)
+		val outerParameters = parameters
+		// 引数と同じように、代入できない。
+		parameters = parameters + variable
+		val body = inNewScope {
+			for (name in clause.names) {
+				val isDuplicate = name in variables || name in constants
+				// 行に間違いがあれば、変数の名前とは限らない。
+				if (isDuplicate && clause.type != null) report(line, ErrorKind.DUPLICATE_VARIABLE, name)
+				if (isDuplicate || clause.type == null) addUnknownVariable(name) else variables[name] = variable
+			}
+			checkBlock(clause.body)
+		}
+		parameters = outerParameters
+		return CheckedCatch(variable, body)
+	}
+
+	private fun checkReturnValues(statement: Statement.Return): List<CheckedExpression> {
 		val line = statement.line
 		val expressions = statement.values
 		val function = function
 		if (function == null) {
-			val value = expressions.firstOrNull() ?: return returnDefault(line)
-			if (expressions.size == 1) return CheckedStatement.Return(line, listOf(checkValue(value, Type.INT)))
+			val value = expressions.firstOrNull() ?: return listOf(defaultResult(line))
+			if (expressions.size == 1) return listOf(checkValue(value, Type.INT))
 			report(line, ErrorKind.TOO_MANY_SCRIPT_RESULTS, "${expressions.size}")
-			return CheckedStatement.Return(line, expressions.map { checkValue(it, Type.UNKNOWN) })
+			return expressions.map { checkValue(it, Type.UNKNOWN) }
 		}
 
 		val types = function.returnTypes
-		if (Type.UNKNOWN in types) return CheckedStatement.Return(line, expressions.map { checkValue(it, Type.UNKNOWN) })
-		if (expressions.size == types.size) {
-			return CheckedStatement.Return(line, expressions.zip(types) { value, type -> checkValue(value, type) })
-		}
+		if (Type.UNKNOWN in types) return expressions.map { checkValue(it, Type.UNKNOWN) }
+		if (expressions.size == types.size) return expressions.zip(types) { value, type -> checkValue(value, type) }
 
 		// どの戻り値のつもりか分からないので、型は調べない。
 		val values = expressions.map { checkExpression(it, Type.UNKNOWN) }
@@ -544,12 +677,11 @@ internal class Checker(
 			// `when` に読み取れない値があれば、複数の値を選ぼうとしたのかもしれない。
 			report(line, ErrorKind.WRONG_RETURN_COUNT, function.sourceName, "${types.size}", "${values.size}")
 		}
-		return CheckedStatement.Return(line, values)
+		return values
 	}
 
-	/** 値の無い、トップレベルの `return`。 */
-	private fun returnDefault(line: Int) =
-		CheckedStatement.Return(line, listOf(CheckedExpression.Constant(line, Type.INT, DEFAULT_RESULT)))
+	/** トップレベルの `return` で、省略した値。 */
+	private fun defaultResult(line: Int) = CheckedExpression.Constant(line, Type.INT, DEFAULT_RESULT)
 
 	private fun checkCommand(statement: Statement.Command): CheckedStatement {
 		val line = statement.line
@@ -1040,12 +1172,16 @@ internal class Checker(
 				convertToText(part)
 			}
 		}
+		if (texts.any { it.type == Type.UNKNOWN }) return CheckedExpression.Invalid(template.line, texts)
 		return CheckedExpression.Template(template.line, texts)
 	}
 
-	/** null を入れられない型の [value] を、文字列にする式。 */
-	private fun convertToText(value: CheckedExpression): CheckedExpression =
-		if (value.type.isObject) callObjectFunction(value.line, TO_STRING, value) else CheckedExpression.ToText(value.line, value)
+	/** null を入れられない型の [value] を、文字列にする式。例外なら報告する。 */
+	private fun convertToText(value: CheckedExpression): CheckedExpression = when {
+		value.type.isException -> invalid(value.line, ErrorKind.EXCEPTION_AS_TEXT, value.type.sourceName, parts = listOf(value))
+		value.type.isObject -> callObjectFunction(value.line, TO_STRING, value)
+		else -> CheckedExpression.ToText(value.line, value)
+	}
 
 	/** null ではない [receiver] に対する、[OBJECT_CLASS] の関数 [name] の呼び出し。 */
 	private fun callObjectFunction(line: Int, name: String, receiver: CheckedExpression, vararg arguments: CheckedExpression): CheckedExpression {
@@ -1201,11 +1337,22 @@ internal class Checker(
 	/** 等しいときに true になる [result] を、[operator] の結果にする。 */
 	private fun negateIfNeeded(operator: BinaryOperator, result: CheckedExpression): CheckedExpression {
 		val isNegated = operator == BinaryOperator.NOT_EQUAL || operator == BinaryOperator.NOT_SAME
-		return if (isNegated) calculate(result.line, UnaryOperator.NOT, result) else result
+		return if (isNegated && result.type != Type.UNKNOWN) calculate(result.line, UnaryOperator.NOT, result) else result
 	}
 
-	/** オブジェクトの [left] と [right] を、`==` の規則で比べる式。どちらかが null なら、[EQUALS] を呼び出さない。 */
-	private fun compareObjects(line: Int, left: CheckedExpression, right: CheckedExpression): CheckedExpression {
+	/**
+	 * オブジェクトの [left] と [right] を、`==` の規則で比べる式。どちらかが null なら、[EQUALS] を呼び出さない。
+	 *
+	 * [EQUALS] の無い例外なら、ソースに書かれた [operator] の間違いとして報告する。
+	 */
+	private fun compareObjects(line: Int, operator: BinaryOperator, left: CheckedExpression, right: CheckedExpression): CheckedExpression {
+		if (left.type.isException || right.type.isException) {
+			return invalid(
+				line, ErrorKind.INVALID_OPERANDS,
+				operator.symbol, left.type.sourceName, right.type.sourceName,
+				parts = listOf(left, right),
+			)
+		}
 		if (!left.type.isNullable && !right.type.isNullable) return callObjectFunction(line, EQUALS, left, right)
 
 		val first = locals.add(left.type, isReadOnly = true)
@@ -1231,7 +1378,7 @@ internal class Checker(
 
 		if (operator.isEquality && operands.all { it.type.isObject }) {
 			val isReference = operator == BinaryOperator.SAME || operator == BinaryOperator.NOT_SAME
-			return negateIfNeeded(operator, if (isReference) CheckedExpression.IsSame(line, left, right) else compareObjects(line, left, right))
+			return negateIfNeeded(operator, if (isReference) CheckedExpression.IsSame(line, left, right) else compareObjects(line, operator, left, right))
 		}
 
 		// シフトでは、右側は `int` のままで、結果は左側の型になる。
@@ -1386,7 +1533,7 @@ internal class Checker(
 
 				if (subjectType.isObject && operand.type.isObject) {
 					if (operand is CheckedExpression.Null) return@map operand
-					val condition = compareObjects(value.line, CheckedExpression.Variable(value.line, variable), operand)
+					val condition = compareObjects(value.line, BinaryOperator.EQUAL, CheckedExpression.Variable(value.line, variable), operand)
 					return@map if (condition.type == Type.UNKNOWN) condition else CheckedExpression.CaseCondition(value.line, condition)
 				}
 				val type = comparedType commonWith operand.type
@@ -1433,6 +1580,9 @@ internal class Checker(
 			to is Type.Reference && to.symbol.kind == ClassKind.INTERFACE ->
 				invalid(cast.line, ErrorKind.INVALID_TYPE_CHECK, to.sourceName, parts = listOf(value))
 			from == to || from.isCastable && to.isCastable || from.isObject && from widensTo to -> value.convertTo(to)
+			// 例外は `Object` ではないので、必ず失敗する。
+			from.isException && to is Type.Reference && to.symbol == scope.objectClass ->
+				invalid(cast.line, ErrorKind.INVALID_CAST, from.sourceName, to.sourceName, parts = listOf(value))
 			from.isObject && to is Type.Reference && (to.isNullable || !from.isNullable) -> CheckedExpression.Cast(cast.line, to, value)
 			else -> invalid(cast.line, ErrorKind.INVALID_CAST, from.sourceName, to.sourceName, parts = listOf(value))
 		}
@@ -1701,7 +1851,7 @@ internal class Checker(
 
 	/** [symbol] を通して呼び出せる、`main` か `static` の関数 [name]。無ければ、報告済みの場合を除いて報告し、null を返す。 */
 	private fun findClassFunction(line: Int, symbol: ClassSymbol, name: String): Function? {
-		if (name == "main") return symbol.main
+		if (name == "main" && !symbol.isBuiltIn) return symbol.main
 		val owner = symbol.findFunctionOwner(name)
 		val function = owner?.functions?.get(name)?.takeUnless { isUncertain(symbol, owner, it.access) }
 		if (function?.kind == FunctionKind.STATIC) return function.takeIf { canCallStatic(line, symbol, it) }
@@ -1955,6 +2105,10 @@ private fun BinaryOperator.accepts(type: Type): Boolean = when (this) {
 	-> type.isNumber || type == Type.CHAR
 	BinaryOperator.LOGICAL_AND, BinaryOperator.LOGICAL_OR -> type == Type.BOOL
 }
+
+/** 例外クラスの型か。 */
+private val Type.isException: Boolean
+	get() = this is Type.Reference && symbol.isException
 
 /** 互いにキャストできる型か。 */
 private val Type.isCastable: Boolean

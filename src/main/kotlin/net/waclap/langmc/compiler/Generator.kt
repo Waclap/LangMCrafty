@@ -77,7 +77,7 @@ private fun McvmClass.appendFunction(function: CheckedFunction, output: Output):
 		appendStoreAll(function.parameters, function.parameters.map { it.type }, output.stack)
 		for (statement in function.statements) appendStatement(statement, output)
 		append(I.RET)
-		for (handler in output.failureHandlers) appendFailureHandler(handler, output.lines)
+		appendFailureHandlers(output.failureHandlers, output.lines)
 	}
 }
 
@@ -93,11 +93,11 @@ private fun McvmClass.appendBridge(bridge: BridgeFunction): FrameImage =
 private class Output(source: SourceFile) {
 	val lines = LineTable(source.path)
 
-	/** 関数の末尾に出力する、コマンドと修飾の失敗の処理。 */
+	/** まだ出力していない、コマンドと修飾の失敗の処理。囲んでいる `try` の中身の後か、関数の末尾に出力する。 */
 	val failureHandlers = mutableListOf<FailureHandler>()
 
-	/** 出力中の文を囲む `while` と execute 的構文。内側のものほど後に並ぶ。 */
-	val activeLoops = mutableListOf<ActiveLoop>()
+	/** 出力中の文を囲むブロックのうち、途中で抜けるときに処理の要るもの。内側のものほど後に並ぶ。 */
+	val activeBlocks = mutableListOf<ActiveBlock>()
 
 	val stack = StackUsage()
 }
@@ -152,26 +152,101 @@ private val Type.stackType: StackType
 		else -> StackType.INT
 	}
 
-/**
- * 中身を出力している [loop]。
- *
- * [start] は、条件の確認を始めるか、次の対象へ進む位置のアンカー、[end] は、[loop] の次の位置のアンカー。
- */
-private class ActiveLoop(val loop: Loop, val start: Int, val end: Int, val isSourceBlock: Boolean)
+/** 中身を出力しているブロック。 */
+private sealed class ActiveBlock {
+	/**
+	 * `while` か execute 的構文の [loop]。
+	 *
+	 * [start] は、条件の確認を始めるか、次の対象へ進む位置のアンカー、[end] は、[loop] の次の位置のアンカー。
+	 */
+	class Repeated(val loop: Loop, val start: Int, val end: Int, val isSourceBlock: Boolean) : ActiveBlock()
+
+	/** `finally` の無い `try` の中身。`catch` の中身は含まない。 */
+	class Try : ActiveBlock() {
+		/** 行き先ごとの、`tryend` を実行してから残りのブロックを抜けるコードのアンカー。 */
+		val exits = mutableMapOf<Exit, Int>()
+	}
+
+	/** `finally` のある `try` 文の、`try` と `catch` の中身。[exit] は、抜けた理由の番号を入れる変数、[leave] は、`finally` を始める位置のアンカー。 */
+	class Finally(val exit: LocalVariable, val leave: Int) : ActiveBlock() {
+		private val numbers = mutableMapOf<Exit, Int>()
+
+		/** `finally` の後で続きを抜ける行き先と、その番号。 */
+		val exits: Map<Exit, Int>
+			get() = numbers
+
+		/** [exit] の番号。最初に使うときに割り当てる。 */
+		fun numberOf(exit: Exit): Int = numbers.getOrPut(exit) { EXIT_THROWN + 1 + numbers.size }
+	}
+}
+
+/** 囲んでいるブロックを途中で抜けて進む行き先。 */
+private sealed interface Exit {
+	/** 関数から戻る。[saved] は、[CheckedStatement.Return.saved] と同じ。 */
+	data class Return(val saved: List<LocalVariable>?) : Exit
+
+	data class Jump(val kind: JumpKind, val loop: Loop) : Exit
+}
+
+/** [ActiveBlock.Finally.exit] の値。`try` か `catch` が最後まで実行された。 */
+private const val EXIT_COMPLETED = 0
+
+/** [ActiveBlock.Finally.exit] の値。捕まえていない例外がある。 */
+private const val EXIT_THROWN = 1
 
 /** [body] を出力した後、[loop] の始まりに戻る。 */
-private fun FrameImage.appendLoopBody(loop: ActiveLoop, body: List<CheckedStatement>, output: Output) {
-	output.activeLoops += loop
+private fun FrameImage.appendLoopBody(loop: ActiveBlock.Repeated, body: List<CheckedStatement>, output: Output) {
+	output.activeBlocks += loop
 	for (child in body) appendStatement(child, output)
-	output.activeLoops.removeLast()
+	output.activeBlocks.removeLast()
 	append(I.JMP)
 	appendIndex(loop.start)
 	placeAnchor(loop.end)
 }
 
-/** [loops] の execute 的構文を途中で抜け、元の文脈に戻す。 */
-private fun FrameImage.appendSourcePops(loops: List<ActiveLoop>) {
-	repeat(loops.count { it.isSourceBlock }) { append(I.SRC_POP) }
+/** 囲んでいるブロックを内側から順に抜け、[exit] の行き先へ進む。 */
+private fun FrameImage.appendExit(exit: Exit, output: Output) {
+	for (block in output.activeBlocks.asReversed()) {
+		when (block) {
+			is ActiveBlock.Try -> {
+				// `finally` を通らずに戻るなら、`try` の記録は VM が捨てる。
+				if (exit is Exit.Return && exit.saved == null) continue
+				// 範囲の番号は、中身を出力した後に決まる。残りのブロックは、[appendTry] が出力するコードで抜ける。
+				append(I.JMP)
+				appendIndex(block.exits.getOrPut(exit) { createAnchor() })
+				return
+			}
+			is ActiveBlock.Finally -> {
+				// 残りのブロックは、`finally` の後で抜ける。
+				appendLeave(block, block.numberOf(exit), output)
+				return
+			}
+			is ActiveBlock.Repeated -> {
+				val kind = (exit as? Exit.Jump)?.takeIf { it.loop == block.loop }?.kind
+				// `continue` では、対象の `src_next` が続きの対象へ進むので、対象は抜けない。
+				if (block.isSourceBlock && kind != JumpKind.CONTINUE) append(I.SRC_POP)
+				if (kind != null) {
+					append(I.JMP)
+					appendIndex(if (kind == JumpKind.BREAK) block.end else block.start)
+					return
+				}
+			}
+		}
+	}
+	check(exit is Exit.Return) { "The target of $exit is not active" }
+	val saved = exit.saved.orEmpty()
+	output.stack.push(saved.map { it.type })
+	saved.forEach(::appendLoad)
+	append(I.RET)
+}
+
+/** 抜けた理由の番号 [number] を残し、[block] の `finally` へ進む。 */
+private fun FrameImage.appendLeave(block: ActiveBlock.Finally, number: Int, output: Output) {
+	output.stack.push(listOf(Type.INT))
+	appendInt(number)
+	appendStore(block.exit, output.stack)
+	append(I.JMP)
+	appendIndex(block.leave)
 }
 
 /**
@@ -187,6 +262,12 @@ private class FailureHandler(
 	val hasResult: Boolean,
 	val sourceBlock: CheckedStatement.SourceBlock?,
 )
+
+/** [handlers] の処理を出力し、[handlers] から取り除く。 */
+private fun FrameImage.appendFailureHandlers(handlers: MutableList<FailureHandler>, lines: LineTable) {
+	for (handler in handlers) appendFailureHandler(handler, lines)
+	handlers.clear()
+}
 
 private fun FrameImage.appendFailureHandler(handler: FailureHandler, lines: LineTable) {
 	placeAnchor(handler.start)
@@ -282,7 +363,7 @@ private fun FrameImage.appendStatement(statement: CheckedStatement, output: Outp
 			for (child in content) appendStatement(child, output)
 		}
 		is CheckedStatement.While -> {
-			val loop = ActiveLoop(statement.loop, start = createAnchor(), end = createAnchor(), isSourceBlock = false)
+			val loop = ActiveBlock.Repeated(statement.loop, start = createAnchor(), end = createAnchor(), isSourceBlock = false)
 			placeAnchor(loop.start)
 			appendExpression(statement.condition, output)
 			append(I.SETF, I.JEL)
@@ -291,7 +372,7 @@ private fun FrameImage.appendStatement(statement: CheckedStatement, output: Outp
 		}
 		is CheckedStatement.SourceBlock -> {
 			val modifiers = statement.modifiers
-			val loop = ActiveLoop(statement.loop, start = createAnchor(), end = createAnchor(), isSourceBlock = true)
+			val loop = ActiveBlock.Repeated(statement.loop, start = createAnchor(), end = createAnchor(), isSourceBlock = true)
 			if (modifiers !is CheckedExpression.Constant) {
 				appendExpression(modifiers, output)
 				appendStore(statement.text, output.stack)
@@ -312,21 +393,174 @@ private fun FrameImage.appendStatement(statement: CheckedStatement, output: Outp
 			appendIndex(loop.end)
 			appendLoopBody(loop, statement.body, output)
 		}
-		is CheckedStatement.Jump -> {
-			val isBreak = statement.kind == JumpKind.BREAK
-			val inner = output.activeLoops.takeLastWhile { it.loop != statement.loop }
-			val target = output.activeLoops[output.activeLoops.lastIndex - inner.size]
-			// `continue` では、対象の `src_next` が続きの対象へ進むので、対象は抜けない。
-			appendSourcePops(if (isBreak) inner + target else inner)
-			append(I.JMP)
-			appendIndex(if (isBreak) target.end else target.start)
-		}
+		is CheckedStatement.Jump -> appendExit(Exit.Jump(statement.kind, statement.loop), output)
 		is CheckedStatement.Return -> {
 			appendOperands(statement.values, output)
-			appendSourcePops(output.activeLoops)
-			append(I.RET)
+			val saved = statement.saved
+			if (saved != null) appendStoreAll(saved, saved.map { it.type }, output.stack)
+			appendExit(Exit.Return(saved), output)
+		}
+		is CheckedStatement.Try -> appendTry(statement, output)
+		is CheckedStatement.Throw -> {
+			appendExpression(statement.value, output)
+			append(I.THROW)
 		}
 	}
+}
+
+/** 例外の範囲の、始まりと終わりのアンカーと、範囲に入る `try` 命令を置くアンカー。 */
+private class TryRange(val enter: Int, val start: Int, val end: Int)
+
+/**
+ * [TryRange.enter] へ進むコードの後に、[appendContent] が出力するコードを、中のコマンドの失敗の処理も含めて、1 つの例外の範囲として置く。
+ *
+ * [appendContent] の終わりには到達しない。
+ *
+ * 失敗の処理が投げ直した例外も捕まえるように、処理を範囲の中に置く。
+ */
+private inline fun FrameImage.appendRange(output: Output, appendContent: () -> Unit): TryRange {
+	val range = TryRange(enter = createAnchor(), start = createAnchor(), end = createAnchor())
+	append(I.JMP)
+	appendIndex(range.enter)
+	val handlers = output.failureHandlers
+	val outerHandlerCount = handlers.size
+	placeAnchor(range.start)
+	appendContent()
+	appendFailureHandlers(handlers.subList(outerHandlerCount, handlers.size), output.lines)
+	placeAnchor(range.end)
+	return range
+}
+
+/**
+ * `try` 文を出力する。
+ *
+ * VM は、例外の起きた位置を含む範囲のうち、最初に登録したものを使う。内側の範囲を先に登録するため、
+ * この範囲の番号が要る `try` 命令は、中身より後に置く。型の合わない例外も捕まえるので、投げ直す。
+ *
+ * `finally` は 1 か所だけに出力し、抜けた理由を変数に残して、終わりで行き先を選ぶ。抜ける場所ごとに出力すると、
+ * `finally` の中の `try` の入れ子で、コードの量が指数的に増える。
+ */
+private fun FrameImage.appendTry(statement: CheckedStatement.Try, output: Output) {
+	val lines = output.lines
+	val leave = createAnchor()
+	val block = statement.exit?.let { ActiveBlock.Finally(it, leave) } ?: ActiveBlock.Try()
+	fun appendCompletion() {
+		if (block is ActiveBlock.Finally) return appendLeave(block, EXIT_COMPLETED, output)
+		append(I.JMP)
+		appendIndex(leave)
+	}
+	// 範囲の終わりが、捕まえた後の処理の始まりになる。捕まえた例外は、すでに Object スタックに積まれている。
+	fun appendCaught() {
+		lines.mark(codeSize, statement.line)
+		output.stack.push(listOf(Type.NULL))
+		output.stack.holding(Type.NULL) { appendStore(statement.caught, output.stack) }
+		// 後で起きる別の例外が VM の値を変える前に、残しておく。
+		appendCall(RUNTIME_CLASS, ORIGIN)
+		output.stack.holding(Type.NULL) { appendStore(statement.origin, output.stack) }
+	}
+
+	output.activeBlocks += block
+	val bodyRange = appendRange(output) {
+		for (child in statement.body) appendStatement(child, output)
+		appendCompletion()
+	}
+	appendCaught()
+	var catchRange: TryRange? = null
+	if (block is ActiveBlock.Finally) {
+		if (statement.catches.isNotEmpty()) {
+			// `catch` の中の例外でも `finally` を実行するために、もう 1 つの範囲で囲む。
+			catchRange = appendRange(output) {
+				appendCatches(statement, output, ::appendCompletion)
+				appendLeave(block, EXIT_THROWN, output)
+			}
+			appendCaught()
+		}
+		appendLeave(block, EXIT_THROWN, output)
+		output.activeBlocks.removeLast()
+	} else {
+		output.activeBlocks.removeLast()
+		appendCatches(statement, output, ::appendCompletion)
+		appendRethrow(statement, output)
+	}
+
+	val entries = listOfNotNull(bodyRange, catchRange).map { range ->
+		val entry = addExceptionHandler(range.start, range.end, range.end)
+		placeAnchor(range.enter)
+		append(I.TRY)
+		appendIndex(entry)
+		append(I.JMP)
+		appendIndex(range.start)
+		entry
+	}
+	fun appendTryEnd() {
+		for (entry in entries) {
+			append(I.TRYEND)
+			appendIndex(entry)
+		}
+	}
+	if (block is ActiveBlock.Try) {
+		for ((exit, anchor) in block.exits) {
+			placeAnchor(anchor)
+			appendTryEnd()
+			appendExit(exit, output)
+		}
+	}
+	placeAnchor(leave)
+	// 例外を捕まえた後など、記録が無ければ何もしない。
+	appendTryEnd()
+	if (block is ActiveBlock.Finally) {
+		for (child in statement.finallyBody.orEmpty()) appendStatement(child, output)
+		lines.mark(codeSize, statement.line)
+		appendDispatch(block, statement, output)
+	}
+}
+
+/** [statement] が捕まえた例外を、最初に起きた位置を残して投げ直す。次へは進まない。 */
+private fun FrameImage.appendRethrow(statement: CheckedStatement.Try, output: Output) {
+	output.stack.push(listOf(Type.NULL, Type.NULL))
+	appendLoad(statement.caught)
+	appendLoad(statement.origin)
+	appendCall(RUNTIME_CLASS, RETHROW)
+}
+
+/** [Try.caught][CheckedStatement.Try.caught] の例外に型の合う、最初の `catch` を実行し、[appendCompletion] の出力で抜ける。どれにも合わなければ、次へ進む。 */
+private fun FrameImage.appendCatches(statement: CheckedStatement.Try, output: Output, appendCompletion: () -> Unit) {
+	for (clause in statement.catches) {
+		val variable = clause.variable
+		val type = variable.type as? Type.Reference ?: error("Line ${statement.line} has a compile error")
+		val next = createAnchor()
+		appendLoad(statement.caught)
+		appendForClass(I.ISINST, type)
+		append(I.SETF, I.JEL)
+		appendIndex(next)
+		appendLoad(statement.caught)
+		appendStore(variable, output.stack)
+		for (child in clause.body) appendStatement(child, output)
+		appendCompletion()
+		placeAnchor(next)
+	}
+	output.lines.mark(codeSize, statement.line)
+}
+
+/** `finally` の終わりで、[block] を抜けた理由に合わせて、次の文へ進むか、続きのブロックを抜けるか、[statement] が捕まえた例外を投げ直す。 */
+private fun FrameImage.appendDispatch(block: ActiveBlock.Finally, statement: CheckedStatement.Try, output: Output) {
+	val completed = createAnchor()
+	appendLoad(block.exit)
+	append(I.SETF, I.JEL)
+	appendIndex(completed)
+	output.stack.push(listOf(Type.INT, Type.INT))
+	for ((exit, number) in block.exits) {
+		val next = createAnchor()
+		appendLoad(block.exit)
+		appendInt(number)
+		appendComparison(BinaryOperator.EQUAL, Type.INT)
+		append(I.SETF, I.JEL)
+		appendIndex(next)
+		appendExit(exit, output)
+		placeAnchor(next)
+	}
+	appendRethrow(statement, output)
+	placeAnchor(completed)
 }
 
 /** [selection] の調べる値を計算し、最初に合った `case` の中身だけを、[appendContent] の出力で実行する。 */
@@ -512,7 +746,7 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 				append(I.METHOD)
 				appendIndex(addSignaturePool(function.signature))
 			} else {
-				appendCall(function.owner.name, function.signature)
+				appendCall(function.owner.vmName, function.signature)
 			}
 		}
 		is CheckedExpression.Field -> {
@@ -866,13 +1100,13 @@ private fun FrameImage.appendDrop(type: Type) {
 /** [type] のクラスを対象にする [instruction] を出力する。 */
 private fun FrameImage.appendForClass(instruction: Int, type: Type.Reference) {
 	append(instruction)
-	appendIndex(addClassPool("^${type.symbol.name}"))
+	appendIndex(addClassPool("^${type.symbol.vmName}"))
 }
 
 /** [field] に保存されている値を対象にする [instruction] を出力する。`static` 変数では、宣言したクラスも指定する。 */
 private fun FrameImage.appendForField(field: FieldSymbol, instruction: Int) {
 	append(instruction)
-	if (field.isStatic) appendIndex(addClassPool("^${field.owner.name}"))
+	if (field.isStatic) appendIndex(addClassPool("^${field.owner.vmName}"))
 	appendIndex(field.index ?: error("${field.name} is not stored"))
 }
 

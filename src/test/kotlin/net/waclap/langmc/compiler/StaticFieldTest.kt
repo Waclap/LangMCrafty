@@ -484,6 +484,31 @@ class StaticFieldTest : ClassTestKit() {
 	}
 
 	@Test
+	fun `初期化の失敗を、元の例外の型ではなく ClassInitializationException として捕まえる`() = assertRuns(
+		"User" to """
+			fun read(count: int):
+			    try:
+			        try:
+			            say §{A.x}
+			        catch (e: ArithmeticException):
+			            say wrong
+			    catch (e: ClassInitializationException):
+			        say §count §{e.message}
+			§ read(1)
+			§ read(2)
+			say §{B.x}
+		""",
+		"A" to "class:\n    val static x: int = fail(0)\n    fun static fail(divisor: int) -> int:\n        return 1 / divisor",
+		// 初期値の計算の中で捕まえれば、初期化は失敗しない。
+		"B" to "class:\n    val static x: int = get()\n    fun static get() -> int:\n        try:\n            return A.x\n        catch (e: Exception):\n            return 5",
+		expected = listOf(
+			"say 1 A initialization failed: ArithmeticException: division by zero",
+			"say 2 A initialization failed: ArithmeticException: division by zero",
+			"say 5",
+		),
+	)
+
+	@Test
 	fun `初期化の失敗のメッセージのうち、元の例外のメッセージは変えない`() {
 		val message = "command failed: fail: nothing changed"
 		val kit = load("User" to "§ A.x", "A" to "class:\n    val static x: int = runOrThrow(\"fail\")")

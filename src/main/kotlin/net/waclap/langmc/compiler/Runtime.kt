@@ -5,11 +5,14 @@ package net.waclap.langmc.compiler
 
 import net.waclap.mcvm.interpreter.BuiltinExceptionKind
 import net.waclap.mcvm.interpreter.Mcvm
+import net.waclap.mcvm.interpreter.McvmRuntimeException
 import net.waclap.mcvm.interpreter.throwException
+import net.waclap.mcvm.memory.McvmObject
 import net.waclap.mcvm.memory.popDouble
 import net.waclap.mcvm.memory.popFloat
 import net.waclap.mcvm.memory.pushDouble
 import net.waclap.mcvm.memory.pushFloat
+import net.waclap.mcvm.model.McvmFunction
 import net.waclap.mcvm.model.McvmInstance
 import net.waclap.mcvm.model.McvmModel
 
@@ -38,8 +41,32 @@ internal const val MODIFIERS_FAILED = "modifiersFailed(^mcvm.lang.Exception;T;T;
  */
 internal const val REQUIRE_ASSIGNED = "requireAssigned()"
 
-/** VM の命令に無い処理を、[RUNTIME_CLASS] の関数として [vm] に登録する。 */
+/**
+ * 最後に投げられた例外が最初に起きた位置を、Object スタックに積む関数。
+ *
+ * 次の例外が起きると値が変わるので、例外を捕まえた直後に呼び出す。
+ */
+internal const val ORIGIN = "origin()^$RUNTIME_CLASS"
+
+/** 捕まえた例外と、[ORIGIN] で残した位置を受け取り、その位置で起きた例外として投げ直す関数。 */
+internal const val RETHROW = "rethrow(^mcvm.lang.Exception;^$RUNTIME_CLASS)"
+
+/** VM の組み込みの例外のパッケージ。 */
+internal const val BUILTIN_PACKAGE = "mcvm.lang."
+
+/** VM の命令に無い処理を [RUNTIME_CLASS] の関数として、標準の例外の処理を VM の例外クラスの関数として、[vm] に登録する。 */
 internal fun registerRuntime(vm: Mcvm, host: CompilerHost) {
+	vm.builtins.base.apply {
+		createNativeFun("get::message()T").setProcess {
+			val exception = it.popObject()
+			val message = exception?.let(vm.builtins::messageOf).orEmpty()
+			val isInitializationFailure =
+				exception is McvmInstance && exception.mcvmClass isChildOf vm.builtins[BuiltinExceptionKind.CLASS_INIT]
+			it.pushString(if (isInitializationFailure) removeCausePackage(message) else message)
+		}
+		// `new` でメッセージを省略したときのデフォルト値。
+		createNativeFun("constructor:message()T").setProcess { it.pushString("") }
+	}
 	vm.createClass(RUNTIME_CLASS).apply {
 		createNativeFun(COMMAND_FAILED).setProcess {
 			val line = it.popInt()
@@ -58,6 +85,11 @@ internal fun registerRuntime(vm: Mcvm, host: CompilerHost) {
 		}
 		createNativeFun(REQUIRE_ASSIGNED).setProcess {
 			if (it.peekObject() == null) it.throwException(BuiltinExceptionKind.NULL_POINTER, "field is read before a value is assigned")
+		}
+		createNativeFun(ORIGIN).setProcess { it.pushObject(Origin(vm)) }
+		createNativeFun(RETHROW).setProcess {
+			val origin = it.popObject() as Origin
+			throw Rethrow(vm, it.popObject(), origin)
 		}
 		createNativeFun("print(T)").setProcess { it.popString()?.let(host.print) }
 		createNativeFun("text(F)T").setProcess { it.pushString(toText(it.popFloat())) }
@@ -126,12 +158,39 @@ internal fun registerRuntime(vm: Mcvm, host: CompilerHost) {
 	}
 }
 
-/** 捕まえた例外を取り出し、コマンドの失敗ならメッセージを返す。ほかの例外は投げ直す。 */
+/**
+ * `ClassInitializationException` の [message] に含まれる、原因の例外のクラス名から、[BUILTIN_PACKAGE] を取り除く。
+ *
+ * 原因も初期化の失敗なら、さらにその原因が続く。
+ */
+internal fun removeCausePackage(message: String): String =
+	message.replace("$INITIALIZATION_FAILED$BUILTIN_PACKAGE", INITIALIZATION_FAILED)
+
+/** VM の `ClassInitializationException` のメッセージの、クラス名と、原因の例外のクラス名の間の部分。 */
+private const val INITIALIZATION_FAILED = " initialization failed: "
+
+/** [vm] で最後に投げられた例外が、最初に起きた位置。不明なら [function] は null。 */
+private class Origin(vm: Mcvm) : McvmObject() {
+	val function: McvmFunction? = vm.originFunction
+	val pc: Int = vm.originPc
+}
+
+/** ネイティブ関数から投げると、VM が [exception] と [origin] に戻す例外。VM の外には出ないので、スタックトレースを作らない。 */
+private class Rethrow(vm: Mcvm, exception: McvmObject?, origin: Origin) :
+	McvmRuntimeException("rethrow", exception, null, null, origin.function, origin.pc, vm = vm) {
+	override fun fillInStackTrace(): Throwable = this
+}
+
+/**
+ * 捕まえた例外を取り出し、コマンドの失敗ならメッセージを返す。ほかの例外は、最初に起きた位置を残して投げ直す。
+ *
+ * 例外を捕まえてから、別の例外が起きる前に呼び出す。
+ */
 private fun McvmModel.popCommandFailure(vm: Mcvm): String? {
 	val exception = popObject() ?: return null
 	val isCommandFailure =
 		exception is McvmInstance && exception.mcvmClass isChildOf vm.builtins[BuiltinExceptionKind.COMMAND]
-	if (!isCommandFailure) throwException(exception)
+	if (!isCommandFailure) throw Rethrow(vm, exception, Origin(vm))
 	return vm.builtins.messageOf(exception).orEmpty()
 }
 

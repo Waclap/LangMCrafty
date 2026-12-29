@@ -409,12 +409,12 @@ class LiteralTest {
 	fun `対応していない行にある複数行の文字列も、終わりまで読み飛ばす`() {
 		assertEquals(
 			listOf(
-				error(1, ErrorKind.UNSUPPORTED_LINE, "throw"),
+				error(1, ErrorKind.UNSUPPORTED_LINE, "command"),
 				error(4, ErrorKind.UNSUPPORTED_LINE, "struct"),
 				error(8, ErrorKind.UNSUPPORTED_LINE, "for"),
 			),
 			compileErrors(
-				"throw f($QUOTES\nfor\n$QUOTES)\nstruct A:\n    throw f($QUOTES\nfor\n$QUOTES)\nfor 0..<10: (i)",
+				"command f($QUOTES\nfor\n$QUOTES)\nstruct A:\n    command f($QUOTES\nfor\n$QUOTES)\nfor 0..<10: (i)",
 			),
 		)
 	}
