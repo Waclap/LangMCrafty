@@ -3,8 +3,8 @@
 
 package net.waclap.langmc.compiler
 
-/** [projects] のすべてのクラス。 */
-internal class ClassTable(projects: List<SourceProject>) {
+/** [projects] のすべてのクラスと、ファイルの無い [standardExceptions]。 */
+internal class ClassTable(projects: List<SourceProject>, standardExceptions: List<ClassSymbol>) {
 	/** 検査するファイルと、そのクラス。渡された順に並ぶ。 */
 	val files: Map<ParsedScript, ClassSymbol> = projects.flatMap { project ->
 		project.scripts.map { it to createSymbol(it, project) }
@@ -19,7 +19,7 @@ internal class ClassTable(projects: List<SourceProject>) {
 		val unknownClasses = projects
 			.sortedWith(compareBy({ !it.isShared }, { it.path }))
 			.flatMap { project -> project.unknownScripts.map { createUnknownSymbol(it, project) } }
-		classes = (unknownClasses.asReversed() + files.values).associateBy { it.name }
+		classes = (unknownClasses.asReversed() + files.values + standardExceptions).associateBy { it.name }
 		packages = classes.values.map { it.packageName }.toSet()
 	}
 

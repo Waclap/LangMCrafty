@@ -7,7 +7,7 @@ package net.waclap.langmc.compiler
 internal enum class ClassKind { CLASS, INTERFACE, NONE }
 
 /**
- * 1 つのファイルが表すクラス。
+ * 1 つのファイルが表すクラスか、ファイルの無い標準の例外。
  *
  * @property name パッケージから書いた名前。
  * @property access `private` なら、同じパッケージの中だけで使える。
@@ -15,6 +15,7 @@ internal enum class ClassKind { CLASS, INTERFACE, NONE }
  * @property isAbstract 抽象クラスかインターフェースで、`new` で作れないか。
  * @property isUnreadable 構文エラーがあるか、内容が分からず、このファイルに書かれているメンバーがすべて分かるとは限らないか。
  * @property hasUnknownAccess クラスの修飾子が分からず、[access] が正しいとは限らないか。
+ * @property vmName VM でのクラス名。標準の例外でだけ、[name] と違う。
  */
 internal class ClassSymbol(
 	val name: String,
@@ -25,7 +26,12 @@ internal class ClassSymbol(
 	val isAbstract: Boolean,
 	val isUnreadable: Boolean,
 	val hasUnknownAccess: Boolean,
+	val vmName: String = name,
 ) {
+	/** VM に組み込まれていて、ファイルの無い標準の例外か。 */
+	val isBuiltIn: Boolean
+		get() = vmName != name
+
 	val packageName: String
 		get() = name.substringBeforeLast('.', "")
 
@@ -33,7 +39,7 @@ internal class ClassSymbol(
 	val shortName: String
 		get() = name.substringAfterLast('.')
 
-	/** 親クラス。[resolveParents] が決める。書かれていないクラスと、インターフェースでは [OBJECT_CLASS]。[OBJECT_CLASS] とクラスの定義の無いファイルと、間違いがあって分からないときは null。 */
+	/** 親クラス。[resolveParents] が決める。書かれていないクラスと、インターフェースでは [OBJECT_CLASS]。[OBJECT_CLASS]、標準の例外の `Exception`、クラスの定義の無いファイルと、間違いがあって分からないときは null。 */
 	var parent: ClassSymbol? = null
 
 	/** 直接実装するインターフェース。[resolveParents] が決め、書かれた順に並べる。 */
@@ -45,6 +51,10 @@ internal class ClassSymbol(
 	/** このクラスから、親クラスを近い順に並べたもの。 */
 	val superclasses: Sequence<ClassSymbol>
 		get() = generateSequence(this) { it.parent }
+
+	/** 標準の例外か、それを継承した独自の例外クラスか。[OBJECT_CLASS] を継承しないので、その関数を持たない。 */
+	val isException: Boolean
+		get() = superclasses.any { it.isBuiltIn }
 
 	/** 親クラスが実装するものも含むインターフェース。 */
 	val allInterfaces: Sequence<ClassSymbol>
@@ -62,7 +72,7 @@ internal class ClassSymbol(
 	val hasUnknownMembers: Boolean
 		get() = isUnreadable || hasUnknownInheritance
 
-	/** トップレベルのコード。[ClassChecker] が決める。間違いがあって呼び出し方が分からなければ null。 */
+	/** トップレベルのコード。[ClassChecker] が決める。[isBuiltIn] のクラスと、間違いがあって呼び出し方が分からないときは null。 */
 	var main: Function? = null
 
 	/** コンストラクター。クラスの定義が無いか、間違いがあって呼び出し方が分からなければ null。 */
@@ -80,8 +90,8 @@ internal class ClassSymbol(
 	/** クラスに値を保存する、このクラスの `static` 変数。ファイルの検査が終わると決まる。 */
 	var staticFields = emptyList<FieldSymbol>()
 
-	/** 親クラスのものも含む、インスタンスに値を保存するフィールドの数。[indexFields] が決める。 */
-	private var instanceFieldCount = 0
+	/** 親クラスのものも含む、インスタンスに値を保存するフィールドの数。[isBuiltIn] のクラスのほかは、[indexFields] が決める。 */
+	var instanceFieldCount = 0
 
 	/** クラスの中で定義された関数。間違いがあって呼び出し方が分からないものは null。 */
 	var functions = emptyMap<String, Function?>()

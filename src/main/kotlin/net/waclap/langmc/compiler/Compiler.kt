@@ -153,6 +153,8 @@ enum class ErrorKind {
 	MULTIPLE_PARENTS,
 	INVALID_PARENT,
 	CIRCULAR_INHERITANCE,
+	EXCEPTION_INTERFACE,
+	EXCEPTION_AS_TEXT,
 	INHERITED_NAME,
 	MISSING_SUPER_CALL,
 	MISPLACED_SUPER_CALL,
@@ -252,7 +254,7 @@ class Compiler internal constructor(
 
 	/** [className] が、標準クラスか VM のクラスの名前で、スクリプト名には使えないか。[compile] より前に使う。 */
 	fun isReserved(className: String): Boolean =
-		vm.findClass(className) != null || library.sources.any { it.className == className }
+		vm.findClass(className) != null || isStandardException(className) || library.sources.any { it.className == className }
 
 	/** [source] を構文木にする。VM は変更しない。 */
 	fun parse(source: SourceFile): ParsedScript {
@@ -271,7 +273,7 @@ class Compiler internal constructor(
 	 */
 	fun compile(projects: List<SourceProject>): CompileResult {
 		val libraryProject = SourceProject("langmc/library", isShared = true, library.sources.map(::parse))
-		val table = ClassTable(listOf(libraryProject) + projects)
+		val table = ClassTable(listOf(libraryProject) + projects, createStandardExceptions(libraryProject))
 		val scopes = table.files.map { (script, file) -> FileScope(table, script, file) }
 		// ほかのファイルの `main` も呼び出せるように、すべてのファイルの宣言を調べてから、中身を調べる。
 		val parentsFirst = resolveParents(scopes)
@@ -294,7 +296,7 @@ class Compiler internal constructor(
 		val running = parentsFirst.map { files.getValue(it.file) }.filter { it.project !in causes }
 		val classes = running.map { file ->
 			val symbol = file.symbol
-			vm.createClass(symbol.name, symbol.parent?.let { vm.findClass(it.name) }, symbol.staticFields.size, symbol.storedFields.size)
+			vm.createClass(symbol.vmName, symbol.parent?.let { vm.findClass(it.vmName) }, symbol.staticFields.size, symbol.storedFields.size)
 		}
 		for ((file, scriptClass) in running.zip(classes)) {
 			val scope = scopeOf.getValue(file.symbol)
@@ -370,7 +372,7 @@ class Compiler internal constructor(
 		for (file in files) for (use in file.uses) users.getOrPut(use.symbol, ::mutableListOf) += file.symbol
 		// ほかのファイルの間違いのために調べられなかった式は、出力できない。使っているクラスが使うクラスの間違いも影響する。
 		val broken = files.filter { it.errors.isNotEmpty() }.map { it.symbol }.toMutableSet()
-		broken += users.keys.filter { it.main == null }
+		broken += users.keys.filter { it.main == null && !it.isBuiltIn }
 		val queue = ArrayDeque(broken)
 		while (queue.isNotEmpty()) {
 			for (user in users[queue.removeFirst()].orEmpty()) if (broken.add(user)) queue += user
@@ -412,16 +414,9 @@ class Compiler internal constructor(
 		val message = if (exception.exception == null) exception.message else exception.exceptionMessage
 		return ScriptError(
 			kind,
-			// 原因の例外のクラス名が、メッセージに含まれる。原因も初期化の失敗なら、さらにその原因が続く。
-			if (kind == "ClassInitializationException") message?.replace("$INITIALIZATION_FAILED$BUILTIN_PACKAGE", INITIALIZATION_FAILED) else message,
+			if (kind == "ClassInitializationException") message?.let(::removeCausePackage) else message,
 			lines?.path,
 			lines?.lineAt(exception.originPc),
 		)
 	}
 }
-
-/** VM の組み込みの例外のパッケージ。 */
-private const val BUILTIN_PACKAGE = "mcvm.lang."
-
-/** VM の `ClassInitializationException` のメッセージの、クラス名と、原因の例外のクラス名の間の部分。 */
-private const val INITIALIZATION_FAILED = " initialization failed: "

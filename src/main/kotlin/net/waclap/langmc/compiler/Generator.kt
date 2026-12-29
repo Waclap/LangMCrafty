@@ -512,7 +512,7 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 				append(I.METHOD)
 				appendIndex(addSignaturePool(function.signature))
 			} else {
-				appendCall(function.owner.name, function.signature)
+				appendCall(function.owner.vmName, function.signature)
 			}
 		}
 		is CheckedExpression.Field -> {
@@ -866,13 +866,13 @@ private fun FrameImage.appendDrop(type: Type) {
 /** [type] のクラスを対象にする [instruction] を出力する。 */
 private fun FrameImage.appendForClass(instruction: Int, type: Type.Reference) {
 	append(instruction)
-	appendIndex(addClassPool("^${type.symbol.name}"))
+	appendIndex(addClassPool("^${type.symbol.vmName}"))
 }
 
 /** [field] に保存されている値を対象にする [instruction] を出力する。`static` 変数では、宣言したクラスも指定する。 */
 private fun FrameImage.appendForField(field: FieldSymbol, instruction: Int) {
 	append(instruction)
-	if (field.isStatic) appendIndex(addClassPool("^${field.owner.name}"))
+	if (field.isStatic) appendIndex(addClassPool("^${field.owner.vmName}"))
 	appendIndex(field.index ?: error("${field.name} is not stored"))
 }
 

@@ -76,6 +76,8 @@
   "langmc.error.multiple_parents": "親クラスは 1 つだけです。`extends` は 1 回だけ書いてください",
   "langmc.error.invalid_parent": "`%s` は `%s` ではないため、ここには書けません。親クラスは `extends` の後に、インターフェースは `extends` を付けずに書いてください",
   "langmc.error.circular_inheritance": "`%s` の継承が循環しています。親クラスをたどると、自分自身に戻ります",
+  "langmc.error.exception_interface": "例外クラス `%s` は、インターフェースを実装できません。`L` の行からインターフェースを消してください",
+  "langmc.error.exception_as_text": "例外 `%s` は、文字列に変換できません。メッセージを使う場合は、`e.message` のように書いてください",
   "langmc.error.inherited_name": "`%s` という名前は、親の `%s` で使われています。別の名前にしてください",
   "langmc.error.missing_super_call": "親クラス `%s` のコンストラクターには引数が必要です。コンストラクターの最初の行に `$ super(...)` を書いてください",
   "langmc.error.misplaced_super_call": "`super(...)` は、コンストラクターの最初の行に、`$ super(...)` の形でだけ書けます",

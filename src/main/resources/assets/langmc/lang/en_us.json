@@ -76,6 +76,8 @@
   "langmc.error.multiple_parents": "A class can have only one parent class. Write `extends` only once",
   "langmc.error.invalid_parent": "`%s` cannot be written here, because it is not `%s`. Write a parent class after `extends`, and interfaces without `extends`",
   "langmc.error.circular_inheritance": "`%s` extends itself through its parent classes",
+  "langmc.error.exception_interface": "The exception class `%s` cannot implement interfaces. Remove the interfaces from the `L` line",
+  "langmc.error.exception_as_text": "The exception `%s` cannot be converted to text. To use its message, write it like `e.message`",
   "langmc.error.inherited_name": "The name `%s` is already used in the parent `%s`. Use another name",
   "langmc.error.missing_super_call": "The constructor of the parent class `%s` needs arguments. Write `$ super(...)` on the first line of the constructor",
   "langmc.error.misplaced_super_call": "`super(...)` can be written only as `$ super(...)` on the first line of a constructor",

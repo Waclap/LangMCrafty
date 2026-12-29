@@ -38,8 +38,22 @@ internal const val MODIFIERS_FAILED = "modifiersFailed(^mcvm.lang.Exception;T;T;
  */
 internal const val REQUIRE_ASSIGNED = "requireAssigned()"
 
-/** VM の命令に無い処理を、[RUNTIME_CLASS] の関数として [vm] に登録する。 */
+/** VM の組み込みの例外のパッケージ。 */
+internal const val BUILTIN_PACKAGE = "mcvm.lang."
+
+/** VM の命令に無い処理を [RUNTIME_CLASS] の関数として、標準の例外の処理を VM の例外クラスの関数として、[vm] に登録する。 */
 internal fun registerRuntime(vm: Mcvm, host: CompilerHost) {
+	vm.builtins.base.apply {
+		createNativeFun("get::message()T").setProcess {
+			val exception = it.popObject()
+			val message = exception?.let(vm.builtins::messageOf).orEmpty()
+			val isInitializationFailure =
+				exception is McvmInstance && exception.mcvmClass isChildOf vm.builtins[BuiltinExceptionKind.CLASS_INIT]
+			it.pushString(if (isInitializationFailure) removeCausePackage(message) else message)
+		}
+		// `new` でメッセージを省略したときのデフォルト値。
+		createNativeFun("constructor:message()T").setProcess { it.pushString("") }
+	}
 	vm.createClass(RUNTIME_CLASS).apply {
 		createNativeFun(COMMAND_FAILED).setProcess {
 			val line = it.popInt()
@@ -125,6 +139,17 @@ internal fun registerRuntime(vm: Mcvm, host: CompilerHost) {
 		}
 	}
 }
+
+/**
+ * `ClassInitializationException` の [message] に含まれる、原因の例外のクラス名から、[BUILTIN_PACKAGE] を取り除く。
+ *
+ * 原因も初期化の失敗なら、さらにその原因が続く。
+ */
+internal fun removeCausePackage(message: String): String =
+	message.replace("$INITIALIZATION_FAILED$BUILTIN_PACKAGE", INITIALIZATION_FAILED)
+
+/** VM の `ClassInitializationException` のメッセージの、クラス名と、原因の例外のクラス名の間の部分。 */
+private const val INITIALIZATION_FAILED = " initialization failed: "
 
 /** 捕まえた例外を取り出し、コマンドの失敗ならメッセージを返す。ほかの例外は投げ直す。 */
 private fun McvmModel.popCommandFailure(vm: Mcvm): String? {
