@@ -454,7 +454,7 @@ class FunctionTest {
 			"int = " to error(2, ErrorKind.UNEXPECTED_TOKEN, ","),
 			"int = 1 2" to error(2, ErrorKind.UNEXPECTED_TOKEN, "2"),
 			"int = when 1:" to error(2, ErrorKind.WHEN_NOT_AT_LINE_END),
-			"int = C[0]" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "["),
+			"int = C[]" to error(2, ErrorKind.EMPTY_INDEX),
 			"int? = null" to error(2, ErrorKind.NULLABLE_PRIMITIVE, "int"),
 			"int? = 1" to error(2, ErrorKind.NULLABLE_PRIMITIVE, "int"),
 			"Player = 1" to error(2, ErrorKind.UNKNOWN_CLASS, "Player"),
@@ -976,17 +976,15 @@ class FunctionTest {
 
 	@Test
 	fun `使えない関数名と重複した定義をエラーにし、呼び出しにはエラーを追加しない`() {
-		for (name in listOf("main", "print", "run", "runOrThrow", "test", "max", "min", "floorDiv", "floorMod", "format")) {
-			assertErrors(
-				"fun $name(a: int, b: int, c: int):\n    pass\n§ $name(1, 2, 3)",
-				error(1, ErrorKind.RESERVED_FUNCTION_NAME, name),
-			)
-		}
+		assertErrors(
+			"fun main(a: int, b: int, c: int):\n    pass\n§ main(1, 2, 3)",
+			error(1, ErrorKind.RESERVED_FUNCTION_NAME, "main"),
+		)
 		for (name in listOf("_", "if", "int", "return")) {
 			assertErrors("fun $name():\n    § x", error(1, ErrorKind.INVALID_NAME, name), error(2, ErrorKind.UNKNOWN_VARIABLE, "x"))
 		}
 		assertErrors(
-			"fun f(a: int):\n    § x\nfun f(a: string) -> int:\n    return 1l\nfun f():\n    pass\n§ f(\"a\") + f()",
+			"fun f(a: int):\n    § x\nfun f(b: int) -> int:\n    return 1l\nfun f(a: int):\n    pass\n§ f(\"a\") + f()",
 			error(2, ErrorKind.UNKNOWN_VARIABLE, "x"),
 			error(3, ErrorKind.DUPLICATE_FUNCTION, "f"),
 			error(4, ErrorKind.TYPE_MISMATCH, "int", "long"),
@@ -1036,13 +1034,10 @@ class FunctionTest {
 			"fun f(a: a.Box<int>):" to "<",
 			"fun f(a: int[]):" to "[",
 			"fun f(a: (int) -> bool):" to "(",
-			"fun f([at] a: int):" to "[",
 			"fun <T> f(a: T) -> T:" to "<",
-			"fun string.f() -> string:" to ".",
 			"fun int[].f():" to "[",
 			"fun Box<int>.f():" to "<",
-			"fun infix f(a: int) -> int:" to "infix",
-			"fun operator f(a: int):" to "operator",
+			"fun source f(a: int) -> int:" to "source",
 		)
 		for ((header, text) in headers) {
 			assertErrors("$header\n    return this.x, y\n§ f(1, 2)\n§ 1 2", error(1, ErrorKind.UNSUPPORTED_SYNTAX, text), error(4, ErrorKind.UNEXPECTED_TOKEN, "2"))

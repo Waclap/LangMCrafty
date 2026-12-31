@@ -1266,7 +1266,7 @@ class ControlFlowTest {
 			"while@a true: say a" to error(1, ErrorKind.BLOCK_ON_SAME_LINE),
 			"while@a \"b:" to error(1, ErrorKind.UNCLOSED_QUOTE, "\""),
 			"while @a true:" to error(1, ErrorKind.SPACED_LABEL),
-			"while@a :{1} == 1:" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, ":"),
+			"while@a {1} == 1:" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "{"),
 			"while@a when 1:" to error(1, ErrorKind.WHEN_NOT_AT_LINE_END),
 		)
 		for ((header, expected) in errors) {

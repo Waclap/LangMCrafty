@@ -555,8 +555,8 @@ class EnumTest : ClassTestKit() {
 			error(3, ErrorKind.UNEXPECTED_TOKEN, ")"),
 		)
 		assertErrors(
-			"enum:\n    A(1);\n    constructor(x: int):\n        pass\n    constructor(y: int, z: int):\n        pass",
-			error(5, ErrorKind.MULTIPLE_CONSTRUCTORS),
+			"enum:\n    A(1);\n    constructor(x: int):\n        pass\n    constructor(y: int):\n        pass",
+			error(5, ErrorKind.DUPLICATE_FUNCTION, "constructor"),
 		)
 	}
 

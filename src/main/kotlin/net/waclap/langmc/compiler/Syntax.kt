@@ -126,8 +126,7 @@ internal enum class Modifier(val keyword: String, val access: Access? = null) {
 	OPERATOR("operator"),
 	INFIX("infix"),
 	SOURCE("source"),
-	NATIVE("native"),
-	LITERAL("literal");
+	NATIVE("native");
 
 	companion object {
 		fun of(keyword: String): Modifier? = entries.find { it.keyword == keyword }
@@ -160,6 +159,7 @@ internal class TypeReference(val line: Int, val name: String, val isNullable: Bo
 /**
  * 関数の名前、引数、戻り値の型。
  *
+ * [receiver] は、拡張関数の、名前の前に書かれた型。拡張関数でなければ null。
  * [name] と [returnTypes] は、間違いがあって読み取れなければ null。
  * [otherNames] は、間違いがあって、[name] のほかに関数の名前かもしれない語。
  * [hasBlock] は、行末に `:` があり、本体が続くか。
@@ -170,13 +170,28 @@ internal class FunctionHeader(
 	val returnTypes: List<TypeReference>?,
 	val otherNames: List<String> = emptyList(),
 	val hasBlock: Boolean = true,
+	val receiver: TypeReference? = null,
 )
 
-/** 関数か `args` の引数。[default] は、デフォルト値が無ければ null。間違いがあって型を読み取れなければ、[type] は null。 */
-internal class Parameter(val line: Int, val name: String, val type: TypeReference?, val default: Expression?)
+/**
+ * 関数か `args` の引数。[default] は、デフォルト値が無ければ null。間違いがあって型を読み取れなければ、[type] は null。
+ *
+ * [preposition] は、`[前置詞]` が書かれていなければ null。
+ */
+internal class Parameter(
+	val line: Int,
+	val name: String,
+	val type: TypeReference?,
+	val default: Expression?,
+	val preposition: String? = null,
+)
 
-/** 呼び出しに書かれた引数。[name] は、名前の指定が無ければ null。[line] は、引数の最初の行。 */
-internal class Argument(val line: Int, val name: String?, val value: Expression)
+/**
+ * 呼び出しに書かれた引数。[name] は、名前の指定が無ければ null。[line] は、引数の最初の行。
+ *
+ * [preposition] は、`前置詞 値` と書かれていれば、その前置詞。[name] と両方が付くことは無い。
+ */
+internal class Argument(val line: Int, val name: String?, val value: Expression, val preposition: String? = null)
 
 /** 構文木の文。 */
 internal sealed interface Statement {
@@ -348,6 +363,15 @@ internal sealed interface Expression {
 		val isSafe: Boolean = false,
 	) : Expression
 
+	/** `a[i, j, ...]`。[indices] は 1 つ以上。[line] は、`[` のある行。 */
+	class Index(override val line: Int, val receiver: Expression, val indices: List<Expression>) : Expression
+
+	/** 値 [target] を関数のように呼び出す `(式)(...)`。`f(...)` と `x.f(...)` は [Call]。[line] は、`(` のある行。 */
+	class Invoke(override val line: Int, val target: Expression, val arguments: List<Argument>) : Expression
+
+	/** `:{a, b, ...}`。[line] は、`:{` のある行。 */
+	class Literal(override val line: Int, val values: List<Expression>) : Expression
+
 	/** [line] は、演算子のある行。 */
 	class Unary(override val line: Int, val operator: UnaryOperator, val value: Expression) : Expression
 
@@ -358,6 +382,9 @@ internal sealed interface Expression {
 		val left: Expression,
 		val right: Expression,
 	) : Expression
+
+	/** infix 関数 [name] を使う `a 名前 b`。[line] は、[name] のある行。 */
+	class Infix(override val line: Int, val left: Expression, val name: String, val right: Expression) : Expression
 
 	/** `a??`。[line] は、`??` のある行。 */
 	class IsNull(override val line: Int, val value: Expression) : Expression
@@ -393,7 +420,7 @@ internal sealed interface Expression {
 	/** `case is C` の `is C`。[Case.values] にだけある。 */
 	class TypePattern(override val line: Int, val type: TypeReference) : Expression
 
-	/** [target] は、[Variable] か [Member]。[operator] は、複合代入で計算に使う演算子。`=` では null。[line] は、`=` や `+=` のある行。 */
+	/** [target] は、[Variable] か [Member] か [Index]。[operator] は、複合代入で計算に使う演算子。`=` では null。[line] は、`=` や `+=` のある行。 */
 	class Assign(
 		override val line: Int,
 		val target: Expression,
@@ -401,7 +428,7 @@ internal sealed interface Expression {
 		val value: Expression,
 	) : Expression
 
-	/** `++` と `--`。[target] は、[Variable] か [Member]。[operator] は、`++` なら [BinaryOperator.ADD]、`--` なら [BinaryOperator.SUBTRACT]。 */
+	/** `++` と `--`。[target] は、[Variable] か [Member] か [Index]。[operator] は、`++` なら [BinaryOperator.ADD]、`--` なら [BinaryOperator.SUBTRACT]。 */
 	class Increment(
 		override val line: Int,
 		val target: Expression,
@@ -412,13 +439,14 @@ internal sealed interface Expression {
 
 /** 前置の演算子。[rank] は優先順位で、小さいほど強く結び付く。 */
 internal enum class UnaryOperator(val symbol: String, val rank: Int) {
+	LENGTH("#", 2),
 	COMPLEMENT("~", 2),
 	NOT("!", 2),
 	NEGATE("-", 4),
 	PLUS("+", 4),
 }
 
-/** 二項演算子。[rank] は優先順位で、小さいほど強く結び付く。[OR] と [LESS] の間には、`?:` がある。 */
+/** 二項演算子。[rank] は優先順位で、小さいほど強く結び付く。[RANGE] と [IN] の間には、`?:` がある。 */
 internal enum class BinaryOperator(val symbol: String, val rank: Int) {
 	POWER("**", 3),
 	MULTIPLY("*", 5),
@@ -432,16 +460,24 @@ internal enum class BinaryOperator(val symbol: String, val rank: Int) {
 	AND("&", 7),
 	XOR("^", 8),
 	OR("|", 9),
-	LESS("<", 11),
-	LESS_OR_EQUAL("<=", 11),
-	GREATER(">", 11),
-	GREATER_OR_EQUAL(">=", 11),
-	EQUAL("==", 12),
-	NOT_EQUAL("!=", 12),
-	SAME("===", 12),
-	NOT_SAME("!==", 12),
-	LOGICAL_AND("&&", 13),
-	LOGICAL_OR("||", 14);
+	RANGE("..", 10),
+	RANGE_UNTIL("..<", 10),
+	IN("in", 12),
+	NOT_IN("!in", 12),
+	LESS("<", 12),
+	LESS_OR_EQUAL("<=", 12),
+	GREATER(">", 12),
+	GREATER_OR_EQUAL(">=", 12),
+	EQUAL("==", 13),
+	NOT_EQUAL("!=", 13),
+	SAME("===", 13),
+	NOT_SAME("!==", 13),
+	LOGICAL_AND("&&", 14),
+	LOGICAL_OR("||", 15);
+
+	/** `+=` のように、後に `=` を付けて代入に使えるか。 */
+	val hasAssignment: Boolean
+		get() = rank <= OR.rank
 
 	val isRightAssociative: Boolean
 		get() = this == POWER
@@ -450,10 +486,6 @@ internal enum class BinaryOperator(val symbol: String, val rank: Int) {
 	val isComparison: Boolean
 		get() = rank == LESS.rank || rank == EQUAL.rank
 }
-
-/** 標準関数の名前。同じ名前の関数は定義できない。 */
-internal val STANDARD_FUNCTIONS =
-	setOf("run", "runOrThrow", "test", "print", "max", "min", "floorDiv", "floorMod", "format")
 
 /** 変数と関数の名前に使えない語。 */
 internal val INVALID_NAMES = setOf(

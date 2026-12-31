@@ -28,8 +28,14 @@ internal class Checker(
 	/** `this` の値を入れた変数。インスタンスの中のコードでなければ null。 */
 	private var self: LocalVariable? = null
 
+	/** 拡張関数の中で、`this` の値を入れた変数。ほかの場所では null。名前だけで書いたメンバーは、この値のものとして探さない。 */
+	private var extensionThis: LocalVariable? = null
+
 	/** 調べている `get` か `set` のフィールド。ほかの場所では null。 */
 	private var accessorField: FieldSymbol? = null
+
+	/** 初期値を調べている、型を省略したフィールド。ほかの場所では null。初期値から型を決めるので、その中で呼び出せる値とはみなさない。 */
+	private var untypedField: FieldSymbol? = null
 
 	/** 調べているデフォルト値から使えない、同じ関数の引数の名前。デフォルト値の外では空。 */
 	private var unusableParameters = emptySet<String>()
@@ -135,15 +141,32 @@ internal class Checker(
 		val line = entry.line
 		val call = Expression.Call(line, entry.name, entry.arguments)
 		// 構文エラーがあれば、`new` と同じように、コンストラクターの引数がすべて分かるとは限らないとみなす。
-		val constructor = scope.file.constructor?.takeUnless { scope.file.isUnreadable }
+		val constructors = scope.file.constructors?.takeUnless { scope.file.isUnreadable }
 			?: return CheckedExpression.Invalid(line, checkUnknownArguments(call))
 		val values = listOf(CheckedExpression.Constant(line, Type.STRING, entry.name), CheckedExpression.Constant(line, Type.INT, ordinal))
-		return checkArguments(call, constructor.writtenParameters) { CheckedExpression.New(line, constructor, values + it) }
+		return selectCall(call, constructors) { constructor, operands -> createInstance(call, constructor, operands, values) }
 	}
 
+	/** [constructor] のインスタンスを作る式。[enumValues] は、列挙型の `name` と `ordinal` の値。ほかの種類では空。 */
+	private fun createInstance(
+		call: Expression.Call,
+		constructor: Function,
+		operands: List<Operand>?,
+		enumValues: List<CheckedExpression> = emptyList(),
+	): CheckedExpression = checkArguments(call, constructor.writtenParameters, operands = operands) {
+		CheckedExpression.New(call.line, constructor, fillExtraParameters(call.line, constructor, enumValues + it))
+	}
+
+	/** [constructor] に渡す [values] の後に、[createExtraParameter] の引数の値を加える。 */
+	private fun fillExtraParameters(line: Int, constructor: Function, values: List<CheckedExpression>): List<CheckedExpression> =
+		values + List(constructor.parameters.size - values.size) { CheckedExpression.Constant(line, Type.INT, 0) }
+
 	/** [field] の宣言に書かれた初期値 [value]。 */
-	private fun checkFieldValue(declaration: FieldDeclaration, field: FieldSymbol, value: Expression): CheckedExpression =
-		checkValue(value, field.type.takeIf { declaration.type != null })
+	private fun checkFieldValue(declaration: FieldDeclaration, field: FieldSymbol, value: Expression): CheckedExpression {
+		if (declaration.type != null) return checkValue(value, field.type)
+		untypedField = field
+		return checkValue(value).also { untypedField = null }
+	}
 
 	/** [fields] のうち、値を保存する文字列のものに、空の文字列を入れる。VM での最初の値は null で、文字列としては使えない。 */
 	private fun clearTexts(line: Int, self: LocalVariable?, fields: List<DeclaredField>): List<CheckedStatement> =
@@ -151,14 +174,15 @@ internal class Checker(
 			.map { assignField(line, self, it, CheckedExpression.Constant(line, Type.STRING, "")) }
 
 	/**
-	 * 型を省略したフィールドの初期値 [value] の型。間違いがあれば [Type.UNKNOWN]。[isStatic] は、`static` 変数の初期値なら true。
+	 * 型を省略した [field] の初期値 [value] の型。間違いがあれば [Type.UNKNOWN]。
 	 *
 	 * ほかのフィールドの型が必要で、まだ決まっていなければ、[UnknownFieldTypeException] を投げる。
 	 * [check] より前に使い、間違いも報告することになるので、[check] とは違う [Checker] と [FileScope] を使う。
 	 */
-	fun inferType(value: Expression, isStatic: Boolean): Type {
+	fun inferType(value: Expression, field: FieldSymbol): Type {
 		if (topLevelConstants.isEmpty()) checkTopLevelConstants()
-		enter(if (isStatic) FunctionKind.STATIC else FunctionKind.VIRTUAL, isInClass = true)
+		enter(if (field.isStatic) FunctionKind.STATIC else FunctionKind.VIRTUAL, isInClass = true)
+		untypedField = field
 		return checkValue(value).type
 	}
 
@@ -244,8 +268,8 @@ internal class Checker(
 		topLevelConstants = constants
 	}
 
-	/** [kind] の関数の中身を調べ始める。[isInClass] は、クラスの中に書かれていれば true。 */
-	private fun enter(kind: FunctionKind, isInClass: Boolean) {
+	/** [kind] の関数の中身を調べ始める。[isInClass] は、クラスの中に書かれていれば true。[receiver] は、[Function.receiver] と同じ。 */
+	private fun enter(kind: FunctionKind, isInClass: Boolean, receiver: Type? = null) {
 		this.isInClass = isInClass
 		locals = Locals()
 		flow = Flow()
@@ -254,6 +278,7 @@ internal class Checker(
 		// クラスの中では、同じ名前のトップレベルの定数より、クラスのメンバーを優先する。
 		if (isInClass) constants.keys.removeIf { name -> scope.file.findMembers(name).any(::isInherited) }
 		self = if (kind == FunctionKind.STATIC) null else locals.add(Type.Reference(scope.file), isReadOnly = true)
+		extensionThis = receiver?.let { locals.add(it, isReadOnly = true) }
 		accessorField = null
 		savedResults = null
 	}
@@ -272,7 +297,7 @@ internal class Checker(
 				defaults.map { CheckedExpression.Call(1, it, emptyList()) }
 			val call = CheckedStatement.Return(1, listOf(CheckedExpression.Call(1, main, arguments)))
 			val function = Function(main.owner, "main", main.parameters.dropLast(omittedCount), main.returnTypes)
-			CheckedFunction(1, function, variables, listOf(call), locals)
+			CheckedFunction(1, function, variables, listOf(call), locals, source = main)
 		}
 	}
 
@@ -281,7 +306,7 @@ internal class Checker(
 		val parameters = declaration.header.parameters
 		val isMethod = declaration in methods
 		val defaults = checkDefaults(parameters, checked, isMethod)
-		enter(checked.kind, isMethod)
+		enter(checked.kind, isMethod, checked.receiver)
 		val body = declaration.body
 		if (body == null || checked.isAbstract || checked.isNative) {
 			addParameters(parameters, checked)
@@ -307,7 +332,7 @@ internal class Checker(
 		if (needsReturn && assignmentChecker.isEndReached && !hasSyntaxError) {
 			report(line, ErrorKind.MISSING_RETURN, checked.sourceName)
 		}
-		return CheckedFunction(line, checked, listOfNotNull(self) + parameters, statements, locals)
+		return CheckedFunction(line, checked, listOfNotNull(self ?: extensionThis) + parameters, statements, locals)
 	}
 
 	/** [field] の `get` と `set` を調べる。 */
@@ -433,6 +458,7 @@ internal class Checker(
 			declaration.value?.let { assignField(declaration.line, self, field, checkFieldValue(declaration, field, it)) }
 		}
 		parameters = addParameters(declarations, checked)
+		val extraParameters = checked.parameters.drop(enumParameters.size + parameters.size).map { locals.add(Type.INT, isReadOnly = true) }
 		val body = declaration?.body.orEmpty()
 		val errorCount = scope.errors.size
 		val superCall = ((body.firstOrNull() as? Statement.Evaluate)?.expression as? Expression.SuperCall)?.takeIf { it.name == null }
@@ -454,8 +480,8 @@ internal class Checker(
 		assignmentChecker.checkBlock(statements)
 		if (declaration?.hasSyntaxError != true) assignmentChecker.checkMissingFields()
 
-		return defaults +
-			CheckedFunction(line, checked, listOf(self) + enumParameters + parameters, clearTexts(line, self, instanceFields) + statements, locals)
+		val allParameters = listOf(self) + enumParameters + parameters + extraParameters
+		return defaults + CheckedFunction(line, checked, allParameters, clearTexts(line, self, instanceFields) + statements, locals)
 	}
 
 	/** データクラスの定義フィールドに引数の値を入れ、`init:` を実行するコンストラクター [checked] を作り、デフォルト値と `init:` の中身を調べる。 */
@@ -490,10 +516,13 @@ internal class Checker(
 		val call = Expression.Call(line, "super", arguments)
 		// 親クラスのフィールドにもまだ値が入っていないので、引数では `this` を使えない。
 		this.self = null
-		val constructor = parent?.constructor
+		val constructors = parent?.constructors
 		val checked = when {
-			constructor != null -> checkArguments(call, constructor.parameters) {
-				CheckedExpression.Call(line, constructor, listOf(CheckedExpression.Variable(line, self)) + it)
+			constructors != null -> selectCall(call, constructors) { constructor, operands ->
+				checkArguments(call, constructor.writtenParameters, operands = operands) {
+					val instance = CheckedExpression.Variable(line, self)
+					CheckedExpression.Call(line, constructor, listOf(instance) + fillExtraParameters(line, constructor, it))
+				}
 			}
 			parent == null && !scope.file.hasUnknownParent -> checkArguments(call, emptyList()) { CheckedExpression.Invalid(line, it) }
 			else -> CheckedExpression.Invalid(line, checkUnknownArguments(call))
@@ -505,8 +534,10 @@ internal class Checker(
 	/** 省略された `super(...)`。[line] は、コンストラクターの行。引数なしで呼び出せなければ報告する。 */
 	private fun createSuperCall(line: Int, self: LocalVariable): CheckedStatement? {
 		val parent = scope.file.parent
-		if (parent?.constructor?.parameters.orEmpty().all { it.default != null }) return checkSuperConstructor(line, emptyList(), self)
-		report(line, ErrorKind.MISSING_SUPER_CALL, parent?.name.orEmpty())
+		val constructors = parent?.constructors
+		val canOmit = constructors == null || constructors.any { constructor -> constructor.writtenParameters.all { it.default != null } }
+		if (canOmit) return checkSuperConstructor(line, emptyList(), self)
+		report(line, ErrorKind.MISSING_SUPER_CALL, parent.name)
 		return null
 	}
 
@@ -541,7 +572,7 @@ internal class Checker(
 			locals = Locals()
 			val value = checkValue(expression, parameter.type)
 			val statement = CheckedStatement.Return(expression.line, listOf(value))
-			CheckedFunction(expression.line, default, emptyList(), listOf(statement), locals)
+			CheckedFunction(expression.line, default, emptyList(), listOf(statement), locals, source = function)
 		}
 		unusableParameters = emptySet()
 		return defaults
@@ -654,8 +685,12 @@ internal class Checker(
 	/** [collect] で集めた名前のうち、今の場所で型を絞り込んでいる変数。 */
 	private inline fun findAssigned(collect: AssignedNames.() -> Unit): Set<LocalVariable> {
 		if (flow.types.isEmpty()) return emptySet()
-		return AssignedNames().apply(collect).names.mapNotNull { variables[it] }.toSet()
+		return AssignedNames().apply(collect).variables
 	}
+
+	/** 集めた名前の変数のうち、代入できるもの。`a += b` は、`val` の変数に対しては、代入せずに関数を実行する。 */
+	private val AssignedNames.variables: Set<LocalVariable>
+		get() = names.mapNotNull { this@Checker.variables[it] }.filterNot { it.isFixed }.toSet()
 
 	private fun checkSourceBlock(statement: Statement.SourceBlock): CheckedStatement {
 		val line = statement.line
@@ -749,7 +784,7 @@ internal class Checker(
 		val checkedFinally = finallyBody?.let {
 			flow = finallyStart
 			val checked = checkFinally(it)
-			val assigned = AssignedNames().apply { addAll(it) }.names.mapNotNull { name -> variables[name] }.toSet()
+			val assigned = AssignedNames().apply { addAll(it) }.variables
 			// `finally` の終わりに到達しなければ、抜けた先へも進まない。
 			val isEndReached = flow.isReachable
 			fun afterFinally(state: Flow) = (state - assigned).let { after -> if (isEndReached) after else after.unreachable }
@@ -1163,11 +1198,12 @@ internal class Checker(
 	 *
 	 * このファイルから使えない継承したメンバーのほかに、間違いがあって分からない、同じ名前のメンバーがあるかもしれない。
 	 */
-	private fun isUncertain(symbol: ClassSymbol, owner: ClassSymbol, access: Access): Boolean {
-		// このファイルの読み取れない宣言は、名前が分かる。
-		val hasUnknown = if (symbol == scope.file) symbol.hasUnknownInheritance else symbol.hasUnknownMembers
-		return hasUnknown && owner != symbol && !canAccess(owner, access)
-	}
+	private fun isUncertain(symbol: ClassSymbol, owner: ClassSymbol, access: Access): Boolean =
+		hasUnknownMembers(symbol) && owner != symbol && !canAccess(owner, access)
+
+	/** 間違いがあって、[symbol] のメンバーの名前がすべて分かるとは限らないか。このファイルの読み取れない宣言は、名前が分かる。 */
+	private fun hasUnknownMembers(symbol: ClassSymbol): Boolean =
+		if (symbol == scope.file) symbol.hasUnknownInheritance else symbol.hasUnknownMembers
 
 	private fun readField(line: Int, target: Target.Field): CheckedExpression {
 		val (receiver, field, isStoredValue) = target
@@ -1210,11 +1246,14 @@ internal class Checker(
 		}
 	}
 
-	/** クラスのメンバー [target] に、[line] の行で書き込めることを確かめる。定数なら、[Target.Invalid] を返す。コンストラクターでの代入の回数は、[AssignmentChecker] が調べる。 */
+	/** [target] に、[line] の行で書き込めることを確かめる。引数なら、[Target.Invalid] を返す。コンストラクターでの代入の回数は、[AssignmentChecker] が調べる。 */
 	private fun checkAssignable(line: Int, target: Target): Target {
-		if (target is Target.Constant) {
-			report(line, ErrorKind.CONSTANT_ASSIGNMENT, target.constant.name)
-			return Target.Invalid
+		if (target is Target.Variable) {
+			if (target.variable in parameters) {
+				report(line, ErrorKind.PARAMETER_ASSIGNMENT, target.name)
+				return Target.Invalid
+			}
+			if (target.variable.isFixed) report(line, ErrorKind.READ_ONLY_VARIABLE, target.name)
 		}
 		if (target !is Target.Field) return target
 		val field = target.field
@@ -1226,27 +1265,30 @@ internal class Checker(
 		return target
 	}
 
-	/** 代入か増減の対象。間違いがあれば報告し、[Target.Invalid] を返す。`val` の変数はここでは調べない。 */
+	/** 代入か増減の対象。間違いがあるか、定数なら報告し、[Target.Invalid] を返す。書き込めるかどうかは、[checkAssignable] で調べる。 */
 	private fun findTarget(target: Expression): Target {
+		val line = target.line
 		if (target is Expression.Member) {
 			val className = findClassName(target.receiver)
 			val member = when {
 				target.receiver is Expression.Instance -> findComponent(target)
-				className == null -> findFieldOf(target.line, checkOperand(target.receiver), target.name)
+				className == null -> findFieldOf(line, checkOperand(target.receiver), target.name)
 				else -> findClassMember(target, className)
 			}
-			return checkAssignable(target.line, member)
+			return if (member is Target.Constant) invalidConstantTarget(line, target.name) else member
 		}
-		val name = (target as? Expression.Variable)?.name ?: error("Line ${target.line} is not assignable")
-		val member = if (name in constants) null else findMemberByName(target.line, name)
-		if (member != null) return checkAssignable(target.line, member)
-		if (name in constants || findUnevaluatedConstant(name) != null) {
-			report(target.line, ErrorKind.CONSTANT_ASSIGNMENT, name)
-			return Target.Invalid
-		}
-		val variable = findVariable(target.line, name) ?: return Target.Invalid
-		if (variable !in parameters) return Target.Variable(variable)
-		report(target.line, ErrorKind.PARAMETER_ASSIGNMENT, name)
+		if (target is Expression.Index) return findElement(target)
+		val name = (target as? Expression.Variable)?.name ?: error("Line $line is not assignable")
+		if (name in constants) return invalidConstantTarget(line, name)
+		val member = findMemberByName(line, name)
+		if (member is Target.Constant || member == null && findUnevaluatedConstant(name) != null) return invalidConstantTarget(line, name)
+		return member ?: findVariable(line, name)?.let { Target.Variable(it, name) } ?: Target.Invalid
+	}
+
+	private fun findElement(index: Expression.Index) = Target.Element(createOperand(index.receiver), index.indices.map { createOperand(it) })
+
+	private fun invalidConstantTarget(line: Int, name: String): Target {
+		report(line, ErrorKind.CONSTANT_ASSIGNMENT, name)
 		return Target.Invalid
 	}
 
@@ -1273,7 +1315,7 @@ internal class Checker(
 		is Expression.Null -> CheckedExpression.Null(expression.line)
 		is Expression.Variable -> checkName(expression.line, expression.name)
 		is Expression.This -> {
-			val self = self
+			val self = self ?: extensionThis
 			if (self == null) reportInstanceUse(expression.line, "this")
 			if (self == null) CheckedExpression.Invalid(expression.line) else CheckedExpression.Variable(expression.line, self)
 		}
@@ -1293,8 +1335,29 @@ internal class Checker(
 				}
 			}
 		}
+		is Expression.Index -> readTarget(expression.line, findElement(expression))
+		is Expression.Invoke -> {
+			val target = createOperand(expression.target)
+			val call = Expression.Call(expression.line, INVOKE_NAME, expression.arguments, expression.target)
+			callOperator(Modifier.OPERATOR, call, target, operands = null) ?: invalid(
+				expression.line, ErrorKind.INVALID_OPERAND,
+				"()", target.type.sourceName,
+				parts = listOf(readOperand(target, required = null)) + readArguments(call, operands = null),
+			)
+		}
+		is Expression.Literal -> checkLiteral(expression)
 		is Expression.Unary -> checkUnary(expression, required)
 		is Expression.Binary -> checkBinary(expression)
+		is Expression.Infix -> {
+			val left = createOperand(expression.left)
+			val right = createOperand(expression.right)
+			val name = expression.name
+			callOperator(expression.line, Modifier.INFIX, name, left, right) ?: invalid(
+				expression.line, ErrorKind.INVALID_OPERANDS,
+				name, left.type.sourceName, right.type.sourceName,
+				parts = listOf(left, right).map { readOperand(it, required = null) },
+			)
+		}
 		is Expression.IsNull -> {
 			val value = checkOperand(expression.value)
 			when {
@@ -1418,7 +1481,7 @@ internal class Checker(
 	private fun callObjectFunction(line: Int, name: String, receiver: CheckedExpression, vararg arguments: CheckedExpression): CheckedExpression {
 		val values = listOf(receiver, *arguments)
 		// 無いのは、標準クラスに間違いがあるときだけ。
-		val function = scope.objectClass?.functions?.get(name) ?: return CheckedExpression.Invalid(line, values)
+		val function = scope.objectClass?.functions?.get(name)?.firstOrNull() ?: return CheckedExpression.Invalid(line, values)
 		return CheckedExpression.Call(line, function, values.map { it.convertTo(Type.Reference(function.owner)) })
 	}
 
@@ -1525,7 +1588,12 @@ internal class Checker(
 	private fun checkUnary(unary: Expression.Unary, required: Type?): CheckedExpression {
 		val operator = unary.operator
 		if (operator == UnaryOperator.NOT) return checkLogical(unary)
-		return calculate(unary.line, operator, checkOperand(unary.value, required.takeIf { operator.isSign }))
+		val operand = createOperand(unary.value)
+		val name = operator.functionName
+		if (name != null && operand.type != Type.UNKNOWN && !operator.accepts(operand.type)) {
+			callOperator(unary.line, Modifier.OPERATOR, name, operand)?.let { return it }
+		}
+		return calculate(unary.line, operator, readOperand(operand, required.takeIf { operator.isSign }))
 	}
 
 	/** 検査済みの [value] の計算。 */
@@ -1542,9 +1610,35 @@ internal class Checker(
 		val operator = binary.operator
 		if (operator == BinaryOperator.LOGICAL_AND || operator == BinaryOperator.LOGICAL_OR) return checkLogical(binary)
 		if (operator.isEquality && (binary.left is Expression.Null || binary.right is Expression.Null)) return checkNullComparison(binary)
+		val left = createOperand(binary.left)
+		val right = createOperand(binary.right, required = left.type.takeIf { operator.isEquality })
+		val name = operator.functionName
+		if (name != null && operator.findType(left.type, right.type) == null) {
+			val line = binary.line
+			val isContains = operator == BinaryOperator.IN || operator == BinaryOperator.NOT_IN
+			val (receiver, argument) = if (isContains) listOf(right, left) else listOf(left, right)
+			val call = callOperator(line, Modifier.OPERATOR, name, receiver, argument)
+			if (call != null) {
+				return when {
+					operator == BinaryOperator.IN -> calculateArgumentFirst(call)
+					operator == BinaryOperator.NOT_IN -> calculate(line, UnaryOperator.NOT, calculateArgumentFirst(call))
+					// 比較の演算子は、`compareTo` の戻り値を 0 と比べる。
+					operator.isComparison -> calculate(line, operator, call, CheckedExpression.Constant(line, Type.INT, 0))
+					else -> call
+				}
+			}
+		}
 		// 整数だけの演算では、リテラルを相手の型に合わせない。
-		val (left, right) = checkOperands(binary.left, binary.right, canWiden = operator.accepts(Type.FLOAT))
-		return calculate(binary.line, operator, left, right)
+		val (first, second) = readOperands(left, right, canWiden = operator.accepts(Type.FLOAT))
+		return calculate(binary.line, operator, first, second)
+	}
+
+	/** 引数が 1 つの [call] を、引数、レシーバーの順に計算してから呼び出す式にする。間違いのある式は、そのまま返す。 */
+	private fun calculateArgumentFirst(call: CheckedExpression): CheckedExpression {
+		if (call !is CheckedExpression.Call) return call
+		val (receiver, argument) = call.arguments
+		if (!receiver.dependsOnOrder || !argument.dependsOnOrder) return call
+		return calculateInOrder(call.line, listOf(argument, receiver)) { CheckedExpression.Call(call.line, call.function, it.reversed()) }
 	}
 
 	/** 片方が `null` のリテラルの、等しさか参照の比較を調べる。 */
@@ -1612,39 +1706,129 @@ internal class Checker(
 			return negateIfNeeded(operator, if (isReference) CheckedExpression.IsSame(line, left, right) else compareObjects(line, operator, left, right))
 		}
 
-		// シフトでは、右側は `int` のままで、結果は左側の型になる。
-		val type = when {
-			!operator.isShift -> left.type commonWith right.type
-			right.type == Type.INT -> left.type
-			else -> null
-		}
-		if (type == null || !operator.accepts(type)) {
-			return invalid(
-				line, ErrorKind.INVALID_OPERANDS,
-				operator.symbol, left.type.sourceName, right.type.sourceName,
-				parts = operands,
-			)
-		}
+		val type = operator.findType(left.type, right.type) ?: return invalid(
+			line, ErrorKind.INVALID_OPERANDS,
+			operator.symbol, left.type.sourceName, right.type.sourceName,
+			parts = operands,
+		)
 		val convertedRight = if (operator.isShift) right else right.convertTo(type)
 		return CheckedExpression.Binary(line, operator, left.convertTo(type), convertedRight)
 	}
 
-	/** 1 つの計算で使う 2 つの値を調べ、[left]、[right] の順に返す。[canWiden] なら、リテラルを相手の型に合わせて読む。 */
-	private fun checkOperands(left: Expression, right: Expression, canWiden: Boolean): List<CheckedExpression> {
-		val rightLiteral = right.literalType
-		if (!canWiden || left.literalType == null || rightLiteral != null) {
-			val checkedLeft = checkOperand(left, rightLiteral.takeIf { canWiden })
-			return listOf(checkedLeft, checkOperand(right, checkedLeft.type.takeIf { canWiden }))
+	/** [receiver] の値の関数 [name] に、[arguments] を渡して呼び出す式を作る。 */
+	private fun callOperator(
+		line: Int,
+		modifier: Modifier,
+		name: String,
+		receiver: Operand,
+		vararg arguments: Operand,
+		isOptional: Boolean = false,
+	): CheckedExpression? {
+		val call = Expression.Call(line, name, arguments.map { Argument(it.expression.line, name = null, it.expression) }, receiver.expression)
+		return callOperator(modifier, call, receiver, arguments.asList(), isOptional)
+	}
+
+	/**
+	 * [receiver] の値の、[call] の名前の関数のうち、[modifier] の `operator` か `infix` が付いたものから選んで呼び出す式を作る。
+	 *
+	 * 同じ名前のメソッドも拡張関数も無ければ、報告せずに null を返す。[isOptional] なら、使えるものか、渡せるものが無いときも null を返す。
+	 * [operands] は、すでに調べた引数。まだなら null。
+	 */
+	private fun callOperator(
+		modifier: Modifier,
+		call: Expression.Call,
+		receiver: Operand,
+		operands: List<Operand>?,
+		isOptional: Boolean = false,
+	): CheckedExpression? {
+		val line = call.line
+		val name = call.name
+		fun invalidCall(): CheckedExpression {
+			val value = readOperand(receiver, Type.UNKNOWN)
+			return CheckedExpression.Invalid(line, listOf(value).filterNot(::isSelf) + readArguments(call, operands))
 		}
-		// 左のリテラルの型は、右の型で決まる。右は、左の後に計算するときの状態で調べる。
+
+		val type = receiver.type
+		if (type == Type.UNKNOWN || operands.orEmpty().any { it.type == Type.UNKNOWN }) return invalidCall()
+		val symbol = (type as? Type.Reference)?.symbol
+		val found = symbol?.findFunctions(name) ?: FoundFunctions(emptyList(), isUncertain = false)
+		val extensions = findExtensions(name, type)
+		val functions = found.functions.filter { it.kind != FunctionKind.STATIC } + extensions.functions
+		val marked = functions.filter { if (modifier == Modifier.OPERATOR) it.isOperator else it.isInfix }
+		val isUncertain = symbol != null && hasUnknownMembers(symbol)
+		if (found.isUncertain || marked.isEmpty() && (isUncertain || extensions.isUncertain)) {
+			useUncertainClasses(line, extensions)
+			return invalidCall()
+		}
+		val usable = marked.filter { canAccess(it.owner, it.access) }
+		when {
+			functions.isEmpty() -> return null
+			isOptional && (type.isNullable || usable.isEmpty() && !isUncertain) -> return null
+			marked.isEmpty() -> report(line, ErrorKind.MISSING_FUNCTION_MODIFIER, modifier.keyword, name)
+			type.isNullable -> report(line, ErrorKind.NULLABLE_VALUE, type.sourceName)
+			usable.isEmpty() -> if (!isUncertain) checkAccess(line, marked.first().owner, name, marked.first().access)
+			else -> {
+				val (methods, usableExtensions) = usable.partition { it.receiver == null }
+				val candidates = FoundFunctions(usableExtensions, extensions.isUncertain, extensions.uncertainClasses)
+				var isUnmatched = false
+				// ほかにも候補があるかもしれなければ、渡せるものが無いとは決められない。
+				val createFallback = if (!isOptional || isUncertain || extensions.isUncertain) null else { _: List<Operand> ->
+					isUnmatched = true
+					CheckedExpression.Invalid(line)
+				}
+				val result = selectCall(call, methods, isUncertain, receiver, candidates, createFallback, operands) { function, operands ->
+					callFunctionOf(call, receiver, function, operands)
+				}
+				return result.takeUnless { isUnmatched }
+			}
+		}
+		return invalidCall()
+	}
+
+	/** [type] の値に、[name] というメソッドか拡張関数があるかもしれないか。型が分からなければ true。 */
+	private fun mayHaveFunction(name: String, type: Type): Boolean {
+		if (type == Type.UNKNOWN) return true
+		val symbol = (type as? Type.Reference)?.symbol
+		val found = symbol?.findFunctions(name)
+		if (found != null && (found.isUncertain || found.functions.isNotEmpty() || hasUnknownMembers(symbol))) return true
+		return findExtensions(name, type).let { it.isUncertain || it.functions.isNotEmpty() }
+	}
+
+	/** 1 つの計算で使う [left] と [right] の値を、この順に返す。[canWiden] なら、リテラルを相手の型に合わせて読む。 */
+	private fun readOperands(left: Operand, right: Operand, canWiden: Boolean): List<CheckedExpression> {
+		val checkedLeft = readOperand(left, right.type.takeIf { canWiden })
+		return listOf(checkedLeft, readOperand(right, checkedLeft.type.takeIf { canWiden }))
+	}
+
+	/**
+	 * [expression] を調べる。リテラルは、型だけを決めておき、必要な型が分かってから [readOperand] で読む。
+	 *
+	 * ほかの式は、[required] の型に合わせて調べる。
+	 */
+	private fun createOperand(expression: Expression, required: Type? = null): Operand {
 		val start = flow
-		flow -= findAssigned { add(left) }
-		val checkedRight = checkOperand(right)
+		val literalType = expression.literalType
+		if (literalType == null) {
+			val checked = checkOperand(expression, required)
+			return Operand(expression, checked.type, checked, start, flow)
+		}
+		// 次の値は、この式を計算した後の状態で調べる。
+		flow -= findAssigned { add(expression) }
+		return Operand(expression, literalType, checked = null, start, flow)
+	}
+
+	/** 今の状態で [expression] を調べた結果の [checked]。 */
+	private fun createOperand(expression: Expression, checked: CheckedExpression) = Operand(expression, checked.type, checked, flow)
+
+	/** [operand] の値。リテラルは、[required] の型に合わせて読む。ほかの式の型は、変換しない。 */
+	private fun readOperand(operand: Operand, required: Type?): CheckedExpression {
+		if (operand.checked != null) return operand.checked
 		val end = flow
-		flow = start
-		val checkedLeft = checkOperand(left, checkedRight.type)
-		flow = end
-		return listOf(checkedLeft, checkedRight)
+		flow = operand.start
+		val checked = checkOperand(operand.expression, required)
+		// 後の値をまだ調べていなければ、この式を計算した後の状態をそのまま使える。
+		if (end !== operand.end) flow = end
+		return checked
 	}
 
 	private fun checkConditional(conditional: Expression.Conditional, required: Type?): CheckedExpression {
@@ -1806,7 +1990,7 @@ internal class Checker(
 			val next = if (operands == null) flow.unreachable else flow
 			// `subject` の変数にここまでの値で代入していれば、調べた値とは違うかもしれない。
 			val pattern = operands?.singleOrNull()?.takeIf { case.values.single() is Expression.TypePattern }
-			if (pattern != null && (subject as? Expression.Variable)?.name !in assigned.names) flow = narrow(checkedSubject, pattern.type)
+			if (pattern != null && (subject as? Expression.Variable)?.let { variables[it.name] } !in assigned.variables) flow = narrow(checkedSubject, pattern.type)
 			val content = checkContent(case.content)
 			end = end or flow
 			flow = next
@@ -1850,24 +2034,52 @@ internal class Checker(
 	/** [isValueUsed] が false なら、式の値が無いことがある。 */
 	private fun checkAssign(assign: Expression.Assign, isValueUsed: Boolean = true): CheckedExpression {
 		val line = assign.target.line
-		val target = findTarget(assign.target)
-		val type = target.type
-		if (type == null) {
-			checkValue(assign.value, Type.UNKNOWN)
-			return CheckedExpression.Invalid(assign.line, parts = null)
-		}
-		return updateTarget(line, assign.target, target) { fixed ->
-			val operator = assign.operator
-			val value = if (operator == null) {
-				checkValue(assign.value, type)
+		val operator = assign.operator
+		val found = findTarget(assign.target)
+		val target = if (operator == null) checkAssignable(line, found) else found
+		if (target == Target.Invalid) return invalidAssign(assign)
+		if (operator == null && target is Target.Element) return callSet(line, target, createOperand(assign.value))
+		return updateTarget(line, target) { fixed ->
+			if (operator == null) {
+				assignTarget(assign, line, fixed, checkValue(assign.value, fixed.type), isValueUsed)
 			} else {
-				val left = readTarget(line, fixed)
-				val right = checkOperand(assign.value, left.type.takeIf { operator.accepts(Type.FLOAT) })
-				convertValue(assign.line, calculate(assign.line, operator, left, right), type)
+				checkCompoundAssign(assign, operator, fixed, isValueUsed)
 			}
-			if (fixed is Target.Variable) flow -= setOf(fixed.variable)
-			writeTarget(line, fixed, value, isValueUsed)
 		}
+	}
+
+	/** 何に代入するつもりだったか分からないか、代入できない [assign]。 */
+	private fun invalidAssign(assign: Expression.Assign): CheckedExpression {
+		checkValue(assign.value, Type.UNKNOWN)
+		return CheckedExpression.Invalid(assign.line, parts = null)
+	}
+
+	/** `a += b` のような、[operator] の計算を伴う [assign] を調べる。[target] は、[updateTarget] が渡したもの。 */
+	private fun checkCompoundAssign(assign: Expression.Assign, operator: BinaryOperator, target: Target, isValueUsed: Boolean): CheckedExpression {
+		val line = assign.target.line
+		val left = createOperand(assign.target, readTarget(line, target))
+		val type = left.type
+		val assignName = operator.assignFunctionName ?: error("${operator.symbol} has no assignment")
+		// `plusAssign` があれば、代入するかどうかは、右側の型を調べるまで決まらない。
+		val mayKeep = mayHaveFunction(assignName, type)
+		if (!mayKeep && checkAssignable(line, target) == Target.Invalid) return invalidAssign(assign)
+
+		val required = type.takeIf { operator.accepts(Type.FLOAT) && !it.isObject }
+		val right = createOperand(assign.value, required)
+		fun assign(value: CheckedExpression) =
+			assignTarget(assign, line, if (mayKeep) checkAssignable(line, target) else target, value, isValueUsed)
+
+		val isUnknown = type == Type.UNKNOWN || right.type == Type.UNKNOWN
+		if (isUnknown || operator.findType(type, right.type) != null) {
+			val value = calculate(assign.line, operator, readOperand(left, required = null), readOperand(right, required))
+			return if (isUnknown && mayKeep) value else assign(value)
+		}
+		fun call(name: String, isOptional: Boolean = false) =
+			callOperator(assign.line, Modifier.OPERATOR, name, left, right, isOptional = isOptional)
+		call(assignName, isOptional = true)?.let { return it }
+		operator.functionName?.let { call(it) }?.let { return if (it.type == Type.UNKNOWN) it else assign(it) }
+		// 代入しない関数だけがあれば、それを使えない原因を報告する。
+		return call(assignName) ?: calculate(assign.line, operator, readOperand(left, required = null), readOperand(right, required = null))
 	}
 
 	/** [isValueUsed] が false なら、式の値が無いことがある。 */
@@ -1875,89 +2087,202 @@ internal class Checker(
 		val line = increment.line
 		val targetLine = increment.target.line
 		val operator = increment.operator
-		val target = findTarget(increment.target)
-		val type = target.type
-		if (type == null || type == Type.UNKNOWN) return CheckedExpression.Invalid(line)
-		if (!type.isNumber) return invalid(line, ErrorKind.INVALID_OPERAND, operator.symbol.repeat(2), type.sourceName)
-
-		val one = CheckedExpression.Constant(line, type, parseNumber("1", type) ?: return CheckedExpression.Invalid(line))
-		return updateTarget(targetLine, increment.target, target) { fixed ->
+		val target = checkAssignable(targetLine, findTarget(increment.target))
+		if (target == Target.Invalid || target.type == Type.UNKNOWN) return CheckedExpression.Invalid(line)
+		return updateTarget(targetLine, target) { fixed ->
 			val previous = readTarget(targetLine, fixed)
-			if (fixed is Target.Variable) {
-				val value = CheckedExpression.Binary(line, operator, previous, one)
-				CheckedExpression.Assign(targetLine, fixed.variable, value, increment.isPostfix)
-			} else if (increment.isPostfix && isValueUsed) {
-				val variable = locals.add(type, isReadOnly = true)
-				val result = CheckedExpression.Variable(targetLine, variable)
-				val value = CheckedExpression.Binary(line, operator, result, one)
-				val steps = listOf(
-					CheckedExpression.Assign(targetLine, variable, previous),
-					writeTarget(targetLine, fixed, value, isValueUsed = false),
-				)
-				CheckedExpression.WithTemporaries(line, steps, result)
-			} else {
-				writeTarget(targetLine, fixed, CheckedExpression.Binary(line, operator, previous, one), isValueUsed)
+			val type = previous.type
+			if (type == Type.UNKNOWN) return@updateTarget CheckedExpression.Invalid(line, listOf(previous))
+			if (type.isNumber && fixed is Target.Variable) {
+				return@updateTarget CheckedExpression.Assign(targetLine, fixed.variable, addOne(line, operator, previous), increment.isPostfix)
 			}
+
+			val saved = if (increment.isPostfix && isValueUsed) locals.add(type, isReadOnly = true) else null
+			val current = saved?.let { CheckedExpression.Variable(targetLine, it) } ?: previous
+			val name = if (operator == BinaryOperator.ADD) "inc" else "dec"
+			val value = when {
+				type.isNumber -> addOne(line, operator, current)
+				else -> callOperator(line, Modifier.OPERATOR, name, createOperand(increment.target, current))
+					?: invalid(line, ErrorKind.INVALID_OPERAND, operator.symbol.repeat(2), type.sourceName, parts = listOf(current))
+			}
+			val result = assignTarget(increment, targetLine, fixed, value, isValueUsed && saved == null)
+			if (saved == null) return@updateTarget result
+			CheckedExpression.WithTemporaries(line, listOf(CheckedExpression.Assign(targetLine, saved, previous), result), current)
 		}
 	}
 
-	/** 代入できる値の型。[Target.Constant] と [Target.Invalid] では null。 */
+	/** 数値の [value] を、[operator] で 1 増やすか減らす計算。 */
+	private fun addOne(line: Int, operator: BinaryOperator, value: CheckedExpression): CheckedExpression {
+		val one = parseNumber("1", value.type) ?: return CheckedExpression.Invalid(line)
+		return CheckedExpression.Binary(line, operator, value, CheckedExpression.Constant(line, value.type, one))
+	}
+
+	/** 代入できる値の型。[Target.Constant] と [Target.Invalid] と、`set` を選ぶまで決まらない [Target.Element] では null。 */
 	private val Target.type: Type?
 		get() = when (this) {
 			is Target.Variable -> variable.type
 			is Target.Field -> field.type
-			is Target.Constant, Target.Invalid -> null
+			is Target.Element, is Target.Constant, Target.Invalid -> null
 		}
 
 	/**
-	 * [expression] と書かれた [target] の値を変える式を、[create] で作る。
+	 * [target] の値を変える式を、[create] で作る。
 	 *
-	 * [create] には、フィールドの `receiver` を、1 回だけ計算した値を入れた変数にして渡す。
+	 * [create] には、何回使っても 1 回だけ計算し、結果の変わらない [target] を渡す。
 	 */
-	private fun updateTarget(
-		line: Int,
-		expression: Expression,
-		target: Target,
-		create: (Target) -> CheckedExpression,
-	): CheckedExpression {
-		if (target is Target.Variable && target.variable.isReadOnly && target.variable.hasInitialValue) {
-			report(line, ErrorKind.READ_ONLY_VARIABLE, (expression as? Expression.Variable)?.name.orEmpty())
+	private fun updateTarget(line: Int, target: Target, create: (Target) -> CheckedExpression): CheckedExpression = calculateOnce(line) { fix ->
+		fun fixOperand(operand: Operand): Operand {
+			// `get` と `set` のそれぞれの引数の型で読む。
+			if (operand.checked == null && operand.expression.isNumberLiteral) return operand
+			return createOperand(operand.expression, fix(readOperand(operand, operand.type)))
 		}
-		val receiver = (target as? Target.Field)?.receiver ?: return create(target)
-		return fixReceiver(line, receiver) { create(target.copy(receiver = it)) }
+		create(
+			when (target) {
+				is Target.Field -> target.copy(receiver = target.receiver?.let(fix))
+				is Target.Element -> Target.Element(fixOperand(target.receiver), target.indices.map(::fixOperand))
+				is Target.Variable, is Target.Constant, Target.Invalid -> target
+			},
+		)
 	}
 
-	/** [receiver] を、1 回だけ計算した値を入れた変数にして [create] に渡し、作った式を返す。 */
-	private fun fixReceiver(line: Int, receiver: CheckedExpression, create: (CheckedExpression) -> CheckedExpression): CheckedExpression {
-		if (receiver is CheckedExpression.Variable && receiver.variable.isReadOnly) return create(receiver)
-		val variable = locals.add(receiver.type, isReadOnly = true)
-		val step = CheckedExpression.Assign(receiver.line, variable, receiver)
-		return CheckedExpression.WithTemporaries(line, listOf(step), create(CheckedExpression.Variable(receiver.line, variable)))
+	/** [create] で式を作る。[create] に渡す関数は、受け取った値を先に 1 回だけ計算しておき、その結果を入れた変数を返す。 */
+	private fun calculateOnce(line: Int, create: (fix: (CheckedExpression) -> CheckedExpression) -> CheckedExpression): CheckedExpression {
+		val steps = mutableListOf<CheckedExpression>()
+		val result = create { value ->
+			if (value is CheckedExpression.Constant || value is CheckedExpression.Variable && value.variable.isReadOnly) return@create value
+			val variable = locals.add(value.type, isReadOnly = true)
+			steps += CheckedExpression.Assign(value.line, variable, value)
+			CheckedExpression.Variable(value.line, variable)
+		}
+		return if (steps.isEmpty()) result else CheckedExpression.WithTemporaries(line, steps, result)
 	}
 
 	private fun readTarget(line: Int, target: Target): CheckedExpression = when (target) {
-		is Target.Variable -> CheckedExpression.Variable(line, target.variable)
+		is Target.Variable -> CheckedExpression.Variable(line, target.variable, flow.types[target.variable] ?: target.variable.type)
 		is Target.Field -> readField(line, target)
+		is Target.Element -> callOperator(line, Modifier.OPERATOR, "get", target.receiver, *target.indices.toTypedArray())
+			?: invalidElement(line, target, "[]")
 		is Target.Constant -> readConstant(line, target.constant)
 		Target.Invalid -> CheckedExpression.Invalid(line)
 	}
 
-	private fun writeTarget(line: Int, target: Target, value: CheckedExpression, isValueUsed: Boolean): CheckedExpression = when (target) {
-		is Target.Variable -> CheckedExpression.Assign(line, target.variable, value)
-		is Target.Field -> writeField(line, target, value, isValueUsed)
-		is Target.Constant, Target.Invalid -> CheckedExpression.Invalid(line, parts = null)
+	/** [target] に [value] を入れる `set` の呼び出し。 */
+	private fun callSet(line: Int, target: Target.Element, value: Operand): CheckedExpression =
+		callOperator(line, Modifier.OPERATOR, "set", target.receiver, *target.indices.toTypedArray(), value) ?: invalidElement(line, target, "[]=", value)
+
+	/** [operator] の関数が無い値に対する、`a[i]` の読み取りか代入。[value] は、代入する値。 */
+	private fun invalidElement(line: Int, target: Target.Element, operator: String, value: Operand? = null): CheckedExpression {
+		val parts = (listOf(target.receiver) + target.indices + listOfNotNull(value)).map { readOperand(it, Type.UNKNOWN) }
+		return invalid(line, ErrorKind.INVALID_OPERAND, operator, target.receiver.type.sourceName, parts = parts)
+	}
+
+	/** [source] の式で計算した [value] を、代入先の型の値にして、[line] の行に書かれた [target] に入れる。[isValueUsed] が false なら、式の値が無いことがある。 */
+	private fun assignTarget(source: Expression, line: Int, target: Target, value: CheckedExpression, isValueUsed: Boolean): CheckedExpression {
+		val converted = target.type?.let { convertValue(source.line, value, it) } ?: value
+		return when (target) {
+			is Target.Variable -> {
+				flow -= setOf(target.variable)
+				CheckedExpression.Assign(line, target.variable, converted)
+			}
+			is Target.Field -> writeField(line, target, converted, isValueUsed)
+			is Target.Element -> {
+				if (!isValueUsed) return callSet(line, target, createOperand(source, converted))
+				// 式の値は、`set` の戻り値ではなく、代入した値にする。
+				calculateOnce(line) { fix ->
+					val result = fix(converted)
+					val call = callSet(line, target, createOperand(source, result))
+					CheckedExpression.WithTemporaries(line, listOf(call), result)
+				}
+			}
+			is Target.Constant, Target.Invalid -> CheckedExpression.Invalid(line, parts = null)
+		}
 	}
 
 	private fun checkNew(expression: Expression.New): CheckedExpression {
 		val line = expression.line
 		val symbol = scope.resolveDefinedClass(line, expression.className)
-		val constructor = symbol?.constructor
+		val constructors = symbol?.constructors
 		if (symbol?.isAbstract == true) report(line, ErrorKind.ABSTRACT_INSTANCE, symbol.name)
 		if (symbol?.kind == ClassKind.ENUM) report(line, ErrorKind.ENUM_INSTANCE, symbol.name)
 		val call = Expression.Call(line, symbol?.name.orEmpty(), expression.arguments)
-		if (constructor == null || symbol.kind == ClassKind.ENUM) return CheckedExpression.Invalid(line, checkUnknownArguments(call))
-		return checkArguments(call, constructor.parameters) { CheckedExpression.New(line, constructor, it) }
+		if (constructors == null || symbol.kind == ClassKind.ENUM) return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+		return selectCall(call, constructors) { constructor, operands -> createInstance(call, constructor, operands) }
 	}
+
+	private fun checkLiteral(literal: Expression.Literal): CheckedExpression {
+		val line = literal.line
+		val call = Expression.Call(line, LITERAL, literal.values.map { Argument(it.line, name = null, it) })
+		val found = scope.literals
+		val usable = found.functions.filter { canAccess(it.owner, it.access) }
+		if (usable.isEmpty() && !found.isUncertain) {
+			val function = found.functions.firstOrNull()
+			if (function == null) report(line, ErrorKind.UNKNOWN_FUNCTION, LITERAL) else checkAccess(line, function.owner, LITERAL, function.access)
+			return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+		}
+		val literals = FoundFunctions(usable, found.isUncertain, found.uncertainClasses)
+		return selectCall(call, functions = emptyList(), extensions = literals) { function, operands ->
+			scope.useFunctionOf(line, function.owner)
+			checkFunctionCall(call, function, operands = operands)
+		}
+	}
+
+	/**
+	 * [functions] から、[call] の引数を渡せる関数を選び、[create] で呼び出す式を作る。
+	 *
+	 * [create] には、選ぶために調べた引数も渡す。1 つしか無ければ、原因の分かるエラーを報告できるように、選ばずに null を渡す。
+	 * 渡せる関数が無ければ、[createFallback] の式を使う。それも null なら報告する。
+	 * [isUncertain] は、[functions] のほかにも同じ名前の関数があるかもしれなければ true。このときは、選べなくても報告しない。
+	 * [operands] は、すでに調べた引数。まだなら null。
+	 * [receiver] は、引数の前に計算する値。[extensions] は、[functions] に渡せるものが無いときに使う、[receiver] の値の拡張関数か、`:{...}` で呼び出す関数。
+	 */
+	private fun selectCall(
+		call: Expression.Call,
+		functions: List<Function>,
+		isUncertain: Boolean = false,
+		receiver: Operand? = null,
+		extensions: FoundFunctions = FoundFunctions(emptyList(), isUncertain = false),
+		createFallback: ((List<Operand>) -> CheckedExpression?)? = null,
+		operands: List<Operand>? = null,
+		create: (Function, List<Operand>?) -> CheckedExpression,
+	): CheckedExpression {
+		val line = call.line
+		val allFunctions = functions + extensions.functions
+		val isIncomplete = isUncertain || extensions.isUncertain
+		if (allFunctions.size == 1 && !isIncomplete && createFallback == null) return create(allFunctions.single(), operands)
+
+		val operands = operands ?: call.arguments.map { createOperand(it.value) }
+		val types = operands.map { it.type }
+		fun findCandidates(functions: List<Function>) = functions.mapNotNull { function ->
+			val match = matchArguments(line, call.name, call.arguments, function.writtenParameters)
+			if (match.errors.isNotEmpty()) return@mapNotNull null
+			Candidate(function, listOfNotNull(function.receiver) + call.arguments.map { match.parameters.getValue(it).type ?: Type.UNKNOWN })
+		}
+		var result = selectFunction(findCandidates(functions), types)
+		if (result == SelectionResult.None) result = selectFunction(findCandidates(extensions.functions), listOfNotNull(receiver?.type) + types)
+		if (result is SelectionResult.Selected) return create(result.function, operands)
+		if (result == SelectionResult.None) createFallback?.invoke(operands)?.let { return it }
+		useUncertainClasses(line, extensions)
+		// 間違いを直すと、選べるようになるかもしれない。
+		val isUnknown = isIncomplete || types.any { it == Type.UNKNOWN || (it as? Type.Reference)?.symbol?.hasUnknownInheritance == true }
+		if (!isUnknown) {
+			if (result is SelectionResult.Ambiguous) {
+				report(line, ErrorKind.AMBIGUOUS_FUNCTION, call.name, describe(result.functions))
+			} else {
+				report(line, ErrorKind.NO_MATCHING_FUNCTION, call.name, types.joinToString { it.sourceName }, describe(allFunctions))
+			}
+		}
+		val receiverValue = receiver?.let { readOperand(it, required = null) }
+		return CheckedExpression.Invalid(line, listOfNotNull(receiverValue).filterNot(::isSelf) + operands.map { readOperand(it, Type.UNKNOWN) })
+	}
+
+	/** 渡せるものが無かった [extensions] を定義しているかもしれないクラスを、[line] の行で使ったことにする。そのクラスの間違いのために決められないので、このファイルも実行できない。 */
+	private fun useUncertainClasses(line: Int, extensions: FoundFunctions) {
+		scope.uses += extensions.uncertainClasses.map { ClassUse(line, it) }
+	}
+
+	/** エラーに表示する、[functions] の一覧。 */
+	private fun describe(functions: List<Function>): String =
+		functions.joinToString { if (it.owner == scope.file) it.sourceSignature else "${it.owner.name}.${it.sourceSignature}" }
 
 	/** 使えないメンバーの式。[parts] は、[receiver] の後に計算する式。 */
 	private fun invalidMember(line: Int, receiver: CheckedExpression, parts: List<CheckedExpression> = emptyList()) =
@@ -1967,66 +2292,156 @@ internal class Checker(
 	private fun checkCall(call: Expression.Call): CheckedExpression {
 		val line = call.line
 		if (call.receiver != null) {
-			// 標準関数と同じ名前のメンバーは無い。
-			if (call.name == "format") return checkReceiver(line, call.receiver, call.isSafe) { checkFormat(call, it) }
 			val className = if (call.isSafe) null else findClassName(call.receiver)
-			if (className == null) return checkReceiver(line, call.receiver, call.isSafe) { checkMemberCall(call, it) }
-			val function = scope.resolve(call.receiver.line, className)?.let { findClassFunction(line, it, call.name) }
-				?: return CheckedExpression.Invalid(line, checkUnknownArguments(call))
-			return checkFunctionCall(call, function)
+			if (className != null && (call.name != "format" || scope.isClassName(className))) return checkClassCall(call, className)
+			// 数値リテラルは、選んだ拡張関数の型の値として読む。
+			if (call.receiver.isNumberLiteral && !call.isSafe) return checkMemberCall(call, createOperand(call.receiver))
+			return checkReceiver(line, call.receiver, call.isSafe) { checkMemberCall(call, createOperand(call.receiver, it)) }
 		}
-		if (call.name in declarations.callableFunctions) return checkOwnCall(call, declarations.callableFunctions[call.name])
-		val owner = scope.file.findFunctionOwner(call.name)
-		if (owner != null) return checkOwnCall(call, owner.functions[call.name])
-		return when (call.name) {
-			"print" -> checkArguments(call, listOf(FunctionParameter("value", type = null))) { (value) ->
-				when {
+		val name = call.name
+		val topLevel = declarations.topLevelFunctions
+		val found = scope.file.findFunctions(name)
+		if (name in topLevel && topLevel[name] == null || found.isUncertain) return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+		val functions = topLevel[name].orEmpty() + found.functions
+		val usable = functions.filter { function ->
+			when {
+				function.isTopLevel -> true
+				function.kind == FunctionKind.STATIC -> isInClass && !function.isAbstract && canAccess(function.owner, function.access)
+				else -> self != null && canAccess(function.owner, function.access)
+			}
+		}
+		val standardParameters = STANDARD_PARAMETERS[name]
+		val hasFunction = functions.isNotEmpty() || standardParameters != null
+		// 分からない親クラスに、優先する関数があるかもしれない。
+		val invoke = if (isUnknownInherited) null else {
+			createInvoke(call, findCallableType(name, isOptional = hasFunction), isOptional = hasFunction) { checkName(line, name) }
+		}
+		if (usable.isEmpty()) {
+			// ほかの関数に渡せるかも調べるときは、先に引数の型を決める。
+			val operands = if (invoke == null || !hasFunction) null else call.arguments.map { createOperand(it.value) }
+			if (standardParameters != null && (operands == null || acceptsStandard(call, operands, standardParameters))) {
+				return checkStandardCall(call, standardParameters, operands)
+			}
+			invoke?.invoke(operands)?.let { return it }
+			if (standardParameters != null) return checkStandardCall(call, standardParameters, operands)
+			// 使えない原因を報告する。
+			if (functions.isNotEmpty()) return checkOwnCall(call, functions.first(), operands)
+			val arguments = checkUnknownArguments(call)
+			if (!isUnknownInherited) report(line, ErrorKind.UNKNOWN_FUNCTION, name)
+			return CheckedExpression.Invalid(line, arguments)
+		}
+		val createFallback = if (standardParameters == null && invoke == null) null else { operands: List<Operand> ->
+			if (standardParameters != null && acceptsStandard(call, operands, standardParameters)) {
+				checkStandardCall(call, standardParameters, operands)
+			} else {
+				invoke?.invoke(operands)
+			}
+		}
+		return selectCall(call, usable, isUnknownInherited, createFallback = createFallback) { function, operands -> checkOwnCall(call, function, operands) }
+	}
+
+	/**
+	 * [call] の名前の値が、[type] の型で、`invoke` を持つかもしれなければ、それを呼び出す式を作る関数。持たなければ null。
+	 *
+	 * 作る関数には、すでに調べた引数を渡す。まだなら null を渡す。値は、[read] で、引数より先に調べたものとして読む。
+	 * `invoke` が無ければ、作る関数は、報告せずに null を返す。[isOptional] なら、呼び出せないときも null を返す。
+	 */
+	private fun createInvoke(
+		call: Expression.Call,
+		type: Type?,
+		isOptional: Boolean,
+		read: () -> CheckedExpression,
+	): ((List<Operand>?) -> CheckedExpression?)? {
+		if (type == null || !mayHaveFunction(INVOKE_NAME, type)) return null
+		val line = call.line
+		val start = flow
+		return { operands ->
+			val end = flow
+			flow = start
+			val target = call.receiver?.let { Expression.Member(line, it, call.name, isSafe = false) } ?: Expression.Variable(line, call.name)
+			val value = createOperand(target, read())
+			flow = end
+			callOperator(Modifier.OPERATOR, Expression.Call(line, INVOKE_NAME, call.arguments, target), value, operands, isOptional)
+		}
+	}
+
+	/** 名前だけで書いた [name] が表す値の型。値が無ければ null。[isOptional] なら、使えない値も無いものとする。分からなければ [Type.UNKNOWN]。 */
+	private fun findCallableType(name: String, isOptional: Boolean): Type? {
+		constants[name]?.let { return it.type }
+		if (isStoredValue(name)) return accessorField?.knownType ?: Type.UNKNOWN
+		variables[name]?.let { return flow.types[it] ?: it.type }
+		val members = findOwnMembers(name).filter { !isOptional || canAccess(it.owner, it.access) && if (it.isClassMember) isInClass else self != null }
+		return when {
+			members.isNotEmpty() -> findCallableType(members)
+			findUnevaluatedConstant(name) != null -> Type.UNKNOWN
+			isOptional -> null
+			name in unusableParameters -> Type.UNKNOWN
+			else -> topLevelVariables[name]?.type
+		}
+	}
+
+	/** 同じ名前の [members] が表す値の型。[members] が無ければ null、1 つに決まらないか、まだ分からなければ [Type.UNKNOWN]。 */
+	private fun findCallableType(members: List<MemberSymbol>): Type? = when (val member = members.singleOrNull()) {
+		is FieldSymbol -> if (member == untypedField) null else member.knownType ?: Type.UNKNOWN
+		is ConstantSymbol -> member.takeIf { it.isEvaluated }?.value?.type ?: Type.UNKNOWN
+		null -> if (members.isEmpty()) null else Type.UNKNOWN
+	}
+
+	/** 引数が [parameters] の標準関数に、[operands] を渡せるか。型の分からない値があれば true。 */
+	private fun acceptsStandard(call: Expression.Call, operands: List<Operand>, parameters: List<FunctionParameter>): Boolean {
+		if (matchArguments(call.line, call.name, call.arguments, parameters).errors.isNotEmpty()) return false
+		val types = operands.map { it.type }
+		if (Type.UNKNOWN in types) return true
+		val numberFunction = NUMBER_FUNCTIONS[call.name]
+		return when {
+			numberFunction != null -> types.reduce { type, other -> type commonWith other ?: Type.UNKNOWN }.let { numberFunction.accepts(it) }
+			call.name == "print" -> types.none { it.isNullable }
+			else -> types.all { it == Type.STRING }
+		}
+	}
+
+	/** 引数が [parameters] の標準関数の呼び出し。[operands] は、すでに調べた引数。まだなら null。 */
+	private fun checkStandardCall(
+		call: Expression.Call,
+		parameters: List<FunctionParameter>,
+		operands: List<Operand>? = null,
+	): CheckedExpression {
+		val line = call.line
+		val numberFunction = NUMBER_FUNCTIONS[call.name]
+		if (numberFunction != null) return checkNumberFunction(call, numberFunction, parameters, operands)
+		return checkArguments(call, parameters, operands = operands) { (value) ->
+			when (call.name) {
+				"print" -> when {
 					value.type.isNullable -> invalid(value.line, ErrorKind.NULLABLE_VALUE, value.type.sourceName, parts = listOf(value))
 					else -> CheckedExpression.Print(line, convertToText(value))
 				}
-			}
-			"run" -> checkArguments(call, listOf(FunctionParameter("command", Type.STRING))) { (command) ->
-				CheckedExpression.Run(line, command, locals.commandText)
-			}
-			"runOrThrow" -> checkArguments(call, listOf(FunctionParameter("command", Type.STRING))) { (command) ->
-				CheckedExpression.RunOrThrow(line, command)
-			}
-			"test" -> checkArguments(call, listOf(FunctionParameter("condition", Type.STRING))) { (condition) ->
-				checkTest(line, condition)
-			}
-			"max" -> checkNumberFunction(call, NumberFunction.MAX)
-			"min" -> checkNumberFunction(call, NumberFunction.MIN)
-			"floorDiv" -> checkNumberFunction(call, NumberFunction.FLOOR_DIV)
-			"floorMod" -> checkNumberFunction(call, NumberFunction.FLOOR_MOD)
-			else -> {
-				val arguments = checkUnknownArguments(call)
-				if (!isUnknownInherited) report(line, ErrorKind.UNKNOWN_FUNCTION, call.name)
-				CheckedExpression.Invalid(line, arguments)
+				"run" -> CheckedExpression.Run(line, value, locals.commandText)
+				"runOrThrow" -> CheckedExpression.RunOrThrow(line, value)
+				"test" -> checkTest(line, value)
+				else -> error("${call.name} is not a standard function")
 			}
 		}
 	}
 
-	/** 名前だけで書かれた、このファイルか親クラスの [function] の呼び出しを調べる。間違いがあって呼び出し方が分からなければ、[function] は null。 */
-	private fun checkOwnCall(call: Expression.Call, function: Function?): CheckedExpression {
+	/** 名前だけで書かれた、このファイルか親クラスの [function] の呼び出しを調べる。使えなければ報告する。[operands] は、すでに調べた引数。まだなら null。 */
+	private fun checkOwnCall(call: Expression.Call, function: Function, operands: List<Operand>?): CheckedExpression {
 		val line = call.line
 		val self = self
-		if (function == null || isUncertain(scope.file, function.owner, function.access)) {
-			return CheckedExpression.Invalid(line, checkUnknownArguments(call))
-		}
+		if (isUncertain(scope.file, function.owner, function.access)) return CheckedExpression.Invalid(line, readArguments(call, operands))
 		if (function.kind == FunctionKind.STATIC) {
 			// トップレベルの `fun` は、どこからでも名前だけで呼び出せる。
-			if (function.name !in function.owner.functions) return checkFunctionCall(call, function)
+			if (function.isTopLevel) return checkFunctionCall(call, function, operands = operands)
 			val canCall = canCallStatic(line, scope.file, function)
-			if (canCall && isInClass) return checkFunctionCall(call, function)
+			if (canCall && isInClass) return checkFunctionCall(call, function, operands = operands)
 			if (canCall) reportMissingClassName(line, function.name)
-			return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+			return CheckedExpression.Invalid(line, readArguments(call, operands))
 		}
 		if (self == null) {
 			reportInstanceUse(line, call.name)
-			return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+			return CheckedExpression.Invalid(line, readArguments(call, operands))
 		}
 		checkAccess(line, function.owner, function.name, function.access)
-		return checkFunctionCall(call, function, CheckedExpression.Variable(line, self))
+		return checkFunctionCall(call, function, CheckedExpression.Variable(line, self), operands)
 	}
 
 	/** コンストラクターの最初の行を除く場所に書かれた、`super` の呼び出しを調べる。 */
@@ -2036,10 +2451,20 @@ internal class Checker(
 		val call = Expression.Call(line, name ?: "super", superCall.arguments)
 		if (name == null) return invalid(line, ErrorKind.MISPLACED_SUPER_CALL, parts = checkUnknownArguments(call))
 		val self = self ?: return invalid(line, ErrorKind.INSTANCE_IN_STATIC, "super", parts = checkUnknownArguments(call))
-		val owner = scope.file.findParentFunctionOwner(name)
-		if (owner == null && !isUnknownInherited) report(line, ErrorKind.UNKNOWN_MEMBER, scope.file.parent?.name ?: "super", name)
-		val function = owner?.functions?.get(name)?.takeUnless { isUncertain(scope.file, owner, it.access) }
-			?: return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+		val found = scope.file.findParentFunctions(name)
+		val isMissing = found.functions.isEmpty() && !found.isUncertain
+		if (isMissing && !isUnknownInherited) report(line, ErrorKind.UNKNOWN_MEMBER, scope.file.parent?.name ?: "super", name)
+		if (found.functions.isEmpty() || found.isUncertain) return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+		val usable = found.functions.filter { it.kind != FunctionKind.STATIC && canAccess(it.owner, it.access) }
+		if (usable.isEmpty()) return checkSuperCall(call, found.functions.first(), self, operands = null)
+		return selectCall(call, usable, isUnknownInherited) { function, operands -> checkSuperCall(call, function, self, operands) }
+	}
+
+	/** 親クラスの [function] の、`super` を付けた呼び出しを調べる。使えなければ報告する。[operands] は、すでに調べた引数。まだなら null。 */
+	private fun checkSuperCall(call: Expression.Call, function: Function, self: LocalVariable, operands: List<Operand>?): CheckedExpression {
+		val line = call.line
+		val name = function.name
+		if (isUncertain(scope.file, function.owner, function.access)) return CheckedExpression.Invalid(line, checkUnknownArguments(call))
 		if (function.kind == FunctionKind.STATIC) {
 			reportStaticThroughInstance(line, function.owner, name)
 			return CheckedExpression.Invalid(line, checkUnknownArguments(call))
@@ -2050,34 +2475,148 @@ internal class Checker(
 			if (isUnknownInherited) return CheckedExpression.Invalid(line, checkUnknownArguments(call))
 			report(line, ErrorKind.ABSTRACT_SUPER_CALL, name)
 		}
-		return checkArguments(call, function.parameters, CheckedExpression.Variable(line, self)) {
+		return checkArguments(call, function.parameters, CheckedExpression.Variable(line, self), operands) {
 			CheckedExpression.Call(line, function, it, isSuper = true)
 		}
 	}
 
-	/** [receiver] は、インスタンスの関数を呼び出す値。ほかの関数では null。 */
-	private fun checkFunctionCall(call: Expression.Call, function: Function, receiver: CheckedExpression? = null): CheckedExpression {
+	/** [receiver] は、インスタンスの関数か拡張関数を呼び出す値。ほかの関数では null。[operands] は、すでに調べた引数。まだなら null。 */
+	private fun checkFunctionCall(
+		call: Expression.Call,
+		function: Function,
+		receiver: CheckedExpression? = null,
+		operands: List<Operand>? = null,
+	): CheckedExpression {
 		fun check(receiver: CheckedExpression?) =
-			checkArguments(call, function.parameters, receiver) { CheckedExpression.Call(call.line, function, it) }
+			checkArguments(call, function.parameters, receiver, operands) { CheckedExpression.Call(call.line, function, it) }
 		// 省略された引数の値も、[receiver] から読む。
 		val readsReceiver = function.parameters.any { it.copiedField != null }
-		return if (receiver != null && readsReceiver) fixReceiver(call.line, receiver, ::check) else check(receiver)
+		return if (receiver != null && readsReceiver) calculateOnce(call.line) { fix -> check(fix(receiver)) } else check(receiver)
 	}
 
-	/** 値 [receiver] の関数の呼び出しを調べる。 */
-	private fun checkMemberCall(call: Expression.Call, receiver: CheckedExpression): CheckedExpression {
-		val line = call.line
-		val symbol = findMemberOwner(line, receiver)
-		val owner = symbol?.findFunctionOwner(call.name)
-		val function = owner?.functions?.get(call.name)?.takeUnless { isUncertain(symbol, owner, it.access) }
-		if (symbol != null && owner == null) reportUnknownMember(line, symbol, call.name)
-		if (function == null) return invalidMember(line, receiver, checkUnknownArguments(call))
-		if (function.kind == FunctionKind.STATIC) {
-			if (canCallStatic(line, symbol, function)) reportStaticThroughInstance(line, function.owner, call.name)
-			return invalidMember(line, receiver, checkUnknownArguments(call))
+	/** 値 [receiver] のメソッドか拡張関数の呼び出しを調べる。 */
+	private fun checkMemberCall(call: Expression.Call, receiver: Operand): CheckedExpression {
+		val name = call.name
+		val type = receiver.type
+		val symbol = (type as? Type.Reference)?.symbol
+		val found = symbol?.findFunctions(name) ?: FoundFunctions(emptyList(), isUncertain = false)
+		val foundExtensions = findExtensions(name, type)
+		val usableExtensions = foundExtensions.functions.filter { canAccess(it.owner, it.access) }
+		val extensions = FoundFunctions(usableExtensions, foundExtensions.isUncertain, foundExtensions.uncertainClasses)
+		val canCall = type != Type.UNKNOWN && !type.isNullable && !found.isUncertain
+		val isUncertain = symbol != null && hasUnknownMembers(symbol)
+		val hasFunction = found.functions.isNotEmpty() || foundExtensions.functions.isNotEmpty()
+		// 間違いのために分からない関数があれば、それを呼び出すつもりだったかもしれない。
+		val invoke = if (symbol == null || !canCall || isUncertain || foundExtensions.isUncertain) null else {
+			val fields = symbol.findMembers(name).filter { !hasFunction || !it.isClassMember && canAccess(it.owner, it.access) }
+			createInvoke(call, findCallableType(fields), isOptional = hasFunction) {
+				val value = readOperand(receiver, required = null)
+				val field = findFieldOf(call.line, value, name)
+				if (field is Target.Field) readField(call.line, field) else invalidMember(call.line, value)
+			}
 		}
-		checkAccess(line, function.owner, function.name, function.access)
-		return checkFunctionCall(call, function, receiver)
+		// 標準の `format` は、同じ名前のメソッドの無い値で使う。
+		val canFormat = name == "format" && found.functions.isEmpty() && !found.isUncertain
+		if (canFormat && usableExtensions.isEmpty() && !extensions.isUncertain && invoke == null) return checkFormat(call, readOperand(receiver, required = null))
+
+		val methods = found.functions.filter { it.kind != FunctionKind.STATIC && canAccess(it.owner, it.access) }
+		val isFormattable = canFormat && (type == Type.FLOAT || type == Type.DOUBLE)
+		if (!canCall || methods.isEmpty() && usableExtensions.isEmpty() && !isFormattable) {
+			val operands = if (invoke == null || !hasFunction) null else call.arguments.map { createOperand(it.value) }
+			return invoke?.invoke(operands) ?: checkUnusableCall(call, readOperand(receiver, required = null), found, foundExtensions, operands)
+		}
+		val createFallback = when {
+			isFormattable -> { operands: List<Operand> ->
+				if (acceptsFormat(call, operands)) checkFormat(call, readOperand(receiver, required = null), operands) else null
+			}
+			else -> invoke
+		}
+		return selectCall(call, methods, isUncertain, receiver, extensions, createFallback) { function, operands ->
+			callFunctionOf(call, receiver, function, operands)
+		}
+	}
+
+	/** 値 [receiver] のメソッドか拡張関数から選んだ [function] を呼び出す式。[operands] は、すでに調べた引数。まだなら null。 */
+	private fun callFunctionOf(call: Expression.Call, receiver: Operand, function: Function, operands: List<Operand>?): CheckedExpression {
+		val target = function.receiver ?: return checkFunctionCall(call, function, readOperand(receiver, required = null), operands)
+		scope.useFunctionOf(call.line, function.owner)
+		return checkFunctionCall(call, function, convertValue(call.line, readOperand(receiver, target), target), operands)
+	}
+
+	/** 値 [receiver] から使えるものが無い [call] を、原因を報告して調べる。[found] は同じ名前のメソッド、[extensions] は拡張関数で、どちらも使えないものを含む。[operands] は、すでに調べた引数。まだなら null。 */
+	private fun checkUnusableCall(
+		call: Expression.Call,
+		receiver: CheckedExpression,
+		found: FoundFunctions,
+		extensions: FoundFunctions,
+		operands: List<Operand>?,
+	): CheckedExpression {
+		val line = call.line
+		val name = call.name
+		val type = receiver.type
+		val hasUnknownExtension = extensions.isUncertain && type != Type.UNKNOWN && !type.isNullable
+		if (hasUnknownExtension) useUncertainClasses(line, extensions)
+		if (found.isUncertain || hasUnknownExtension) return invalidMember(line, receiver, readArguments(call, operands))
+		val function = found.functions.firstOrNull()
+		val extension = extensions.functions.firstOrNull()
+		if (function == null && extension != null && type != Type.UNKNOWN && !type.isNullable) {
+			checkAccess(line, extension.owner, name, extension.access)
+			return invalidMember(line, receiver, readArguments(call, operands))
+		}
+		val symbol = findMemberOwner(line, receiver)
+		if (symbol != null && function == null) reportUnknownMember(line, symbol, name)
+		if (symbol == null || function == null || isUncertain(symbol, function.owner, function.access)) {
+			return invalidMember(line, receiver, readArguments(call, operands))
+		}
+		if (function.kind == FunctionKind.STATIC) {
+			if (canCallStatic(line, symbol, function)) reportStaticThroughInstance(line, function.owner, name)
+			return invalidMember(line, receiver, readArguments(call, operands))
+		}
+		checkAccess(line, function.owner, name, function.access)
+		return checkFunctionCall(call, function, receiver, operands)
+	}
+
+	/** [type] の値を拡張する、このファイルから見える拡張関数 [name]。アクセス修飾子のために使えないものも含む。nullable 型では、null を除いた型の値を拡張するもの。 */
+	private fun findExtensions(name: String, type: Type): FoundFunctions {
+		val topLevel = declarations.topLevelExtensions
+		val found = scope.findExtensions(name)
+		val functions = (topLevel[name].orEmpty() + found.functions).filter { function ->
+			val receiver = function.receiver
+			receiver != null && (type.withoutNull == receiver || type.withoutNull widensTo receiver)
+		}
+		return FoundFunctions(functions, found.isUncertain || name in topLevel && topLevel[name] == null, found.uncertainClasses)
+	}
+
+	/** クラス [className] を通した、`main` か `static` の関数の呼び出しを調べる。 */
+	private fun checkClassCall(call: Expression.Call, className: String): CheckedExpression {
+		val line = call.line
+		val name = call.name
+		val symbol = scope.resolve(call.receiver?.line ?: line, className) ?: return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+		if (name == "main" && !symbol.isBuiltIn) {
+			return symbol.main?.let { checkFunctionCall(call, it) } ?: CheckedExpression.Invalid(line, checkUnknownArguments(call))
+		}
+		val found = symbol.findFunctions(name)
+		if (found.isUncertain) return CheckedExpression.Invalid(line, checkUnknownArguments(call))
+		val functions = found.functions.filter { it.kind == FunctionKind.STATIC }
+		val usable = functions.filter { !it.isAbstract && canAccess(it.owner, it.access) }
+		val isUncertain = hasUnknownMembers(symbol)
+		val hasFunction = found.functions.isNotEmpty()
+		val members = symbol.findMembers(name).filter { !hasFunction || it.isClassMember && canAccess(it.owner, it.access) }
+		val invoke = if (isUncertain || call.receiver == null) null else createInvoke(call, findCallableType(members), isOptional = hasFunction) {
+			readTarget(line, findClassMember(Expression.Member(line, call.receiver, name, isSafe = false), className))
+		}
+		if (usable.isNotEmpty()) {
+			return selectCall(call, usable, isUncertain, createFallback = invoke) { function, operands -> checkFunctionCall(call, function, operands = operands) }
+		}
+		val operands = if (invoke == null || !hasFunction) null else call.arguments.map { createOperand(it.value) }
+		invoke?.invoke(operands)?.let { return it }
+
+		// 使えない原因を報告する。
+		val function = functions.firstOrNull() ?: found.functions.firstOrNull()
+		if (function == null || !isUncertain(symbol, function.owner, function.access)) {
+			if (function?.kind == FunctionKind.STATIC) canCallStatic(line, symbol, function) else reportUnknownMember(line, symbol, name)
+		}
+		return CheckedExpression.Invalid(line, readArguments(call, operands))
 	}
 
 	/**
@@ -2118,16 +2657,6 @@ internal class Checker(
 		return Target.Invalid
 	}
 
-	/** [symbol] を通して呼び出せる、`main` か `static` の関数 [name]。無ければ、報告済みの場合を除いて報告し、null を返す。 */
-	private fun findClassFunction(line: Int, symbol: ClassSymbol, name: String): Function? {
-		if (name == "main" && !symbol.isBuiltIn) return symbol.main
-		val owner = symbol.findFunctionOwner(name)
-		val function = owner?.functions?.get(name)?.takeUnless { isUncertain(symbol, owner, it.access) }
-		if (function?.kind == FunctionKind.STATIC) return function.takeIf { canCallStatic(line, symbol, it) }
-		if (owner == null || function != null) reportUnknownMember(line, symbol, name)
-		return null
-	}
-
 	/** [symbol] の `static` の関数 [function] を、このファイルから呼び出せるか。呼び出せなければ、報告済みの場合を除いて報告する。 */
 	private fun canCallStatic(line: Int, symbol: ClassSymbol, function: Function): Boolean {
 		if (!checkAccess(line, function.owner, function.name, function.access)) return false
@@ -2145,19 +2674,27 @@ internal class Checker(
 		report(line, ErrorKind.STATIC_THROUGH_INSTANCE, name, "${owner.shortName}.$name")
 
 	/** 2 つの引数の型を、二項演算と同じ規則で揃える。 */
-	private fun checkNumberFunction(call: Expression.Call, function: NumberFunction): CheckedExpression {
+	private fun checkNumberFunction(
+		call: Expression.Call,
+		function: NumberFunction,
+		parameters: List<FunctionParameter>,
+		checkedOperands: List<Operand>?,
+	): CheckedExpression {
 		val line = call.line
 		val canWiden = !function.isIntegerOnly
 		return checkArguments(
 			call,
-			listOf(FunctionParameter("a", type = null), FunctionParameter("b", type = null)),
-			checkValues = { (first, second), _ -> checkOperands(first, second, canWiden) },
+			parameters,
+			checkValues = { arguments, _ ->
+				val (left, right) = checkedOperands ?: arguments.map { createOperand(it) }
+				readOperands(left, right, canWiden)
+			},
 		) { operands ->
 			val (left, right) = operands
 			val type = left.type commonWith right.type
 			when {
 				operands.any { it.type == Type.UNKNOWN } -> CheckedExpression.Invalid(line, operands)
-				type == null || !type.isNumber || !canWiden && !type.isInteger -> invalid(
+				type == null || !function.accepts(type) -> invalid(
 					line, ErrorKind.INVALID_OPERANDS,
 					call.name, left.type.sourceName, right.type.sourceName,
 					parts = operands,
@@ -2167,15 +2704,19 @@ internal class Checker(
 		}
 	}
 
-	/** [value] の後に書かれた `format` の呼び出しを調べる。 */
-	private fun checkFormat(call: Expression.Call, value: CheckedExpression): CheckedExpression {
+	/** 標準の `format` に、[operands] を渡せるか。型の分からない値があれば true。 */
+	private fun acceptsFormat(call: Expression.Call, operands: List<Operand>): Boolean =
+		matchArguments(call.line, call.name, call.arguments, FORMAT_PARAMETERS).errors.isEmpty() && operands.all { it.type == Type.INT || it.type == Type.UNKNOWN }
+
+	/** [value] の後に書かれた、標準の `format` の呼び出しを調べる。[operands] は、すでに調べた引数。まだなら null。 */
+	private fun checkFormat(call: Expression.Call, value: CheckedExpression, operands: List<Operand>? = null): CheckedExpression {
 		val line = call.line
 		val type = value.type
 		if (type != Type.UNKNOWN && type != Type.FLOAT && type != Type.DOUBLE) {
 			report(line, ErrorKind.INVALID_OPERAND, call.name, type.sourceName)
 			return CheckedExpression.Invalid(line, listOf(value) + checkUnknownArguments(call))
 		}
-		val result = checkArguments(call, listOf(FunctionParameter("digits", Type.INT))) { (digits) ->
+		val result = checkArguments(call, FORMAT_PARAMETERS, operands = operands) { (digits) ->
 			if (type == Type.UNKNOWN || digits.type == Type.UNKNOWN) {
 				CheckedExpression.Invalid(line, listOf(digits))
 			} else {
@@ -2197,26 +2738,36 @@ internal class Checker(
 	 * 引数を [parameters] の型の値にして、[parameters] の順に [create] に渡す。当てはめられなければ、エラーを報告する。
 	 *
 	 * [receiver] があれば、最初に計算する値として、引数の前に加える。[FunctionParameter.copiedField] のある引数があれば、[receiver] は変数にする。
+	 * [operands] は、関数を選ぶために、すでに調べた引数。まだなら null。
 	 * [checkValues] は、書かれた順の引数の式と、それぞれに対応する [parameters] の要素を受け取り、式を順に調べる。
 	 */
 	private fun checkArguments(
 		call: Expression.Call,
 		parameters: List<FunctionParameter>,
 		receiver: CheckedExpression? = null,
+		operands: List<Operand>? = null,
 		checkValues: (List<Expression>, List<FunctionParameter>) -> List<CheckedExpression> = { expressions, targets ->
-			expressions.zip(targets) { expression, target -> checkValue(expression, target.type) }
+			operands?.zip(targets) { operand, target ->
+				val type = target.type
+				val value = readOperand(operand, type)
+				if (type == null) value else convertValue(operand.expression.line, value, type)
+			} ?: expressions.zip(targets) { expression, target -> checkValue(expression, target.type) }
 		},
 		create: (List<CheckedExpression>) -> CheckedExpression,
 	): CheckedExpression {
 		val line = call.line
-		val matched = matchArguments(call, parameters)
-			?: return CheckedExpression.Invalid(line, listOfNotNull(receiver).filterNot(::isSelf) + checkUnknownArguments(call))
+		val match = matchArguments(line, call.name, call.arguments, parameters)
+		if (match.errors.isNotEmpty()) {
+			for (error in match.errors) report(error.line, error.kind, *error.args)
+			val values = readArguments(call, operands)
+			return CheckedExpression.Invalid(line, listOfNotNull(receiver).filterNot(::isSelf) + values)
+		}
 
 		// 計算する順に並べる。デフォルト値は、書かれた引数の後に計算する。
 		val values = linkedMapOf<FunctionParameter, CheckedExpression>()
 		val receiverParameter = receiver?.let { FunctionParameter("this", it.type) }
 		if (receiverParameter != null) values[receiverParameter] = receiver
-		val targets = call.arguments.map(matched::getValue)
+		val targets = call.arguments.map(match.parameters::getValue)
 		values += targets.zip(checkValues(call.arguments.map { it.value }, targets))
 		for (parameter in parameters) {
 			if (parameter in values) continue
@@ -2227,60 +2778,38 @@ internal class Checker(
 			}
 		}
 
-		// 定数と `this` は、いつ計算しても結果が変わらない。
-		val ordered = values.filterValues { it !is CheckedExpression.Constant && !isSelf(it) }.keys.toList()
+		val ordered = values.filterValues { it.dependsOnOrder }.keys.toList()
 		val allParameters = listOfNotNull(receiverParameter) + parameters
 		if (ordered == allParameters.filter { it in ordered }) return create(allParameters.map(values::getValue))
 
-		val temporaries = ordered.map { parameter ->
-			val value = values.getValue(parameter)
-			val variable = locals.add(value.type, isReadOnly = true)
-			values[parameter] = CheckedExpression.Variable(value.line, variable)
-			CheckedExpression.Assign(value.line, variable, value)
+		return calculateInOrder(line, ordered.map(values::getValue)) { variables ->
+			values += ordered.zip(variables)
+			create(allParameters.map(values::getValue))
 		}
-		return CheckedExpression.WithTemporaries(line, temporaries, create(allParameters.map(values::getValue)))
 	}
 
-	/** 名前付きの引数を先に、残りを順に、[parameters] に当てはめる。間違いがあれば、報告して null を返す。 */
-	private fun matchArguments(
-		call: Expression.Call,
-		parameters: List<FunctionParameter>,
-	): Map<Argument, FunctionParameter>? {
-		val errorCount = scope.errors.size
-		val matched = mutableMapOf<Argument, FunctionParameter>()
-		val (positional, named) = call.arguments.partition { it.name == null }
-		for (argument in named) {
-			val name = argument.name.orEmpty()
-			val parameter = parameters.find { it.name == name }
-			if (parameter == null) {
-				report(argument.line, ErrorKind.UNKNOWN_ARGUMENT, call.name, name)
-			} else if (parameter in matched.values) {
-				report(argument.line, ErrorKind.DUPLICATE_ARGUMENT, call.name, name)
-			} else {
-				matched[argument] = parameter
-			}
-		}
+	/** 計算する順番によって、結果が変わることがあるか。定数と `this` は、いつ計算しても変わらない。 */
+	private val CheckedExpression.dependsOnOrder: Boolean
+		get() = this !is CheckedExpression.Constant && !isSelf(this)
 
-		val rest = parameters - matched.values.toSet()
-		val extra = positional.getOrNull(rest.size)
-		if (extra != null) {
-			report(
-				extra.line, ErrorKind.TOO_MANY_ARGUMENTS,
-				call.name, "${parameters.size}", "${call.arguments.size}",
-			)
-		}
-		matched += positional.zip(rest)
-		val missing = rest.drop(positional.size).filter { it.default == null && it.copiedField == null }
-		// 名前の間違いがあれば、その引数に渡すつもりだったかもしれない。
-		if (missing.isNotEmpty() && scope.errors.size == errorCount) {
-			report(call.line, ErrorKind.MISSING_ARGUMENT, call.name, missing.joinToString { it.name })
-		}
-		return matched.takeIf { scope.errors.size == errorCount }
+	/** [values] をこの順に計算して変数に入れてから、[create] がその変数から作った式を計算する式。 */
+	private fun calculateInOrder(
+		line: Int,
+		values: List<CheckedExpression>,
+		create: (List<CheckedExpression>) -> CheckedExpression,
+	): CheckedExpression {
+		val variables = values.map { locals.add(it.type, isReadOnly = true) }
+		val temporaries = variables.zip(values) { variable, value -> CheckedExpression.Assign(value.line, variable, value) }
+		return CheckedExpression.WithTemporaries(line, temporaries, create(temporaries.map { CheckedExpression.Variable(it.line, it.variable) }))
 	}
 
 	/** どの引数に渡す値か分からない式を調べる。 */
 	private fun checkUnknownArguments(call: Expression.Call): List<CheckedExpression> =
 		call.arguments.map { checkValue(it.value, Type.UNKNOWN) }
+
+	/** 使えない [call] の引数の式。[operands] は、すでに調べた引数。まだなら null。 */
+	private fun readArguments(call: Expression.Call, operands: List<Operand>?): List<CheckedExpression> =
+		operands?.map { readOperand(it, Type.UNKNOWN) } ?: checkUnknownArguments(call)
 
 	/** エラーを報告する。[parts] は [CheckedExpression.Invalid.parts] になる。 */
 	private fun invalid(
@@ -2298,10 +2827,13 @@ internal class Checker(
 
 /** 代入か増減の対象。 */
 private sealed interface Target {
-	class Variable(val variable: LocalVariable) : Target
+	class Variable(val variable: LocalVariable, val name: String) : Target
 
 	/** インスタンス [receiver] の [field]。`static` 変数では、[receiver] は null。[isStoredValue] なら、`get` と `set` の中の `field` や `instance.名前` のように、`get` と `set` を通さず、保存されている値を使う。 */
 	data class Field(val receiver: CheckedExpression?, val field: FieldSymbol, val isStoredValue: Boolean) : Target
+
+	/** [receiver] の値の `a[i]`。読み取りでは `get`、代入では `set` を呼び出す。 */
+	class Element(val receiver: Operand, val indices: List<Operand>) : Target
 
 	/** クラス定数。代入はできない。 */
 	class Constant(val constant: ConstantSymbol) : Target
@@ -2309,6 +2841,35 @@ private sealed interface Target {
 	/** 間違いを報告済みで、何に代入するつもりだったか分からない。 */
 	data object Invalid : Target
 }
+
+/**
+ * 関数か演算子に渡す値の [expression] を調べた結果。[start] はこの値を計算する前の状態で、[end] は次の値を調べ始める状態。
+ *
+ * [checked] は、接尾辞の無い数値リテラルか、それを選ぶことのある式では null。渡す先の型が決まってから読むので、[type] は `int` か `float` とみなす。
+ */
+private class Operand(val expression: Expression, val type: Type, val checked: CheckedExpression?, val start: Flow, val end: Flow = start)
+
+/** 2 つの数値を計算する標準関数。 */
+private val NUMBER_FUNCTIONS: Map<String, NumberFunction> = mapOf(
+	"max" to NumberFunction.MAX,
+	"min" to NumberFunction.MIN,
+	"floorDiv" to NumberFunction.FLOOR_DIV,
+	"floorMod" to NumberFunction.FLOOR_MOD,
+)
+
+/** 名前だけで呼び出せる標準関数の引数。 */
+private val STANDARD_PARAMETERS: Map<String, List<FunctionParameter>> = mapOf(
+	"print" to listOf(FunctionParameter("value", type = null)),
+	"run" to listOf(FunctionParameter("command", Type.STRING)),
+	"runOrThrow" to listOf(FunctionParameter("command", Type.STRING)),
+	"test" to listOf(FunctionParameter("condition", Type.STRING)),
+) + NUMBER_FUNCTIONS.mapValues { listOf(FunctionParameter("a", type = null), FunctionParameter("b", type = null)) }
+
+/** 標準の `format` の引数。 */
+private val FORMAT_PARAMETERS = listOf(FunctionParameter("digits", Type.INT))
+
+/** 両側を [type] に揃えた後、計算できるか。 */
+private fun NumberFunction.accepts(type: Type): Boolean = if (isIntegerOnly) type.isInteger else type.isNumber
 
 /** インスタンスではなく、クラスのものか。 */
 private val MemberSymbol.isClassMember: Boolean
@@ -2319,6 +2880,9 @@ private const val INITIALIZER_NAME = "init::static"
 
 /** `get` と `set` の中で、フィールドに保存されている値を表す名前。 */
 private const val STORED_VALUE_NAME = "field"
+
+/** `a()` で呼び出す関数の名前。 */
+private const val INVOKE_NAME = "invoke"
 
 private fun CheckedExpression.convertTo(target: Type): CheckedExpression =
 	if (type == target) this else CheckedExpression.Convert(line, target, this)
@@ -2344,10 +2908,19 @@ private val Expression.literalType: Type?
 		else -> null
 	}
 
+/** 宣言で値が入り、その後は代入できない変数か。 */
+private val LocalVariable.isFixed: Boolean
+	get() = isReadOnly && hasInitialValue
+
+/** 数値リテラルか、それに符号だけが付いた式か。 */
+private val Expression.isNumberLiteral: Boolean
+	get() = this is Expression.NumberLiteral || this is Expression.Unary && operator.isSign && value.isNumberLiteral
+
 private val UnaryOperator.isSign: Boolean
 	get() = this == UnaryOperator.NEGATE || this == UnaryOperator.PLUS
 
 private fun UnaryOperator.accepts(type: Type): Boolean = when (this) {
+	UnaryOperator.LENGTH -> false
 	UnaryOperator.NOT -> type == Type.BOOL
 	UnaryOperator.COMPLEMENT -> type.isInteger
 	UnaryOperator.NEGATE, UnaryOperator.PLUS -> type.isNumber
@@ -2363,6 +2936,18 @@ private val BinaryOperator.isShift: Boolean
 private val BinaryOperator.isEquality: Boolean
 	get() = rank == BinaryOperator.EQUAL.rank
 
+
+/** 左側が [left]、右側が [right] の計算で使う型。用意されている計算ができなければ null。 */
+private fun BinaryOperator.findType(left: Type, right: Type): Type? {
+	val type = when {
+		!isShift -> left commonWith right
+		// シフトでは、右側は `int` のままで、結果は左側の型になる。
+		right == Type.INT -> left
+		else -> null
+	}
+	return type?.takeIf { accepts(it) }
+}
+
 /** 自動変換で両側を [type] に揃えた後、計算できるか。シフトでは、[type] は左側の型。オブジェクトの比較は含まない。 */
 private fun BinaryOperator.accepts(type: Type): Boolean = when (this) {
 	BinaryOperator.ADD -> type.isNumber || type == Type.STRING
@@ -2373,7 +2958,9 @@ private fun BinaryOperator.accepts(type: Type): Boolean = when (this) {
 	BinaryOperator.AND, BinaryOperator.XOR, BinaryOperator.OR,
 	-> type.isInteger
 	BinaryOperator.EQUAL, BinaryOperator.NOT_EQUAL -> true
-	BinaryOperator.SAME, BinaryOperator.NOT_SAME -> false
+	BinaryOperator.SAME, BinaryOperator.NOT_SAME,
+	BinaryOperator.RANGE, BinaryOperator.RANGE_UNTIL, BinaryOperator.IN, BinaryOperator.NOT_IN,
+	-> false
 	BinaryOperator.LESS, BinaryOperator.LESS_OR_EQUAL, BinaryOperator.GREATER, BinaryOperator.GREATER_OR_EQUAL,
 	-> type.isNumber || type == Type.CHAR
 	BinaryOperator.LOGICAL_AND, BinaryOperator.LOGICAL_OR -> type == Type.BOOL

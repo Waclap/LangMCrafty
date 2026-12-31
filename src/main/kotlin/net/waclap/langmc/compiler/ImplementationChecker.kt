@@ -29,13 +29,14 @@ internal class ImplementationChecker(private val scope: FileScope, private val d
 			declarations.generated.map { definition.line to it.function }
 		val own = functions.filter { (_, function) -> function.kind == FunctionKind.VIRTUAL && !function.isAbstract }
 			.flatMap { (line, function) ->
-				val originals = file.lineage.drop(1).mapNotNull { it.functions[function.name] }.filter { it.access != Access.PRIVATE }
+				val originals = file.lineage.drop(1).flatMap { it.functions[function.name].orEmpty() }
+					.filter { it.access != Access.PRIVATE && it hasSameParameters function }
 				createBridges(line, function, originals)
 			}
 		// 継承した関数がインターフェースを実装していることは、継承した関数のクラスでは分からない。
-		val inherited = file.interfaces.flatMap { it.functions.values }.filterNotNull().groupBy { it.name }.flatMap { (name, originals) ->
-			val function = file.findFunctionOwner(name)?.functions?.get(name)?.takeIf { it.owner != file }
-			if (function == null) emptyList() else createBridges(definition.line, function, originals.filter { function implements it }.asSequence())
+		val inherited = file.interfaces.flatMap { it.knownFunctions }.groupBy(::findImplementation).flatMap { (function, originals) ->
+			if (function == null || function.owner == file) return@flatMap emptyList()
+			createBridges(definition.line, function, originals.filter { function implements it }.asSequence())
 		}
 		return own + inherited
 	}
@@ -87,7 +88,7 @@ internal class ImplementationChecker(private val scope: FileScope, private val d
 	 * 子クラスの関数に置き換わることは無いので、抽象クラスでも実装する必要がある。
 	 */
 	private fun checkStaticImplemented(line: Int) {
-		file.interfaces.flatMap { it.functions.values }.filterNotNull()
+		file.interfaces.flatMap { it.knownFunctions }
 			.filter { it.kind == FunctionKind.STATIC && !isImplemented(it) }
 			.distinctBy { it.name }
 			.forEach { scope.report(line, ErrorKind.NOT_IMPLEMENTED, it.name, it.owner.name) }
@@ -99,7 +100,7 @@ internal class ImplementationChecker(private val scope: FileScope, private val d
 		// 抽象クラスではない親クラスに不足しているものは、そのクラスで報告する。
 		val checked = file.superclasses.drop(1).find { !it.isAbstract }?.allInterfaces?.toSet().orEmpty()
 		val interfaces = file.allInterfaces.filter { it !in checked }
-		val functions = (abstractParents + interfaces).flatMap { it.functions.values }.filterNotNull()
+		val functions = (abstractParents + interfaces).flatMap { it.knownFunctions }
 			.filter { it.isAbstract && it.kind != FunctionKind.STATIC && it.access != Access.PRIVATE && !isImplemented(it) }.map { it.name to it.owner }
 		val properties = interfaces.flatMap { it.fields.values }.filterNot(::isImplemented).map { it.name to it.owner }
 		for ((name, owner) in functions.distinctBy { it.first } + properties.distinctBy { it.first }) {
@@ -110,14 +111,21 @@ internal class ImplementationChecker(private val scope: FileScope, private val d
 	/** [original] の実装があるか。このクラスか親クラスの定義に間違いがあって、報告済みの場合も true。 */
 	private fun isImplemented(original: Function): Boolean {
 		val name = original.name
+		// 呼び出し方の分からない関数が、実装のつもりだったかもしれない。
+		if (file.superclasses.any { name in it.functions && it.functions[name] == null }) return true
 		// 上書きか実装に間違いがあれば、そのクラスで報告済み。
-		val isChecked = file.superclasses.filter { name in it.functions && original.owner in it.lineage.drop(1) }
-			.any { it == file || it.functions[name]?.isAbstract != true }
+		val isChecked = file.superclasses.filter { original.owner in it.lineage.drop(1) }.any { symbol ->
+			val function = symbol.functions[name]?.find { it hasSameParameters original }
+			name in symbol.mismatchedFunctions || function != null && (symbol == file || !function.isAbstract)
+		}
 		if (isChecked) return true
-		val owner = file.findFunctionOwner(name) ?: return false
-		val function = owner.functions[name] ?: return true
+		val function = findImplementation(original) ?: return false
 		return !function.isAbstract && function implements original
 	}
+
+	/** [original] と名前と引数の型が同じ、このクラスで使える関数。無ければ null。 */
+	private fun findImplementation(original: Function): Function? =
+		file.findFunctions(original.name).functions.find { it hasSameParameters original && (it.owner == file || it.access != Access.PRIVATE) }
 
 	private fun isImplemented(original: FieldSymbol): Boolean {
 		val field = file.superclasses.mapNotNull { it.fields[original.name] }

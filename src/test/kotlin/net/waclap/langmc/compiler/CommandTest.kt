@@ -240,7 +240,7 @@ class CommandTest {
 		"§{print(1)}" to error(ErrorKind.NO_RETURN_VALUE),
 		"§{killed + true}" to error(ErrorKind.INVALID_OPERANDS, "+", "int", "bool"),
 		"§{name.length}" to error(ErrorKind.UNSUPPORTED_SYNTAX, "."),
-		"§{:{killed, 1}}" to error(ErrorKind.UNSUPPORTED_SYNTAX, ":"),
+		"§{:{killed, 1}}" to error(ErrorKind.UNKNOWN_FUNCTION, "literal"),
 		"§{val a = 1}" to error(ErrorKind.INVALID_NAME, "val"),
 	)
 

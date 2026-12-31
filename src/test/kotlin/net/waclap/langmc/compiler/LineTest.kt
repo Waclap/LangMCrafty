@@ -53,27 +53,17 @@ class LineTest {
 	@Test
 	fun `まだ対応していない式と呼び出しを、そのことを示すエラーにする`() {
 		val errors = mapOf(
-			"1..2" to ".",
+
 			"{1, 2}" to "{",
 			"{ a, b -> a + b }" to "{",
 			"new Int[1]" to "[",
 			"new Box<Int>()" to "<",
 			"\"1\".toInt()" to ".",
-			// 前置詞付き引数。
-			"f(at \"0 70 0\")" to "at",
-			"f(1, at x, b = 2)" to "at",
-			"f(at :{0, 64, 0})" to "at",
-			"f(\nat ~1)" to "at",
-			"f(at !b)" to "at",
-			"f(at {1, 2})" to "at",
-			"f(x !in y)" to "!",
-			// infix 関数の呼び出し。
-			"a dot b" to "dot",
-			"1 + a dot -b * 2" to "dot",
-			"(a dot (b)) / 2" to "dot",
-			"a dot {1, 2}" to "dot",
-			// 関数の結果の呼び出し。
-			"f(1)(2)" to "(",
+			// 前置詞の後の、まだ対応していない値。
+			"f(\nat {1, 2})" to "{",
+
+			// infix 関数に渡す、まだ対応していない値。
+			"a dot {1, 2}" to "{",
 			// ブロックで渡すラムダ式。
 			"schedule(20): ()\n    \$ 3 4" to ":",
 			"f(1): (x, y)\n    say a" to ":",
@@ -90,9 +80,14 @@ class LineTest {
 				)
 			}
 		}
-		// 前置詞や infix 関数としては読めない間違い。標準関数には、前置詞付き引数が無い。
-		assertErrors("\$ print(x y)", unexpected(1, "y"))
-		assertErrors("\$ max(x 1)\n\$ 1.5.format(x \"a\")", unexpected(1, "1"), unexpected(2, "\"a\""))
+		// 標準関数には、前置詞付き引数が無い。
+		assertErrors(
+			"\$ print(x 1)\n\$ max(x 1)\n\$ 1.5.format(x 2)",
+			CompileError("Test.lmc", 1, ErrorKind.UNKNOWN_PREPOSITION, listOf("print", "x")),
+			CompileError("Test.lmc", 2, ErrorKind.UNKNOWN_PREPOSITION, listOf("max", "x")),
+			CompileError("Test.lmc", 3, ErrorKind.UNKNOWN_PREPOSITION, listOf("format", "x")),
+		)
+		// 前置詞や infix 関数としては読めない間違い。
 		assertErrors("\$ (a b)", unexpected(1, "b"))
 		assertErrors("\$ 1 : (2)", unexpected(1, ":"))
 	}
@@ -240,7 +235,7 @@ class LineTest {
 
 		// ブロックの始まりではない `:{`。
 		for (condition in listOf(":{1, 2} == 1", "1 == :{1, 2}", "true ? :{1} : 2")) {
-			assertErrors("if $condition:\n    say a", CompileError("Test.lmc", 1, ErrorKind.UNSUPPORTED_SYNTAX, listOf(":")))
+			assertErrors("if $condition:\n    say a", CompileError("Test.lmc", 1, ErrorKind.UNKNOWN_FUNCTION, listOf("literal")))
 		}
 	}
 
@@ -360,7 +355,7 @@ class LineTest {
 			"\$ print(when(1))" to (ErrorKind.WHEN_NOT_AT_LINE_END to null),
 			"\$ print(\u30001)" to (ErrorKind.UNEXPECTED_TOKEN to "\u3000"),
 			"\$ print(1\u00a0)" to (ErrorKind.UNEXPECTED_TOKEN to "\u00a0"),
-			"\$ 1 in 2" to (ErrorKind.UNSUPPORTED_SYNTAX to "in"),
+			"\$ 1[]" to (ErrorKind.EMPTY_INDEX to null),
 			"\$ print(explode(1b))" to (ErrorKind.UNKNOWN_FUNCTION to "explode"),
 		)
 

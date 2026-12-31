@@ -78,7 +78,7 @@ internal fun createStandardExceptions(project: SourceProject): List<ClassSymbol>
 	for (symbol in classes.values) {
 		if (symbol != base) symbol.parent = base
 		val parameters = listOf(FunctionParameter("message", Type.STRING, defaultMessage))
-		symbol.constructor = Function(symbol, "constructor", parameters, emptyList(), FunctionKind.CONSTRUCTOR)
+		symbol.constructors = listOf(Function(symbol, "constructor", parameters, emptyList(), FunctionKind.CONSTRUCTOR))
 	}
 	return classes.values.toList()
 }

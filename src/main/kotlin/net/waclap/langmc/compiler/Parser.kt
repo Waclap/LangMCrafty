@@ -467,7 +467,7 @@ internal class Parser(private val source: SourceFile) {
 		val lexer = createLexer(line)
 		val parser = StatementParser(lexer.tokenize(), depth)
 		val hasContent = hasContent(line)
-		val header = parseBlockStart(line, lexer, parser, { checkFunctionStart(isMember) }) {
+		val header = parseBlockStart(line, lexer, parser, { checkFunctionStart() }) {
 			// 本体を書けない関数なら、`:` ではなく本体の間違いとみなす。
 			parseFunctionStart(canOmitBody = Modifier.NATIVE in modifiers || isMember && (isInterface || !hasContent || Modifier.ABSTRACT in modifiers))
 		}

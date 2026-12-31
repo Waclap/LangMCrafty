@@ -375,7 +375,7 @@ class OperatorTest {
 			assertErrors("\$ (Player?) $value", error(1, ErrorKind.UNKNOWN_CLASS, "Player"))
 		}
 		assertErrors("\$ (int?) 1", error(1, ErrorKind.NULLABLE_PRIMITIVE, "int"))
-		assertErrors("\$ (Player) :{1}", error(1, ErrorKind.UNSUPPORTED_SYNTAX, ":"))
+		assertErrors("\$ (Player) :{1}", error(1, ErrorKind.UNKNOWN_FUNCTION, "literal"), error(1, ErrorKind.UNKNOWN_CLASS, "Player"))
 		assertErrors("val x = 1\n\$ (x) !is Player", error(2, ErrorKind.UNKNOWN_CLASS, "Player"))
 	}
 
@@ -390,8 +390,7 @@ class OperatorTest {
 			"((int) -> bool) a" to "->",
 			"((Entity, int) -> Void) a" to "->",
 			"(int[]) 1" to "[",
-			"(data)[0]" to "[",
-			"(data) in 1" to "in",
+			"(a[]?[]) 1" to "[",
 		)
 
 		assertErrors(
@@ -402,11 +401,12 @@ class OperatorTest {
 	}
 
 	@Test
-	fun `まだ対応していない演算子を、そのことを示すエラーにする`() {
-		for (operator in listOf("in", "!in")) {
-			assertErrors("\$ 1 $operator 1", error(1, ErrorKind.UNSUPPORTED_SYNTAX, operator.takeWhile { it != 'i' }.ifEmpty { operator }))
+	fun `プリミティブ型に使えない演算子を、エラーにする`() {
+		for (operator in listOf("in", "!in", "..", "..<")) {
+			assertErrors("\$ 1 $operator 1", error(1, ErrorKind.INVALID_OPERANDS, operator, "int", "int"))
+			assertErrors("val x = 1\n\$ (x) $operator 1", error(2, ErrorKind.INVALID_OPERANDS, operator, "int", "int"))
 		}
-		assertErrors("\$ 1 + # 1", error(1, ErrorKind.UNSUPPORTED_SYNTAX, "#"))
+		assertErrors("\$ 1 + # 1", error(1, ErrorKind.INVALID_OPERAND, "#", "int"))
 	}
 
 	@Test

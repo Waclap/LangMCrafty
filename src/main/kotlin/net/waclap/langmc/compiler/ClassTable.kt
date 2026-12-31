@@ -12,7 +12,8 @@ internal class ClassTable(projects: List<SourceProject>, standardExceptions: Lis
 
 	private val classes: Map<String, ClassSymbol>
 
-	private val packages: Set<String>
+	/** パッケージごとのクラス。 */
+	private val packages: Map<String, List<ClassSymbol>>
 
 	init {
 		// 重複したファイルは、複数のプロジェクトにあることもある。どれを使っても、渡された順によらず同じ結果になるようにする。
@@ -20,7 +21,7 @@ internal class ClassTable(projects: List<SourceProject>, standardExceptions: Lis
 			.sortedWith(compareBy({ !it.isShared }, { it.path }))
 			.flatMap { project -> project.unknownScripts.map { createUnknownSymbol(it, project) } }
 		classes = (unknownClasses.asReversed() + files.values + standardExceptions).associateBy { it.name }
-		packages = classes.values.map { it.packageName }.toSet()
+		packages = classes.values.groupBy { it.packageName }
 	}
 
 	private fun createUnknownSymbol(name: String, project: SourceProject) =
@@ -56,8 +57,11 @@ internal class ClassTable(projects: List<SourceProject>, standardExceptions: Lis
 	/** [packageName] に、クラスが 1 つ以上あるか。 */
 	fun hasPackage(packageName: String): Boolean = packageName in packages
 
+	/** [packageName] にあるクラス。下の階層のパッケージのものは含まない。 */
+	fun findClasses(packageName: String): List<ClassSymbol> = packages[packageName].orEmpty()
+
 	/** [name] が、パッケージの名前か、その先頭の部分か。 */
-	fun isPackageName(name: String): Boolean = packages.any { it == name || it.startsWith("$name.") }
+	fun isPackageName(name: String): Boolean = packages.keys.any { it == name || it.startsWith("$name.") }
 }
 
 /** [line] の行で、クラス [symbol] を使っていること。`import` も含む。 */
@@ -80,6 +84,9 @@ internal class FileScope(private val table: ClassTable, val script: ParsedScript
 
 	/** `*` で `import` したパッケージ。 */
 	private val importedPackages = mutableSetOf<String>()
+
+	/** クラス名だけでクラスを使えるパッケージを、優先する順に並べたもの。 */
+	private val visiblePackages = listOf(setOf(file.packageName), importedPackages, setOf("lmc.lang"))
 
 	/** 間違いがあって、使えるようになる名前が分からない `import` があるか。 */
 	private var hasUnknownImport = false
@@ -146,11 +153,61 @@ internal class FileScope(private val table: ClassTable, val script: ParsedScript
 	/** 名前を指定した `import` を除いて探す。当てはまるもののうち、最も優先するクラスを返す。 */
 	private fun findCandidates(name: String): List<ClassSymbol> {
 		if ('.' in name) return listOfNotNull(table[name])
-		return sequenceOf(setOf(file.packageName), importedPackages, setOf("lmc.lang"))
+		return visiblePackages.asSequence()
 			.map { packages -> packages.mapNotNull { table[if (it.isEmpty()) name else "$it.$name"] }.filter { it.isAccessible } }
 			.firstOrNull { it.isNotEmpty() }
 			.orEmpty()
 	}
+
+	/**
+	 * このファイルのクラスと、クラス名だけで使えるクラス。内容が分からないものも含む。
+	 *
+	 * 名前が 1 つに決まらないものは含まないが、このファイルから見えない `private` のクラスがあるために決まらないだけかもしれないものは含む。
+	 */
+	private val visibleClasses: Set<ClassSymbol> by lazy {
+		val names = visiblePackages.flatten().flatMap(table::findClasses).map { it.shortName }.toSet() - namedImports.keys
+		val found = names.map(::findCandidates).filter { candidates -> candidates.size == 1 || candidates.any { it.hasUnknownAccess } }.flatten()
+		(namedImports.values.filterNotNull() + found).filter { it.isInUsableProject }.toSet() + file
+	}
+
+	/** [findExtensions] で探した結果。 */
+	private val foundExtensions = mutableMapOf<String, FoundFunctions>()
+
+	/**
+	 * [visibleClasses] の拡張関数 [name]。アクセス修飾子のためにこのファイルから使えないものも含む。
+	 *
+	 * すべてのファイルの宣言を調べた後に使う。
+	 */
+	fun findExtensions(name: String): FoundFunctions = foundExtensions.getOrPut(name) { findVisible(name) { it.extensions } }
+
+	/** [visibleClasses] の、`:{...}` で呼び出す関数。[findExtensions] と同じように、使えないものも含み、すべてのファイルの宣言を調べた後に使う。 */
+	val literals: FoundFunctions by lazy {
+		val found = findVisible(LITERAL) { it.functions }
+		FoundFunctions(found.functions.filter { it.isOperator }, found.isUncertain, found.uncertainClasses)
+	}
+
+	/** [visibleClasses] の、[functionsOf] で選んだ関数のうち、名前が [name] のもの。 */
+	private fun findVisible(name: String, functionsOf: (ClassSymbol) -> Map<String, List<Function>?>): FoundFunctions {
+		val functions = visibleClasses.flatMap { functionsOf(it)[name].orEmpty() }
+		fun isUnknown(symbol: ClassSymbol) = functionsOf(symbol).let { name in it && it[name] == null }
+		// このファイルの読み取れない宣言は、名前が分かる。
+		val uncertain = visibleClasses.filter { it != file && (it.isUnreadable || isUnknown(it)) }
+		val isUncertain = uncertain.isNotEmpty() || isUnknown(file) || hasUnknownImport || null in namedImports.values
+		return FoundFunctions(functions, isUncertain, uncertain)
+	}
+
+	/** [findExtensions] か [literals] で見つけた [symbol] の関数を、[line] の行で使ったことを記録する。 */
+	fun useFunctionOf(line: Int, symbol: ClassSymbol) {
+		uses += ClassUse(line, symbol)
+		if (symbol == file || symbol.shortName in namedImports) return
+		val candidates = findCandidates(symbol.shortName)
+		// ほかの候補の間違いのために、[symbol] がクラス名だけで使えるか決められないので、このファイルも実行できない。
+		if (candidates.size > 1) uses += candidates.filter { it.hasUnknownAccess }.map { ClassUse(line, it) }
+	}
+
+	/** このファイルから使えるプロジェクトのクラスか。 */
+	private val ClassSymbol.isInUsableProject: Boolean
+		get() = !file.project.isShared || project.isShared
 
 	/** このファイルから使えるアクセス修飾子が付いているか。 */
 	private val ClassSymbol.isAccessible: Boolean
@@ -158,7 +215,7 @@ internal class FileScope(private val table: ClassTable, val script: ParsedScript
 
 	/** [symbol] を、[line] の行で使ったことを記録する。使えないプロジェクトかパッケージのクラスなら、報告して null を返す。 */
 	private fun use(line: Int, symbol: ClassSymbol): ClassSymbol? {
-		if (file.project.isShared && !symbol.project.isShared) {
+		if (!symbol.isInUsableProject) {
 			report(line, ErrorKind.SHARED_USES_WORLD, symbol.name)
 			return null
 		}

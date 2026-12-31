@@ -3,13 +3,18 @@
 
 package net.waclap.langmc.compiler
 
-/** 検査済みの関数。[line] は定義の行。[parameters] は、`this` があれば最初に含む。[locals] は、引数の値を入れる [parameters] も含む。 */
+/**
+ * 検査済みの関数。[line] は定義の行。[parameters] は、`this` があれば最初に含む。[locals] は、引数の値を入れる [parameters] も含む。
+ *
+ * [source] は、ソースに書かれた元の関数。デフォルト値を計算する関数と、短い引数の `main` でだけ、[function] と違う。
+ */
 internal class CheckedFunction(
 	val line: Int,
 	val function: Function,
 	val parameters: List<LocalVariable>,
 	val statements: List<CheckedStatement>,
 	val locals: Locals,
+	val source: Function = function,
 )
 
 /**

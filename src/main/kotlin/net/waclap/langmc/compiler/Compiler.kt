@@ -94,7 +94,6 @@ enum class ErrorKind {
 	WHEN_NOT_AT_LINE_END,
 	INVALID_CLASS_LINE,
 	MULTIPLE_CLASSES,
-	MULTIPLE_CONSTRUCTORS,
 	MULTIPLE_INITS,
 	MISPLACED_INIT,
 	DUPLICATE_MEMBER,
@@ -134,11 +133,24 @@ enum class ErrorKind {
 	MISSING_RETURN,
 	WRONG_RETURN_COUNT,
 	UNKNOWN_FUNCTION,
+	AMBIGUOUS_FUNCTION,
+	NO_MATCHING_FUNCTION,
+	NULLABLE_RECEIVER,
+	INTERFACE_EXTENSION,
+	INVALID_INFIX,
+	MISSING_FUNCTION_MODIFIER,
+	UNKNOWN_OPERATOR_FUNCTION,
+	INVALID_OPERATOR_SIGNATURE,
+	INVALID_EQUALS_OPERATOR,
+	INVALID_LITERAL,
 	MISSING_DEFAULT_VALUE,
+	MISSING_PREPOSITION_DEFAULT,
+	DUPLICATE_PREPOSITION,
 	PARAMETER_IN_DEFAULT_VALUE,
 	MISSING_ARGUMENT,
 	TOO_MANY_ARGUMENTS,
 	UNKNOWN_ARGUMENT,
+	UNKNOWN_PREPOSITION,
 	DUPLICATE_ARGUMENT,
 	NO_RETURN_VALUE,
 	MULTIPLE_RETURN_VALUES,
@@ -148,6 +160,7 @@ enum class ErrorKind {
 	TYPE_MISMATCH,
 	INVALID_OPERAND,
 	INVALID_OPERANDS,
+	EMPTY_INDEX,
 	CHAINED_COMPARISON,
 	INVALID_CAST,
 	BRANCH_TYPE_MISMATCH,
@@ -406,24 +419,19 @@ class Compiler internal constructor(
 
 	/** [functions] のうち、大きすぎて実行できない関数のエラー。 */
 	private fun findSizeErrors(source: SourceFile, functions: List<CheckedFunction>): List<CompileError> {
-		// デフォルト値を計算する関数の名前は、`関数名:引数名`。これだけが大きすぎるときも、元の関数の行のエラーにする。
-		val largeNames = findTooLarge(vm.config, source, functions).map { large ->
-			val name = large.function.name
-			if (name == large.function.sourceName) name.substringBefore(':') else name
-		}.toSet()
-		// 省略できる引数の数ごとの `main` も、1 件にまとめる。
-		return functions.filter { it.function.name in largeNames }
-			.distinctBy { it.function.name }
-			.map { sizeError(source, it) }
-			.sortedBy { it.line }
+		// デフォルト値を計算する関数や、省略できる引数の数ごとの `main` だけが大きすぎるときも、元の関数の行の 1 件のエラーにまとめる。
+		return findTooLarge(vm.config, source, functions).groupBy { it.source }.map { (original, large) ->
+			// 本体の無い関数は、デフォルト値の行で報告する。
+			sizeError(source, original, functions.find { it.function == original }?.line ?: large.first().line)
+		}.sortedBy { it.line }
 	}
 
-	private fun sizeError(source: SourceFile, large: CheckedFunction): CompileError {
-		val name = large.function.sourceName
+	private fun sizeError(source: SourceFile, large: Function, line: Int): CompileError {
+		val name = large.sourceName
 		return if (name == "main") {
-			CompileError(source.path, large.line, ErrorKind.TOP_LEVEL_TOO_LARGE)
+			CompileError(source.path, line, ErrorKind.TOP_LEVEL_TOO_LARGE)
 		} else {
-			CompileError(source.path, large.line, ErrorKind.FUNCTION_TOO_LARGE, listOf(name))
+			CompileError(source.path, line, ErrorKind.FUNCTION_TOO_LARGE, listOf(name))
 		}
 	}
 

@@ -89,13 +89,13 @@ class ClassTest : ClassTestKit() {
 				        § a = ""
 				    fun a():
 				        pass
-				    fun a(x: int):
+				    fun a():
 				        pass
 				    fun main():
 				        pass
 				    fun print():
 				        pass
-				    constructor():
+				    constructor(x: int):
 				        pass
 				    constructor(x: int):
 				        § x + ""
@@ -108,8 +108,7 @@ class ClassTest : ClassTestKit() {
 			error(7, ErrorKind.DUPLICATE_FUNCTION, "f"),
 			error(11, ErrorKind.DUPLICATE_FUNCTION, "a"),
 			error(13, ErrorKind.RESERVED_FUNCTION_NAME, "main"),
-			error(15, ErrorKind.RESERVED_FUNCTION_NAME, "print"),
-			error(19, ErrorKind.MULTIPLE_CONSTRUCTORS),
+			error(19, ErrorKind.DUPLICATE_FUNCTION, "constructor"),
 			error(20, ErrorKind.INVALID_OPERANDS, "+", "int", "string"),
 		)
 	}
@@ -186,8 +185,8 @@ class ClassTest : ClassTestKit() {
 
 	@Test
 	fun `まだ対応していないクラスの構文を、使った場所にエラーを追加せずに報告する`() = assertErrors(
-		"class:\n    fun operator x():\n        § 1 2\n    fun f():\n        § x()\n§ new Test().x()\n§ Test.x()",
-		error(2, ErrorKind.UNSUPPORTED_SYNTAX, "operator"),
+		"class:\n    fun source x():\n        § 1 2\n    fun f():\n        § x()\n§ new Test().x()\n§ Test.x()",
+		error(2, ErrorKind.UNSUPPORTED_SYNTAX, "source"),
 	)
 
 	@Test
