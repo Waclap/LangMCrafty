@@ -544,6 +544,10 @@ class OperatorFunctionTest : ClassTestKit() {
 		"""
 			fun operator string.length() -> int:
 			    return 7
+			fun operator int.length() -> int:
+			    return 8
+			fun operator bool.length() -> int:
+			    return 9
 			fun operator string.contains(c: char) -> bool:
 			    return c == 'a'
 			fun operator string.contains(c: double) -> bool:
@@ -551,7 +555,7 @@ class OperatorFunctionTest : ClassTestKit() {
 			fun operator Test.rangeTo(other: string) -> string:
 			    return "§{this.x} to §other"
 			val t = new Test(3)
-			say §{#"abc"} §{'a' in "b"} §{0.1 in "b"} §{0.2 !in "b"} §{t.."z"} §{t..t} §{t..<0.1} §{t in t} §{#t} §{t.contains(t)}
+			say §{#"abc"} §{"abc".length()} §{#-1} §{(1).length()} §{#true} §{'a' in "b"} §{0.1 in "b"} §{0.2 !in "b"} §{t.."z"} §{t..t} §{t..<0.1} §{t in t} §{#t} §{t.contains(t)}
 		""".trimIndent() + createClass(
 			"""
 				fun operator rangeTo(other: Test) -> int:
@@ -564,7 +568,7 @@ class OperatorFunctionTest : ClassTestKit() {
 				    return "length"
 			""",
 		),
-		"say 7 true true true 3 to z 6 0.1 true length true",
+		"say 3 7 1 8 9 true true true 3 to z 6 0.1 true length true",
 	)
 
 	@Test
@@ -575,7 +579,7 @@ class OperatorFunctionTest : ClassTestKit() {
 				val n: Test? = t.find()
 				§ #t
 				§ #n
-				§ #1
+				§ #true
 				§ t..1
 				§ 1..<t
 				§ 1 in t
@@ -601,7 +605,7 @@ class OperatorFunctionTest : ClassTestKit() {
 				""",
 			),
 			error(4, ErrorKind.NULLABLE_VALUE, "Test?"),
-			error(5, ErrorKind.INVALID_OPERAND, "#", "int"),
+			error(5, ErrorKind.INVALID_OPERAND, "#", "bool"),
 			error(6, ErrorKind.MISSING_FUNCTION_MODIFIER, "operator", "rangeTo"),
 			error(7, ErrorKind.INVALID_OPERANDS, "..<", "int", "Test"),
 			error(10, ErrorKind.NULLABLE_VALUE, "Test?"),

@@ -2920,7 +2920,7 @@ private val UnaryOperator.isSign: Boolean
 	get() = this == UnaryOperator.NEGATE || this == UnaryOperator.PLUS
 
 private fun UnaryOperator.accepts(type: Type): Boolean = when (this) {
-	UnaryOperator.LENGTH -> false
+	UnaryOperator.LENGTH -> type.isNumber || type == Type.STRING
 	UnaryOperator.NOT -> type == Type.BOOL
 	UnaryOperator.COMPLEMENT -> type.isInteger
 	UnaryOperator.NEGATE, UnaryOperator.PLUS -> type.isNumber

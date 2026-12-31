@@ -181,6 +181,41 @@ class OperatorTest {
 	)
 
 	@Test
+	fun `# で、数値の絶対値を計算する`() {
+		val values = mapOf(
+			"-5" to "5", "5" to "5", "0" to "0", "-5b" to "5", "-5s" to "5", "-3000000000l" to "3000000000",
+			"-1.5" to "1.5", "-0.0" to "0.0", "-2.5d" to "2.5", "-0.0d" to "0.0",
+			"-1.0 / 0" to "Infinity", "0.0d / 0" to "NaN",
+			// 最小値の絶対値は表せないので、符号の反転と同じく、最小値のままになる。
+			"-128b" to "-128", "-32768s" to "-32768", "-2147483648" to "-2147483648",
+			"-9223372036854775808l" to "-9223372036854775808",
+		)
+		for ((value, expected) in values) {
+			assertPrinted("val x = $value\nconst C = #($value)\n", "#x" to expected, "#($value)" to expected, "C" to expected)
+		}
+		assertPrinted(
+			"val x = -3\n",
+			"#x ** 2" to "9",
+			"-#x" to "-3",
+			"#-5" to "5",
+			"##x" to "3",
+			"1 + #x * 2" to "7",
+			"#(x - 1) + 0.5" to "4.5",
+		)
+	}
+
+	@Test
+	fun `# で、文字列の長さを計算する`() {
+		// 長さは、UTF-16 の単位で数える。
+		for ((text, expected) in mapOf("" to "0", "abc" to "3", "あい" to "2", "😀" to "2")) {
+			assertPrinted(
+				"val s = \"$text\"\nconst C = #\"$text\"\n",
+				"#s" to expected, "#\"$text\"" to expected, "C" to expected, "#(s + \"!\") * 2" to "${(expected.toInt() + 1) * 2}",
+			)
+		}
+	}
+
+	@Test
 	fun `文字列をつなげる`() = assertPrinted(
 		"\"a\" + \"b\" + \"c\"" to "abc",
 		"\"\" + \"\"" to "",
@@ -406,7 +441,6 @@ class OperatorTest {
 			assertErrors("\$ 1 $operator 1", error(1, ErrorKind.INVALID_OPERANDS, operator, "int", "int"))
 			assertErrors("val x = 1\n\$ (x) $operator 1", error(2, ErrorKind.INVALID_OPERANDS, operator, "int", "int"))
 		}
-		assertErrors("\$ 1 + # 1", error(1, ErrorKind.INVALID_OPERAND, "#", "int"))
 	}
 
 	@Test
@@ -448,7 +482,7 @@ class OperatorTest {
 			}
 		}
 		for ((type, value) in values) {
-			for ((operator, allowed) in mapOf("-" to numbers, "+" to numbers, "~" to integers, "!" to setOf("bool"))) {
+			for ((operator, allowed) in mapOf("-" to numbers, "+" to numbers, "~" to integers, "#" to numbers + "string", "!" to setOf("bool"))) {
 				val source = "\$ $operator($value)"
 				if (type in allowed) {
 					ScriptTestKit().load(source)
@@ -464,6 +498,7 @@ class OperatorTest {
 		val types = mapOf(
 			"1b + 1b" to "byte", "1s * 1s" to "short", "1 / 1" to "int", "1l ** 1l" to "long", "1 + 1.0" to "float",
 			"1.0 - 1d" to "double", "1b << 1" to "byte", "1l >>> 1" to "long", "~1s" to "short", "-1b" to "byte",
+			"#1b" to "byte", "#1s" to "short", "#1" to "int", "#1l" to "long", "#1.0" to "float", "#1d" to "double", "#\"a\"" to "int",
 			"\"a\" + \"b\"" to "string", "(short) 1" to "short",
 		)
 

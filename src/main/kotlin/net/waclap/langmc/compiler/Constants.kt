@@ -3,6 +3,7 @@
 
 package net.waclap.langmc.compiler
 
+import kotlin.math.absoluteValue
 import kotlin.math.pow
 
 /** `const` の値を決められない間違い。[line] は、原因になった式の行。 */
@@ -206,11 +207,18 @@ private fun findNonConstant(expression: CheckedExpression): CheckedExpression? =
 /** 前置の [operator] を [type] の値 [value] に適用する。 */
 private fun calculate(operator: UnaryOperator, value: Any, type: Type): Any = when {
 	value is Boolean -> !value
-	value is Float -> -value
-	value is Double -> -value
+	value is String -> value.length
+	value is Float -> if (operator == UnaryOperator.LENGTH) value.absoluteValue else -value
+	value is Double -> if (operator == UnaryOperator.LENGTH) value.absoluteValue else -value
 	else -> {
 		val number = (value as Number).toLong()
-		convert(if (operator == UnaryOperator.NEGATE) -number else number.inv(), type)
+		val result = when (operator) {
+			UnaryOperator.LENGTH -> number.absoluteValue
+			UnaryOperator.NEGATE -> -number
+			UnaryOperator.COMPLEMENT -> number.inv()
+			UnaryOperator.NOT, UnaryOperator.PLUS -> error("$operator cannot be applied to $type")
+		}
+		convert(result, type)
 	}
 }
 

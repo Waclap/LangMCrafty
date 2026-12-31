@@ -212,13 +212,13 @@ internal sealed interface CheckedExpression {
 	/** [variable] の値。[type] は、[variable] の型か、確認によって絞り込んだ型。 */
 	class Variable(override val line: Int, val variable: LocalVariable, override val type: Type = variable.type) : CheckedExpression
 
-	/** [value] の型は [type] と同じ。[operator] は [UnaryOperator.PLUS] にならない。 */
+	/** [type] は、`int` になる文字列の長さを除いて、[value] の型と同じ。[operator] は [UnaryOperator.PLUS] にならない。 */
 	class Unary(
 		override val line: Int,
 		val operator: UnaryOperator,
 		val value: CheckedExpression,
 	) : CheckedExpression {
-		override val type = value.type
+		override val type = if (value.type == Type.STRING) Type.INT else value.type
 	}
 
 	/** [right] の型は、`int` になるシフトを除いて [left] と同じ。[type] も、`bool` になる比較を除いて同じ。 */
