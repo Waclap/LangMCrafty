@@ -375,7 +375,7 @@ class OperatorTest {
 			assertErrors("\$ (Player?) $value", error(1, ErrorKind.UNKNOWN_CLASS, "Player"))
 		}
 		assertErrors("\$ (int?) 1", error(1, ErrorKind.NULLABLE_PRIMITIVE, "int"))
-		assertErrors("\$ (Player) :{1}", error(1, ErrorKind.UNSUPPORTED_SYNTAX, ":"))
+		assertErrors("\$ (Player) :{1}", error(1, ErrorKind.UNKNOWN_FUNCTION, "literal"), error(1, ErrorKind.UNKNOWN_CLASS, "Player"))
 		assertErrors("val x = 1\n\$ (x) !is Player", error(2, ErrorKind.UNKNOWN_CLASS, "Player"))
 	}
 
@@ -390,8 +390,7 @@ class OperatorTest {
 			"((int) -> bool) a" to "->",
 			"((Entity, int) -> Void) a" to "->",
 			"(int[]) 1" to "[",
-			"(data)[0]" to "[",
-
+			"(a[]?[]) 1" to "[",
 		)
 
 		assertErrors(

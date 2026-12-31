@@ -60,13 +60,10 @@ class LineTest {
 			"new Box<Int>()" to "<",
 			"\"1\".toInt()" to ".",
 			// 前置詞の後の、まだ対応していない値。
-			"f(at :{0, 64, 0})" to ":",
 			"f(\nat {1, 2})" to "{",
 
 			// infix 関数に渡す、まだ対応していない値。
 			"a dot {1, 2}" to "{",
-			// 関数の結果の呼び出し。
-			"f(1)(2)" to "(",
 			// ブロックで渡すラムダ式。
 			"schedule(20): ()\n    \$ 3 4" to ":",
 			"f(1): (x, y)\n    say a" to ":",
@@ -238,7 +235,7 @@ class LineTest {
 
 		// ブロックの始まりではない `:{`。
 		for (condition in listOf(":{1, 2} == 1", "1 == :{1, 2}", "true ? :{1} : 2")) {
-			assertErrors("if $condition:\n    say a", CompileError("Test.lmc", 1, ErrorKind.UNSUPPORTED_SYNTAX, listOf(":")))
+			assertErrors("if $condition:\n    say a", CompileError("Test.lmc", 1, ErrorKind.UNKNOWN_FUNCTION, listOf("literal")))
 		}
 	}
 
@@ -358,7 +355,7 @@ class LineTest {
 			"\$ print(when(1))" to (ErrorKind.WHEN_NOT_AT_LINE_END to null),
 			"\$ print(\u30001)" to (ErrorKind.UNEXPECTED_TOKEN to "\u3000"),
 			"\$ print(1\u00a0)" to (ErrorKind.UNEXPECTED_TOKEN to "\u00a0"),
-			"\$ 1[2]" to (ErrorKind.UNSUPPORTED_SYNTAX to "["),
+			"\$ 1[]" to (ErrorKind.EMPTY_INDEX to null),
 			"\$ print(explode(1b))" to (ErrorKind.UNKNOWN_FUNCTION to "explode"),
 		)
 

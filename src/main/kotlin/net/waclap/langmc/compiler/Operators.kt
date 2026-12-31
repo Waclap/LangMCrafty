@@ -41,10 +41,13 @@ internal val UnaryOperator.functionName: String?
 internal val BinaryOperator.assignFunctionName: String?
 	get() = if (hasAssignment) "${functionName}Assign" else null
 
+/** `:{...}` で呼び出す `operator` 関数の名前。 */
+internal const val LITERAL = "literal"
+
 /** `operator` 関数の条件。[signature] は、エラーに表示する書き方。[accepts] は、引数と戻り値が条件に合えば true を返す。 */
 internal class OperatorRule(val signature: String, val accepts: (Function) -> Boolean)
 
-/** `operator` を付けられる関数の名前と、その条件。条件の違う [EQUALS] は含まない。 */
+/** `operator` を付けられる関数の名前と、その条件。条件の違う [EQUALS] と [LITERAL] は含まない。 */
 internal val OPERATOR_RULES: Map<String, OperatorRule> = buildMap {
 	fun add(name: String, parameters: String, returns: String, accepts: (Function) -> Boolean) {
 		put(name, OperatorRule("$name($parameters)$returns", accepts))

@@ -178,17 +178,26 @@ internal class FileScope(private val table: ClassTable, val script: ParsedScript
 	 *
 	 * すべてのファイルの宣言を調べた後に使う。
 	 */
-	fun findExtensions(name: String): FoundFunctions = foundExtensions.getOrPut(name) {
-		val functions = visibleClasses.flatMap { it.extensions[name].orEmpty() }
-		fun isUnknown(symbol: ClassSymbol) = name in symbol.extensions && symbol.extensions[name] == null
+	fun findExtensions(name: String): FoundFunctions = foundExtensions.getOrPut(name) { findVisible(name) { it.extensions } }
+
+	/** [visibleClasses] の、`:{...}` で呼び出す関数。[findExtensions] と同じように、使えないものも含み、すべてのファイルの宣言を調べた後に使う。 */
+	val literals: FoundFunctions by lazy {
+		val found = findVisible(LITERAL) { it.functions }
+		FoundFunctions(found.functions.filter { it.isOperator }, found.isUncertain, found.uncertainClasses)
+	}
+
+	/** [visibleClasses] の、[functionsOf] で選んだ関数のうち、名前が [name] のもの。 */
+	private fun findVisible(name: String, functionsOf: (ClassSymbol) -> Map<String, List<Function>?>): FoundFunctions {
+		val functions = visibleClasses.flatMap { functionsOf(it)[name].orEmpty() }
+		fun isUnknown(symbol: ClassSymbol) = functionsOf(symbol).let { name in it && it[name] == null }
 		// このファイルの読み取れない宣言は、名前が分かる。
 		val uncertain = visibleClasses.filter { it != file && (it.isUnreadable || isUnknown(it)) }
 		val isUncertain = uncertain.isNotEmpty() || isUnknown(file) || hasUnknownImport || null in namedImports.values
-		FoundFunctions(functions, isUncertain, uncertain)
+		return FoundFunctions(functions, isUncertain, uncertain)
 	}
 
-	/** [findExtensions] で見つけた [symbol] の拡張関数を、[line] の行で使ったことを記録する。 */
-	fun useExtension(line: Int, symbol: ClassSymbol) {
+	/** [findExtensions] か [literals] で見つけた [symbol] の関数を、[line] の行で使ったことを記録する。 */
+	fun useFunctionOf(line: Int, symbol: ClassSymbol) {
 		uses += ClassUse(line, symbol)
 		if (symbol == file || symbol.shortName in namedImports) return
 		val candidates = findCandidates(symbol.shortName)

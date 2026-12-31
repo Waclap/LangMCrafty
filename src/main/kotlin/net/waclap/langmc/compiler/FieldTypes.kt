@@ -20,7 +20,7 @@ internal fun inferFieldTypes(files: Map<FileScope, Declarations>, createChecker:
 			val value = field.declaration.value
 			try {
 				if (symbol.knownType == null) {
-					val type = if (value == null) Type.UNKNOWN else field.checker().inferType(value, symbol.isStatic)
+					val type = if (value == null) Type.UNKNOWN else field.checker().inferType(value, symbol)
 					if (type == Type.NULL) field.scope.report(field.declaration.line, ErrorKind.UNKNOWN_NULL_TYPE, field.declaration.name)
 					symbol.knownType = type.takeUnless { it == Type.NULL } ?: Type.UNKNOWN
 				}

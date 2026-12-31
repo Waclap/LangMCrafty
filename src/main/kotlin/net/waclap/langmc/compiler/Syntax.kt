@@ -126,8 +126,7 @@ internal enum class Modifier(val keyword: String, val access: Access? = null) {
 	OPERATOR("operator"),
 	INFIX("infix"),
 	SOURCE("source"),
-	NATIVE("native"),
-	LITERAL("literal");
+	NATIVE("native");
 
 	companion object {
 		fun of(keyword: String): Modifier? = entries.find { it.keyword == keyword }
@@ -364,6 +363,15 @@ internal sealed interface Expression {
 		val isSafe: Boolean = false,
 	) : Expression
 
+	/** `a[i, j, ...]`。[indices] は 1 つ以上。[line] は、`[` のある行。 */
+	class Index(override val line: Int, val receiver: Expression, val indices: List<Expression>) : Expression
+
+	/** 値 [target] を関数のように呼び出す `(式)(...)`。`f(...)` と `x.f(...)` は [Call]。[line] は、`(` のある行。 */
+	class Invoke(override val line: Int, val target: Expression, val arguments: List<Argument>) : Expression
+
+	/** `:{a, b, ...}`。[line] は、`:{` のある行。 */
+	class Literal(override val line: Int, val values: List<Expression>) : Expression
+
 	/** [line] は、演算子のある行。 */
 	class Unary(override val line: Int, val operator: UnaryOperator, val value: Expression) : Expression
 
@@ -412,7 +420,7 @@ internal sealed interface Expression {
 	/** `case is C` の `is C`。[Case.values] にだけある。 */
 	class TypePattern(override val line: Int, val type: TypeReference) : Expression
 
-	/** [target] は、[Variable] か [Member]。[operator] は、複合代入で計算に使う演算子。`=` では null。[line] は、`=` や `+=` のある行。 */
+	/** [target] は、[Variable] か [Member] か [Index]。[operator] は、複合代入で計算に使う演算子。`=` では null。[line] は、`=` や `+=` のある行。 */
 	class Assign(
 		override val line: Int,
 		val target: Expression,
@@ -420,7 +428,7 @@ internal sealed interface Expression {
 		val value: Expression,
 	) : Expression
 
-	/** `++` と `--`。[target] は、[Variable] か [Member]。[operator] は、`++` なら [BinaryOperator.ADD]、`--` なら [BinaryOperator.SUBTRACT]。 */
+	/** `++` と `--`。[target] は、[Variable] か [Member] か [Index]。[operator] は、`++` なら [BinaryOperator.ADD]、`--` なら [BinaryOperator.SUBTRACT]。 */
 	class Increment(
 		override val line: Int,
 		val target: Expression,

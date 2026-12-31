@@ -454,7 +454,7 @@ class FunctionTest {
 			"int = " to error(2, ErrorKind.UNEXPECTED_TOKEN, ","),
 			"int = 1 2" to error(2, ErrorKind.UNEXPECTED_TOKEN, "2"),
 			"int = when 1:" to error(2, ErrorKind.WHEN_NOT_AT_LINE_END),
-			"int = C[0]" to error(2, ErrorKind.UNSUPPORTED_SYNTAX, "["),
+			"int = C[]" to error(2, ErrorKind.EMPTY_INDEX),
 			"int? = null" to error(2, ErrorKind.NULLABLE_PRIMITIVE, "int"),
 			"int? = 1" to error(2, ErrorKind.NULLABLE_PRIMITIVE, "int"),
 			"Player = 1" to error(2, ErrorKind.UNKNOWN_CLASS, "Player"),

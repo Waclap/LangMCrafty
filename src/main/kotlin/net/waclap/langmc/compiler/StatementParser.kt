@@ -179,9 +179,25 @@ internal class StatementParser(
 				")", "]", "}" -> depth = maxOf(depth - 1, 0)
 				"?" -> if (depth == 0 && !isNullableMark(index)) ternaryCount++
 			}
-			val isAfterValue = index > start && tokens[index - 1].let { it !is Token.Symbol || it.text in VALUE_ENDS }
-			val startsValue = !isAfterValue && tokens.getOrNull(index + 1)?.text == "{"
+			val isAfterValue = index > start && tokens[index - 1].let { (it !is Token.Symbol || it.text in VALUE_ENDS) && it.text !in setOf(",", "in", "else") }
+			val startsValue = tokens.getOrNull(index + 1)?.text == "{" && (!isAfterValue || hasSeparatorAfter(index, symbols))
 			depth == 0 && token.text in symbols && (token.text != ":" || !startsValue && ternaryCount-- == 0)
+		}
+	}
+
+	/**
+	 * [index] 番目の `:{` の後に、[symbols] の区切りがあるか。
+	 *
+	 * `a dot :{1}` や `(Foo) :{1}` のように、値を始める `:{` が値の後にあるように見えることがある。後に区切りがあれば、ブロックは始まっていない。
+	 */
+	private fun hasSeparatorAfter(index: Int, symbols: Array<out String>): Boolean {
+		var depth = 0
+		return (index + 1..tokens.lastIndex).any {
+			when (tokens[it].text) {
+				"(", "[", "{" -> depth++
+				")", "]", "}" -> depth--
+			}
+			depth == 0 && tokens[it].text in symbols && tokens.getOrNull(it + 1)?.text != "{"
 		}
 	}
 
@@ -456,7 +472,6 @@ internal class StatementParser(
 		val start = current
 		if (start.text in UNSUPPORTED_FUNCTION_STARTS) unsupported(start)
 		receiver = if (start is Token.Name) parseReceiver(start) else null
-		if (Modifier.OPERATOR in modifiers && current.text == LITERAL) unsupported(current)
 	}
 
 	/** `fun` の行の [start] から、関数の名前の前に書かれた、拡張する型を読む。書かれていなければ、何も読まずに null を返す。 */
@@ -811,9 +826,9 @@ internal class StatementParser(
 		}
 	}
 
-	/** [operator] で値を変える対象の [expression] が、変数か、`.` の後のメンバーであることを確かめ、そのまま返す。 */
+	/** [operator] で値を変える対象の [expression] が、変数か、`.` の後のメンバーか、`a[i]` であることを確かめ、そのまま返す。 */
 	private fun checkTarget(expression: Expression, operator: Token): Expression {
-		if (expression is Expression.Variable || expression is Expression.Member && !expression.isSafe) return expression
+		if (expression is Expression.Variable || expression is Expression.Index || expression is Expression.Member && !expression.isSafe) return expression
 		throw SyntaxException(operator.line, ErrorKind.INVALID_ASSIGNMENT_TARGET, operator.text)
 	}
 
@@ -837,13 +852,24 @@ internal class StatementParser(
 			} else if ((postfix.text == "." || postfix.text == "?.") && tokens[index + 1] is Token.Name) {
 				index++
 				operand = parseMember(operand, isSafe = postfix.text == "?.")
-			} else if (postfix.text == "(" && operand is Expression.Call) {
-				// 関数の結果の呼び出し。
-				unsupported(postfix)
+			} else if (postfix.text == "[") {
+				deepen(postfix)
+				index++
+				operand = Expression.Index(postfix.line, operand, parseIndices(postfix.line))
+			} else if (postfix.text == "(") {
+				deepen(postfix)
+				index++
+				operand = Expression.Invoke(postfix.line, operand, parseArguments())
 			} else {
 				return operand
 			}
 		}
+	}
+
+	/** [line] の行の `[` の次から `]` までの、1 つ以上の値を読む。 */
+	private fun parseIndices(line: Int): List<Expression> {
+		if (current.text == "]") throw SyntaxException(line, ErrorKind.EMPTY_INDEX)
+		return parseValues().also { expect("]") }
 	}
 
 	/** [receiver] のメンバーを、`.` か、[isSafe] なら `?.` の次の名前から読む。 */
@@ -882,10 +908,27 @@ internal class StatementParser(
 			}
 			token is Token.Name -> parseName(token)
 			accept("(") -> parseParenthesized(token.line)
-			// `:{` ではない `:` は、値を始めるものではなく、ブロックの始まりか三項演算子の一部。
-			token.text == ":" && tokens[index + 1].text != "{" -> fail(emptySet())
+			token.text == ":" && tokens[index + 1].text == "{" -> {
+				index += 2
+				parseLiteral(token.line)
+			}
 			else -> fail(UNSUPPORTED_PREFIXES)
 		}
+	}
+
+	/** [line] の行の `:{` の次から `}` までの、0 個以上の値を読む。 */
+	private fun parseLiteral(line: Int): Expression {
+		if (accept("}")) return Expression.Literal(line, emptyList())
+		return Expression.Literal(line, parseValues()).also { expect("}") }
+	}
+
+	/** `,` で区切った、括弧の中の 1 つ以上の値を読む。 */
+	private fun parseValues(): List<Expression> {
+		val values = mutableListOf<Expression>()
+		parseInParentheses(isInList = true) {
+			do values += parseNested() while (accept(","))
+		}
+		return values
 	}
 
 	/** [operator] の次から読む。 */
@@ -918,7 +961,12 @@ internal class StatementParser(
 				return Expression.Cast(line, TypeReference(name.line, typeName, isNullable), parseNested(CAST_RANK))
 			}
 			// 配列型へのキャスト。
-			if (tokens[end].text == "[" && (isBuiltIn || isNullable)) unsupported(tokens[end])
+			var arrayEnd = end
+			while (tokens[arrayEnd].text == "[" && tokens[arrayEnd + 1].text == "]") {
+				arrayEnd += if (tokens[arrayEnd + 2].text == "?") 3 else 2
+			}
+			val isArrayCast = arrayEnd > end && tokens[arrayEnd].text == ")" && startsValue(arrayEnd + 1)
+			if (tokens[end].text == "[" && (isBuiltIn || isNullable || isArrayCast)) unsupported(tokens[end])
 			// 型引数の付いた型へのキャスト。
 			val argumentsEnd = typeArgumentsEnd(nameEnd)
 			if (argumentsEnd != null && tokens[argumentsEnd].text in setOf(")", "?", "[")) unsupported(next)
@@ -1184,7 +1232,7 @@ internal class StatementParser(
 		val UNSUPPORTED_OPERATORS = setOf(".", "[", "{")
 
 		/** 式を始めるもののうち、まだ対応していないものの最初の記号。 */
-		val UNSUPPORTED_PREFIXES = setOf("[", "{", ":")
+		val UNSUPPORTED_PREFIXES = setOf("[", "{")
 
 		/** 型の名前の後に続くもののうち、まだ対応していないものの最初の記号。 */
 		val UNSUPPORTED_TYPE_SUFFIXES = setOf("[")
@@ -1196,10 +1244,7 @@ internal class StatementParser(
 		val UNSUPPORTED_RECEIVER_SUFFIXES = setOf("[", "<")
 
 		/** `fun` に書ける修飾子のうち、まだ対応していないもの。 */
-		val UNSUPPORTED_FUNCTION_MODIFIERS = setOf(Modifier.SOURCE, Modifier.LITERAL)
-
-		/** `:{...}` で値を作る `operator` 関数の名前。まだ対応していない。 */
-		const val LITERAL = "literal"
+		val UNSUPPORTED_FUNCTION_MODIFIERS = setOf(Modifier.SOURCE)
 
 		/** クラスへキャストする値を始める記号。ほかの記号は、括弧で囲んだ変数の後にも続くことがある。 */
 		val CAST_VALUE_START = setOf("(", "~", "!", "#")

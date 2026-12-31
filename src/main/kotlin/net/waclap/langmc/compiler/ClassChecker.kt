@@ -170,7 +170,8 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 		}
 		// 必ず自動で作る関数の名前がトップレベルの `fun` と重なるときも、メソッドとして呼び出したことの間違いを報告しない。
 		val methodNames = methods.flatMap { it.header.names }
-		scope.file.functions = groupFunctions(methodNames + scope.file.kind.reservedFunctions) { !it.isTopLevel }
+		// 使えない場所に書かれた `literal` も、`:{...}` の間違いを追加しないように、分からない関数として残す。
+		scope.file.functions = groupFunctions(methodNames + scope.file.kind.reservedFunctions + LITERAL) { !it.isTopLevel }
 		scope.file.extensions = groupExtensions(methodNames) { !it.isTopLevel }
 		val topLevelNames = script.functions.flatMap { it.header.names }
 		val topLevelFunctions = groupFunctions(topLevelNames) { it.isTopLevel }
@@ -208,6 +209,8 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 		val isNative = Modifier.NATIVE in modifiers
 		if (isNative && natives == null) return scope.report(declaration.line, ErrorKind.NATIVE_IN_SCRIPT)
 		val isExtension = declaration.header.receiver != null
+		// [checkLiteral] が、修飾子も含めて報告する。
+		if (declaration.isLiteral && (definition == null || isInterface || isExtension)) return
 		if (definition == null) {
 			// `infix` の間違いは、[checkInfix] が報告する。
 			val misplaced = modifiers - Modifier.INFIX
@@ -550,6 +553,7 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 	 * 間違いがあって、[function] を呼び出す方法が分からなければ false を返す。[overridden] は、[function] が上書きする関数。
 	 */
 	private fun checkOperator(declaration: FunctionDeclaration, function: Function, overridden: List<Function> = emptyList()): Boolean {
+		if (declaration.isLiteral) return checkLiteral(declaration, function)
 		// 読み取れなかった行と、トップレベルの、拡張関数ではない `fun` は、報告済み。
 		if (!function.isOperator || declaration.header.returnTypes == null || function.isTopLevel && function.receiver == null) return true
 		val line = declaration.line
@@ -575,6 +579,19 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 		scope.report(line, ErrorKind.INVALID_OPERATOR_SIGNATURE, name, rule.signature)
 		return false
 	}
+
+	/** `:{...}` で呼び出す [function] が、クラスの中の `static` の関数で、戻り値が 1 つであることを確かめる。違えば、報告して false を返す。 */
+	private fun checkLiteral(declaration: FunctionDeclaration, function: Function): Boolean {
+		val isInClass = !function.isTopLevel && !isInterface && function.receiver == null
+		if (isInClass && function.kind == FunctionKind.STATIC && function.returnTypes.size == 1) return true
+		scope.report(declaration.line, ErrorKind.INVALID_LITERAL)
+		unknownNames += LITERAL
+		return false
+	}
+
+	/** `:{...}` で呼び出す関数の、読み取れた宣言か。 */
+	private val FunctionDeclaration.isLiteral: Boolean
+		get() = Modifier.OPERATOR in modifiers && header.name == LITERAL && header.returnTypes != null
 
 	/** 読み取れなかった [header] の、関数の名前かもしれない語を [unknownNames] に加える。拡張関数の名前かどうかも分からない。 */
 	private fun addOtherNames(header: FunctionHeader) {

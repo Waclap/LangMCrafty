@@ -326,7 +326,7 @@ class ErrorReportTest {
 	@Test
 	fun `まだ対応していない構文は、コマンドとして実行せずにエラーにする`() {
 		val expectedKinds = mapOf(
-			"\$ count[1]" to ErrorKind.UNSUPPORTED_SYNTAX,
+			"\$ [1]" to ErrorKind.UNSUPPORTED_SYNTAX,
 			"data<T>(val value: T)" to ErrorKind.UNSUPPORTED_SYNTAX,
 		)
 

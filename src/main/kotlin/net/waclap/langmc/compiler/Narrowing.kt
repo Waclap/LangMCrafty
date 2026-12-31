@@ -105,6 +105,15 @@ internal class AssignedNames {
 				add(expression.receiver)
 				addArguments(expression.arguments)
 			}
+			is Expression.Index -> {
+				add(expression.receiver)
+				expression.indices.forEach(::add)
+			}
+			is Expression.Invoke -> {
+				add(expression.target)
+				addArguments(expression.arguments)
+			}
+			is Expression.Literal -> expression.values.forEach(::add)
 			is Expression.Unary -> add(expression.value)
 			is Expression.Binary -> {
 				add(expression.left)

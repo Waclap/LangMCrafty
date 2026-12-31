@@ -308,10 +308,7 @@ class PrepositionTest : ClassTestKit() {
 
 	@Test
 	fun `前置詞の後の、まだ対応していない式を、そのことを示すエラーにする`() {
-		val calls = mapOf(
-			"f(at :{1})" to ":", "f(at {1})" to "{", "f(at[0])" to "[",
-		)
-		for ((call, text) in calls) assertErrors("§ $call", error(1, ErrorKind.UNSUPPORTED_SYNTAX, text))
+		assertErrors("§ f(at {1})", error(1, ErrorKind.UNSUPPORTED_SYNTAX, "{"))
 		assertErrors("§ f(b = at x)", error(1, ErrorKind.UNEXPECTED_TOKEN, "x"))
 	}
 
