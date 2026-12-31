@@ -675,7 +675,7 @@ private fun FrameImage.appendExpression(expression: CheckedExpression, output: O
 		}
 		is CheckedExpression.Unary -> {
 			appendExpression(expression.value, output)
-			appendUnary(expression.operator, expression.type)
+			appendUnary(expression.operator, expression.value.type)
 		}
 		is CheckedExpression.Binary -> appendBinary(expression, output)
 		is CheckedExpression.IsNull -> {
@@ -878,14 +878,17 @@ private fun FrameImage.appendStore(variable: LocalVariable, stack: StackUsage) {
 	appendIndex(variable.index)
 }
 
+/** スタックの一番上にある [type] の値を、[operator] の結果に置き換える。 */
 private fun FrameImage.appendUnary(operator: UnaryOperator, type: Type) {
 	append(
 		when (operator) {
+			// 数値なら絶対値、文字列なら長さにする。
+			UnaryOperator.LENGTH -> if (type == Type.STRING) I.STRLEN else type.select(I.IABS, I.LABS, I.FABS, I.DABS)
 			UnaryOperator.NEGATE -> type.select(I.INEG, I.LNEG, I.FNEG, I.DNEG)
 			UnaryOperator.COMPLEMENT -> if (type == Type.LONG) I.LINV else I.IINV
 			// 0 なら 1、それ以外なら 0 にする。
 			UnaryOperator.NOT -> I.FE
-			UnaryOperator.PLUS, UnaryOperator.LENGTH -> error("$operator has no instruction")
+			UnaryOperator.PLUS -> error("$operator has no instruction")
 		},
 	)
 	appendNarrow(type)
