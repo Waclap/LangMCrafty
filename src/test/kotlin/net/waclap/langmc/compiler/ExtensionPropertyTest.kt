@@ -1978,6 +1978,245 @@ class ExtensionPropertyTest : ClassTestKit() {
 		)
 	}
 
+	@Test
+	fun `言語ガイドの拡張プロパティの例を実行する`() {
+		val properties = """
+			val string.quoted: string
+			    get -> "\"" + this + "\""
+
+			var Monster.percent: int
+			    get -> this.health * 100 / this.maxHealth
+			    set (value):
+			        § this.health = this.maxHealth * value / 100
+		""".trimIndent()
+		val uses = """
+			say §{"a".quoted}
+			val monster = new Monster(7, 20)
+			say §{monster.percent}
+			§ monster.percent = 50
+			say §{monster.health} §{monster.percent}
+			§ monster.percent += 25
+			say §{monster.health} §{"§{monster.percent}%".quoted}
+		""".trimIndent()
+		val monster = "Monster" to """
+			class:
+			    var health: int
+			    val maxHealth: int
+			    constructor(health: int, maxHealth: int):
+			        § this.health = health
+			        § this.maxHealth = maxHealth
+		"""
+		val commands = listOf("say \"a\"", "say 35", "say 10 50", "say 15 \"75%\"")
+		assertRuns("User" to "$properties\n\n$uses", monster, expected = commands)
+		assertRuns("User" to uses, "Lib" to "class:\n${properties.prependIndent("    ")}", monster, expected = commands)
+	}
+
+	@Test
+	fun `拡張プロパティ、拡張関数、infix 関数、演算子の関数を、複数のファイルで互いの中から使う`() = assertRuns(
+		"User" to """
+			import geo.*
+			val Vec.label: string
+			    get -> "sum §{this.sum}".quoted * 2
+			fun operator Vec.minus(other: Vec) -> Vec:
+			    return new Vec(this.x - other.x, this.y - other.y)
+			fun infix Vec.gap(other: Vec) -> int:
+			    return (this - other).norm
+			val a = new Vec(1, 2)
+			val b = new Vec(3, 5)
+			say §{a.label} §{b.norm} §{a dot b}
+			say §{a.doubled + b} §{(a + b).doubled.sum} §{a gap b} §{a.doubled over b} §{b over a.doubled}
+			§ b.mean = a.doubled.sum
+			say §b §{b.mean}
+			§ b.mean += a dot a
+			say §b §{b.mean++} §{b.scale(a.norm).mean}
+			§ a.twin += b
+			say §a §{a.twin(3)}
+		""",
+		"geo.Vec" to """
+			package geo
+			class:
+			    var x: int
+			    var y: int
+			    constructor(x: int, y: int):
+			        § this.x = x
+			        § this.y = y
+			    fun operator plus(other: Vec) -> Vec:
+			        return new Vec(x + other.x, y + other.y)
+			    fun operator invoke(scale: int) -> string:
+			        return this.scale(scale).text.quoted
+			    fun infix dot(other: Vec) -> int:
+			        return new Vec(x * other.x, y * other.y).sum
+			    fun override toString() -> string:
+			        return this.text
+		""",
+		"geo.Vectors" to """
+			package geo
+			class:
+			    val Vec.sum: int
+			        get -> this.x + this.y
+			    val Vec.norm: int
+			        get -> this dot this
+			    val Vec.doubled: Vec
+			        get -> this + this
+			    val Vec.text: string
+			        get -> "(§{this.x}, §{this.y})"
+			    var Vec.mean: int
+			        get:
+			            return this.sum / 2
+			        set (value):
+			            § this.x = value
+			            § this.y = value
+			    var Vec.twin: Vec
+			        get -> this.scale(1)
+			        set (value):
+			            § this.mean = value.mean
+			    fun Vec.scale(n: int) -> Vec:
+			        return new Vec(this.x * n, this.y * n)
+			    fun infix Vec.over(other: Vec) -> bool:
+			        return this.norm > other.norm
+		""",
+		"geo.Texts" to """
+			package geo
+			class:
+			    val string.quoted: string
+			        get -> "'" + this + "'"
+			    fun operator string.mul(count: int) -> string:
+			        return count <= 1 ? this : this + this * (count - 1)
+		""",
+		// b は (3, 5) から (6, 6)、(11, 11)、(12, 12) の順に変わる。a は、(1, 2) + (12, 12) の平均の (13, 13) になる。
+		expected = listOf(
+			"say 'sum 3''sum 3' 34 13",
+			"say (5, 9) 22 13 false true",
+			"say (6, 6) 6",
+			"say (11, 11) 11 60",
+			"say (13, 13) '(39, 39)'",
+		),
+	)
+
+	@Test
+	fun `1 つのファイルに混ぜた拡張プロパティの間違いを、すべて 1 回ずつ報告する`() {
+		val get = "\n    get -> 1"
+		val set = "\n    set (value):\n        pass"
+		val lines = mutableListOf<String>()
+		val errors = mutableListOf<CompileError>()
+
+		/** [text] を字下げ [indent] で足す。[expected] の行番号は、[text] の最初の行を 1 とする。 */
+		fun add(text: String, vararg expected: CompileError, indent: String = "") {
+			expected.mapTo(errors) { it.copy(line = it.line + lines.size) }
+			lines += text.prependIndent(indent).lines()
+		}
+
+		/** `string` の拡張プロパティ [name] を、読み取り、代入、呼び出しで使う。 */
+		fun use(name: String, isReadOnly: Boolean, isCallable: Boolean, indent: String = "") = add(
+			"say §{\"a\".$name + 1}\n§ \"a\".$name = 1\n§ \"a\".$name++\n§ \"a\".$name(1)",
+			*listOf(2, 3).filter { isReadOnly }.map { error(it, ErrorKind.READ_ONLY_VARIABLE, name) }.toTypedArray(),
+			*listOf(4).filter { !isCallable }.map { error(it, ErrorKind.UNSUPPORTED_SYNTAX, ".") }.toTypedArray(),
+			indent = indent,
+		)
+
+		// 名前ごとの宣言とエラー。
+		fun unregistered(name: String) = listOf(
+			"var string?.$name: int$get$set" to listOf(error(1, ErrorKind.NULLABLE_RECEIVER, "string?")),
+			"val Unknown.$name: int$get" to listOf(error(1, ErrorKind.UNKNOWN_CLASS, "Unknown")),
+			"val string[].$name: int$get" to listOf(error(1, ErrorKind.UNSUPPORTED_SYNTAX, "[")),
+			"val string.$name:$get" to listOf(error(1, ErrorKind.UNEXPECTED_END)),
+			"val string.$name: int get -> 1$get" to listOf(error(1, ErrorKind.UNEXPECTED_TOKEN, "get")),
+		)
+		fun registered(name: String) = listOf(
+			"var string.$name: int = 1$get$set" to listOf(error(1, ErrorKind.STORED_EXTENSION_PROPERTY, name)),
+			"val string.$name = 1$get" to listOf(error(1, ErrorKind.STORED_EXTENSION_PROPERTY, name)),
+			"var string.$name$get$set" to listOf(error(1, ErrorKind.MISSING_PROPERTY_TYPE, name)),
+			"val string.$name: Unknown$get" to listOf(error(1, ErrorKind.UNKNOWN_CLASS, "Unknown")),
+			"val string.$name: int" to listOf(error(1, ErrorKind.MISSING_ACCESSOR, name, "get")),
+			"var string.$name: int" to listOf(error(1, ErrorKind.MISSING_ACCESSOR, name, "get"), error(1, ErrorKind.MISSING_ACCESSOR, name, "set")),
+			"var string.$name: int$get" to listOf(error(1, ErrorKind.MISSING_ACCESSOR, name, "set")),
+			"val static string.$name: int$get" to listOf(error(1, ErrorKind.MISPLACED_MODIFIER, "static", "val")),
+			"val string.$name: int\n    get private -> 1" to listOf(error(2, ErrorKind.MISPLACED_MODIFIER, "private", "get")),
+			"val string.$name: int$get$set" to listOf(error(3, ErrorKind.INVALID_ACCESSOR, "set")),
+			"var string.$name: int$get$get$set" to listOf(error(3, ErrorKind.INVALID_ACCESSOR, "get")),
+			"val string.$name: int\n    get -> \"a\"" to listOf(error(2, ErrorKind.TYPE_MISMATCH, "int", "string")),
+			"val string.$name: int\n    get -> 1 +" to listOf(error(2, ErrorKind.UNEXPECTED_END)),
+			"val string.$name: int\n    get:\n        pass" to listOf(error(2, ErrorKind.MISSING_RETURN, name)),
+			"var string.$name: int\n    get -> field\n    set (value):\n        § field = value\n        say §{" to listOf(
+				error(2, ErrorKind.UNKNOWN_VARIABLE, "field"), error(4, ErrorKind.UNKNOWN_VARIABLE, "field"), error(5, ErrorKind.UNCLOSED_EMBEDDING),
+			),
+		)
+		val unregisteredCount = unregistered("x").size
+		val names = List(unregisteredCount + registered("x").size) { it }
+		fun declaration(name: String, index: Int) = (unregistered(name) + registered(name))[index]
+		// 登録できない宣言では、`val` への代入かどうかが分からない。
+		fun isReadOnly(index: Int) = index >= unregisteredCount && declaration("x", index).first.startsWith("val")
+
+		// 中には文を書けるが、拡張プロパティは書けない場所。
+		val blocks = listOf("fun block():", "if true:", "while false:", "try:\n    pass\ncatch (e: Exception):", "as(\"@a\"):", "when 1:\n    case 1:")
+		val memberBlocks = listOf("constructor():", "fun method():")
+
+		fun useAll(indent: String) {
+			for (place in listOf("top", "member")) for (index in names) {
+				use("$place$index", isReadOnly(index), isCallable = true, indent)
+				use("${place}Valid$index", isReadOnly = false, isCallable = false, indent)
+			}
+			for (index in (blocks + memberBlocks).indices) use("misplaced$index", isReadOnly = false, isCallable = true, indent)
+			use("private0", isReadOnly = true, isCallable = true, indent)
+			use("duplicate", isReadOnly = false, isCallable = true, indent)
+			add("say §{\"a\".missing}", error(1, ErrorKind.UNSUPPORTED_SYNTAX, "."), indent = indent)
+		}
+
+		fun declareAll(place: String, indent: String) {
+			for (index in names) {
+				val (text, expected) = declaration("$place$index", index)
+				add(text, *expected.toTypedArray(), indent = indent)
+				add("var string.${place}Valid$index: int$get$set", indent = indent)
+			}
+		}
+		fun misplace(block: String, name: String, indent: String = "") {
+			val inner = block.lines().last().takeWhile { it == ' ' } + "    "
+			val property = "var string.$name: int$get$set".prependIndent(inner)
+			add("$block\n$property", error(block.lines().size + 1, ErrorKind.MISPLACED_EXTENSION_PROPERTY, name), indent = indent)
+		}
+
+		add("fun before():")
+		useAll("    ")
+		declareAll("top", "")
+		add("val private string.private0: int$get", error(1, ErrorKind.MISPLACED_MODIFIER, "private", "val"))
+		add("var string.duplicate: int$get$set")
+		blocks.forEachIndexed { index, block -> misplace(block, "misplaced$index") }
+		add("class:")
+		declareAll("member", "    ")
+		add("var string.duplicate: int$get$set", error(1, ErrorKind.DUPLICATE_EXTENSION_PROPERTY, "string.duplicate"), indent = "    ")
+		memberBlocks.forEachIndexed { index, block -> misplace(block, "misplaced${blocks.size + index}", "    ") }
+		useAll("")
+
+		assertFileErrors("Test" to lines.joinToString("\n"), expected = errors)
+
+		// インターフェースは、クラスと同じファイルには書けない。
+		assertErrors(
+			"""
+				interface:
+				    val string.a: int
+				        get -> 1
+				    val b: int
+				    var string.c: int
+				        get -> 1
+				        set (value):
+				            pass
+				val string.d: int
+				    get -> "a".a + "a".c + "a".e
+				var string.e: int = 1
+				§ "a".a = "a".c
+				§ "a".c += "a".d
+				§ "a".e(1)
+				§ "a".d = 1
+			""",
+			error(2, ErrorKind.MISPLACED_EXTENSION_PROPERTY, "a"),
+			error(5, ErrorKind.MISPLACED_EXTENSION_PROPERTY, "c"),
+			error(11, ErrorKind.STORED_EXTENSION_PROPERTY, "e"),
+			error(11, ErrorKind.MISSING_ACCESSOR, "e", "get"),
+			error(11, ErrorKind.MISSING_ACCESSOR, "e", "set"),
+			error(15, ErrorKind.READ_ONLY_VARIABLE, "d"),
+		)
+	}
+
 	/** パッケージ [packageName] に置く、[label] と値を返す `string` の拡張プロパティ [name] を持つクラス。 */
 	private fun library(packageName: String, name: String, label: String = name): String {
 		val header = if (packageName.isEmpty()) "" else "package $packageName\n"
