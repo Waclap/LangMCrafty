@@ -260,6 +260,9 @@ internal class FieldSymbol(
 
 	/** オブジェクトの中か、`static` 変数ではクラスの中での番号。値を保存しないか、[ClassSymbol.indexFields] で決めていなければ null。 */
 	var index: Int? = null
+
+	/** 拡張プロパティの宣言か、`get` と `set` の中に間違いがあるか。拡張プロパティでなければ false。すべてのファイルの中身を調べるまでは決まらない。 */
+	var hasInvalidDeclaration = false
 }
 
 /**

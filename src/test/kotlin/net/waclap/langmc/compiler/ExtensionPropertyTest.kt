@@ -1252,6 +1252,411 @@ class ExtensionPropertyTest : ClassTestKit() {
 			"say 2",
 		)
 	}
+
+	/** 引数の違う `invoke` を持つ、拡張プロパティの値のクラス。 */
+	private val tag = "Tag" to """
+		class:
+		    val name: string
+		    constructor(name: string):
+		        § this.name = name
+		    fun operator invoke(n: int, [by] scale: int = 1) -> string:
+		        say call §{this.name}
+		        return "§{this.name}§{n * scale}"
+		    fun operator invoke() -> Tag:
+		        return new Tag(this.name + "+")
+	"""
+
+	@Test
+	fun `メソッド、拡張関数、フィールド、拡張プロパティの順に、呼び出せるものを選ぶ`() = assertCommands(
+		"""
+			class:
+			    val field = new Tag("field")
+			    val static shared = new Tag("static")
+			    fun method(text: string) -> string:
+			        return "method " + text
+			    fun field(text: string) -> string:
+			        return "method " + text
+			    fun all() -> string:
+			        return this.method(1) + this.property(2)
+			val Test.method: Tag
+			    get -> new Tag("property")
+			val Test.extension: Tag
+			    get -> new Tag("property")
+			fun Test.extension(text: string) -> string:
+			    return "extension " + text
+			val Test.field: Tag
+			    get -> new Tag("property")
+			val Test.shared: Tag
+			    get -> new Tag("property")
+			val Test.property: Tag
+			    get -> new Tag("property")
+			val t = new Test()
+			say §{t.method("a")} §{t.extension("a")} §{t.field("a")}
+			say §{t.method(1)}
+			say §{t.extension(1)}
+			say §{t.field(1)}
+			say §{t.shared(1)}
+			say §{t.property(3, by 2)}
+			say §{t.property()()(1)}
+			say §{t.all()}
+		""",
+		"say method a extension a method a",
+		"say call property", "say property1",
+		"say call property", "say property1",
+		"say call field", "say field1",
+		"say call property", "say property1",
+		"say call property", "say property6",
+		"say call property++", "say property++1",
+		"say call property", "say call property", "say property1property2",
+		others = arrayOf(tag),
+	)
+
+	@Test
+	fun `使えないメソッドしか無ければ、拡張プロパティを呼び出す`() = assertCommands(
+		"val Other.x: Tag\n    get -> new Tag(\"property\")\nsay §{new Other().x(1)}",
+		"say call property", "say property1",
+		others = arrayOf(tag, "Other" to "class:\n    fun private x(n: int) -> int:\n        return n"),
+	)
+
+	@Test
+	fun `プリミティブ型の値とインターフェースの値の拡張プロパティを呼び出す`() = assertCommands(
+		"""
+			fun operator string.invoke(n: int) -> string:
+			    return "§{this}-§n"
+			val string.x: string
+			    get -> this + this
+			val double.x: string
+			    get -> "double §{this}"
+			val bool.x: string
+			    get -> "bool §{this}"
+			val Named.x: string
+			    get -> this.name
+			fun string.x(text: string) -> string:
+			    return this + text
+			const TEXT = "t"
+			val n = 5
+			say §{"a".x(1)} §{"a".x("b")} §{TEXT.x(2)} §{"a".x(1).x(2)}
+			say §{1.x(2)} §{n.x(3)} §{0.5.x(4)} §{true.x(5)} §{new Dog().x(6)}
+		""",
+		"say aa-1 ab tt-2 aa-1aa-1-2", "say double 1.0-2 double 5.0-3 double 0.5-4 bool true-5 Pochi-6",
+		others = animals,
+	)
+
+	@Test
+	fun `呼び出す拡張プロパティの対象の値を、1 回だけ、引数より先に計算する`() = assertCommands(
+		"""
+			fun create(node: Node?) -> Node?:
+			    say create
+			    return node
+			fun some() -> Node:
+			    say some
+			    return new Node("b")
+			fun log(n: int) -> int:
+			    say log §n
+			    return n
+			val Node.tag: Tag
+			    get:
+			        say get §{this.name}
+			        return new Tag(this.name)
+			fun Node.tag(text: string) -> string:
+			    return this.name + text
+			val a: Node? = new Node("a")
+			say §{some().tag(log(1), by log(2))}
+			say §{some().tag("c")}
+			say §{create(a)?.tag(log(3)) ?: "none"}
+			say §{create(null)?.tag(log(4)) ?: "none"}
+			if a != null:
+			    say §{a.tag(5)}
+		""",
+		"say some", "say get b", "say log 1", "say log 2", "say call b", "say b2",
+		"say some", "say bc",
+		"say create", "say get a", "say log 3", "say call a", "say a3",
+		"say create", "say none",
+		"say get a", "say call a", "say a5",
+		others = arrayOf(node, tag),
+	)
+
+	@Test
+	fun `型を省略したフィールドの初期値で、拡張プロパティを呼び出す`() = assertCommands(
+		"""
+			val Test.size: Tag
+			    get -> new Tag("property")
+			val Test.label: Tag
+			    get -> new Tag("label")
+			class:
+			    val size = this.size(1)
+			    val text = this.label(2)
+			    fun size(n: int) -> int:
+			        return n + 10
+			val t = new Test()
+			val size: int = t.size
+			val text: string = t.text
+			say §size §text
+		""",
+		"say call label", "say 11 label2",
+		others = arrayOf(tag),
+	)
+
+	@Test
+	fun `標準の format を、拡張プロパティの値より優先する`() {
+		val properties = """
+			val double.format: Tag
+			    get -> new Tag("double")
+			val float.format: Tag
+			    get -> new Tag("float")
+			val string.format: Tag
+			    get -> new Tag("string")
+		""".trimIndent()
+		assertCommands(
+			"$properties\nval x = 2.5d\nsay §{1.5.format(1)} §{x.format(digits = 2)}\nsay §{x.format().name} §{x.format(1, by 2)}\nsay §{\"a\".format(1)}",
+			"say 1.5 2.50", "say call double", "say double+ double2", "say call string", "say string1",
+			others = arrayOf(tag),
+		)
+		// どちらにも渡せなければ、標準の `format` のエラーにする。
+		assertErrors(
+			"$properties\n§ 1.5.format(\"a\")\n§ 1.5.format(1, 2, 3)\n§ 1.5.format(unknown)",
+			error(7, ErrorKind.TYPE_MISMATCH, "int", "string"),
+			error(8, ErrorKind.TOO_MANY_ARGUMENTS, "format", "1", "3"),
+			error(9, ErrorKind.UNKNOWN_VARIABLE, "unknown"),
+			others = arrayOf(tag),
+		)
+		// 値に `invoke` が無ければ、拡張プロパティが無いときと同じにする。
+		val body = "say §{1.5.format(1)}\n§ 1.5.format(\"a\")\n§ 1.5.format()\n§ \"a\".format(1)\n§ 1.format(1)"
+		for (source in listOf(body, "$body\nval double.format: int\n    get -> 1\nval string.format: int\n    get -> 1\nval int.format: int\n    get -> 1")) {
+			assertErrors(
+				source,
+				error(2, ErrorKind.TYPE_MISMATCH, "int", "string"),
+				error(3, ErrorKind.MISSING_ARGUMENT, "format", "digits"),
+				error(4, ErrorKind.INVALID_OPERAND, "format", "string"),
+				error(5, ErrorKind.INVALID_OPERAND, "format", "int"),
+			)
+		}
+	}
+
+	@Test
+	fun `呼び出せない拡張プロパティを、エラーにする`() {
+		val signatures = "Tag.invoke(n: int, [by] scale: int) -> string, Tag.invoke() -> Tag"
+		assertErrors(
+			"""
+				val t = new Test()
+				val n: Test? = find()
+				§ t.tag("a")
+				§ t.count(1)
+				§ "a".count(1)
+				§ t.size(1)
+				§ t.maybe(1)
+				§ n.tag(1)
+				§ t.f("a")
+				§ t.f(missing)
+				§ t.g(1)
+				§ 1.tag("a")
+				val x: int = t.tag(1)
+				§ t.tag(m = 1)
+				§ Test.tag(1)
+				fun find() -> Test?:
+				    return null
+				val Test.tag: Tag
+				    get -> new Tag("a")
+				val int.tag: Tag
+				    get -> new Tag("a")
+				val Test.count: int
+				    get -> 1
+				val string.count: int
+				    get -> 1
+				val Test.size: Tag
+				    get -> new Tag("a")
+				val Test.maybe: Tag?
+				    get -> null
+				val Test.f: Tag
+				    get -> new Tag("a")
+				val Test.g: int
+				    get -> 1
+				fun Test.g(text: string):
+				    pass
+				class:
+				    val size = 1
+				    fun f(n: int):
+				        pass
+			""",
+			error(3, ErrorKind.NO_MATCHING_FUNCTION, "invoke", "string", signatures),
+			error(4, ErrorKind.UNKNOWN_MEMBER, "Test", "count"),
+			error(5, ErrorKind.UNSUPPORTED_SYNTAX, "."),
+			error(6, ErrorKind.UNKNOWN_MEMBER, "Test", "size"),
+			error(7, ErrorKind.NULLABLE_VALUE, "Tag?"),
+			error(8, ErrorKind.NULLABLE_VALUE, "Test?"),
+			error(9, ErrorKind.NO_MATCHING_FUNCTION, "f", "string", "f(n: int)"),
+			error(10, ErrorKind.UNKNOWN_VARIABLE, "missing"),
+			error(11, ErrorKind.TYPE_MISMATCH, "string", "int"),
+			error(12, ErrorKind.NO_MATCHING_FUNCTION, "invoke", "string", signatures),
+			error(13, ErrorKind.TYPE_MISMATCH, "int", "string"),
+			error(14, ErrorKind.NO_MATCHING_FUNCTION, "invoke", "int", signatures),
+			error(15, ErrorKind.UNKNOWN_MEMBER, "Test", "tag"),
+			others = arrayOf(tag),
+		)
+	}
+
+	@Test
+	fun `1 つに決まらない拡張プロパティの呼び出しを、ほかに呼び出せるものが無いときだけエラーにする`() {
+		val properties = "val Named.x: Tag\n    get -> new Tag(\"a\")\nval Aged.x: Tag\n    get -> new Tag(\"b\")\nval dog = new Dog()"
+		val ambiguous = error(6, ErrorKind.AMBIGUOUS_EXTENSION_PROPERTY, "x", "Named.x, Aged.x")
+		val others = arrayOf(tag, *animals)
+		assertErrors("$properties\n§ dog.x(1)", ambiguous, others = others)
+		assertErrors("$properties\n§ dog.x(\"a\", unknown)", ambiguous, error(6, ErrorKind.UNKNOWN_VARIABLE, "unknown"), others = others)
+		val extension = "fun Dog.x(n: int) -> int:\n    return n"
+		assertCommands("$properties\nsay §{dog.x(1)}\n$extension", "say 1", others = others)
+		assertErrors("$properties\n§ dog.x(\"a\")\n$extension", ambiguous, others = others)
+		val method = "Dog" to "class:\n    L Named\n    L Aged\n    val override name: string\n        get -> \"a\"\n    val override age: int\n        get -> 1\n    fun x(n: int) -> int:\n        return n"
+		val othersWithMethod = arrayOf(tag, *animals.filter { it.first != "Dog" }.toTypedArray(), method)
+		assertCommands("$properties\nsay §{dog.x(1)}", "say 1", others = othersWithMethod)
+		assertErrors("$properties\n§ dog.x(\"a\")", ambiguous, others = othersWithMethod)
+	}
+
+	@Test
+	fun `間違いのある拡張プロパティを呼び出しても、エラーを追加しない`() {
+		val calls = "\n§ \"a\".x(1)\nval s: string = \"a\".x(1)\n§ \"a\".x(1, 2).unknown"
+		val get = "\n    get -> new Tag(\"a\")"
+		val unknown = mapOf(
+			"val string?.x: Tag$get" to error(1, ErrorKind.NULLABLE_RECEIVER, "string?"),
+			"val Unknown.x: Tag$get" to error(1, ErrorKind.UNKNOWN_CLASS, "Unknown"),
+			"val string.x = 1$get" to error(1, ErrorKind.STORED_EXTENSION_PROPERTY, "x"),
+			"val string.x$get" to error(1, ErrorKind.MISSING_PROPERTY_TYPE, "x"),
+			"val string.x: Unknown$get" to error(1, ErrorKind.UNKNOWN_CLASS, "Unknown"),
+			"val string[].x: Tag$get" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "["),
+			"val string.x: Tag[]$get" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "["),
+			"val string.x:$get" to error(1, ErrorKind.UNEXPECTED_END),
+		)
+		// 型の分かる宣言では、渡せる引数で呼び出す。
+		val known = mapOf(
+			"val string.x: Tag = 1$get" to error(1, ErrorKind.STORED_EXTENSION_PROPERTY, "x"),
+			"val string.x: Tag" to error(1, ErrorKind.MISSING_ACCESSOR, "x", "get"),
+			"val static string.x: Tag$get" to error(1, ErrorKind.MISPLACED_MODIFIER, "static", "val"),
+			"val string.x: Tag$get$get" to error(3, ErrorKind.INVALID_ACCESSOR, "get"),
+		)
+		val validCalls = "\n§ \"a\".x(1)\nval s: string = \"a\".x(1)"
+		for ((declaration, expected) in unknown.mapKeys { it.key to calls } + known.mapKeys { it.key to validCalls }) {
+			val (property, uses) = declaration
+			assertErrors(property + uses, expected, others = arrayOf(tag))
+			assertErrors("class:\n${property.prependIndent("    ")}$uses", expected.copy(line = expected.line + 1), others = arrayOf(tag))
+		}
+		val property = "val string.x: Tag$get"
+		assertErrors("interface:\n${property.prependIndent("    ")}$calls", error(2, ErrorKind.MISPLACED_EXTENSION_PROPERTY, "x"), others = arrayOf(tag))
+		assertErrors("fun f():\n${property.prependIndent("    ")}$calls", error(2, ErrorKind.MISPLACED_EXTENSION_PROPERTY, "x"), others = arrayOf(tag))
+		assertErrors(
+			"$property\nclass:\n${property.prependIndent("    ")}$calls",
+			error(4, ErrorKind.DUPLICATE_EXTENSION_PROPERTY, "string.x"),
+			others = arrayOf(tag),
+		)
+		// 同じ名前の関数があっても、渡せなければ、分からない拡張プロパティのつもりだったかもしれない。
+		assertErrors(
+			"val string?.x: Tag$get\nfun string.x(n: bool) -> int:\n    return 1\nval i: string = \"a\".x(true)$calls\n§ 1.5.format(\"a\")\nval Unknown.format: Tag$get",
+			error(1, ErrorKind.NULLABLE_RECEIVER, "string?"),
+			error(5, ErrorKind.TYPE_MISMATCH, "string", "int"),
+			error(10, ErrorKind.UNKNOWN_CLASS, "Unknown"),
+			others = arrayOf(tag),
+		)
+		// 親クラスが分からなければ、優先するメソッドかフィールドがあるかもしれない。
+		assertErrors(
+			"class:\n    L extends Unknown\nval Test.x: Tag$get\nval s: int = new Test().x(1)\n§ new Test().x(\"a\")",
+			error(2, ErrorKind.UNKNOWN_CLASS, "Unknown"),
+			others = arrayOf(tag),
+		)
+	}
+
+	@Test
+	fun `間違いのある拡張プロパティの値に invoke が無くても、呼び出した行にエラーを追加しない`() {
+		val get = "\n    get -> 1"
+		val set = "\n    set (value):\n        pass"
+		val declarations = mapOf(
+			"val T.x: int = 1$get" to listOf(error(1, ErrorKind.STORED_EXTENSION_PROPERTY, "x")),
+			"val T.x: int" to listOf(error(1, ErrorKind.MISSING_ACCESSOR, "x", "get")),
+			"val T.x: int\n    get" to listOf(error(2, ErrorKind.MISSING_BLOCK_COLON)),
+			"var T.x: int$get" to listOf(error(1, ErrorKind.MISSING_ACCESSOR, "x", "set")),
+			"var T.x: int$set" to listOf(error(1, ErrorKind.MISSING_ACCESSOR, "x", "get")),
+			"var T.x: int" to listOf(error(1, ErrorKind.MISSING_ACCESSOR, "x", "get"), error(1, ErrorKind.MISSING_ACCESSOR, "x", "set")),
+			"val static T.x: int$get" to listOf(error(1, ErrorKind.MISPLACED_MODIFIER, "static", "val")),
+			"val open T.x: int$get" to listOf(error(1, ErrorKind.MISPLACED_MODIFIER, "open", "val")),
+			"var T.x: int$get\n    set static (value):\n        pass" to listOf(error(3, ErrorKind.MISPLACED_MODIFIER, "static", "set")),
+			"val T.x: int$get$set" to listOf(error(3, ErrorKind.INVALID_ACCESSOR, "set")),
+			"val T.x: int$get$get" to listOf(error(3, ErrorKind.INVALID_ACCESSOR, "get")),
+			"var T.x: int$get$set$set" to listOf(error(5, ErrorKind.INVALID_ACCESSOR, "set")),
+			"val T.x: int\n    get private -> 1" to listOf(error(2, ErrorKind.MISPLACED_MODIFIER, "private", "get")),
+		)
+		val others = arrayOf("Box" to "class:\n    pass")
+		for ((receiver, value) in listOf("Box" to "new Box()", "string" to "\"a\"")) {
+			val calls = "\n§ $value.x(1)\nval s: string = $value.x()\n§ $value.x(1).unknown\n§ $value.x(missing)"
+			// 同じ名前の関数があれば、その関数に渡せない原因を報告する。
+			val function = "\nfun $receiver.x(n: bool) -> int:\n    return 1\nval i: string = $value.x(true)"
+			for ((declaration, expected) in declarations) {
+				val property = declaration.replace("T.x", "$receiver.x")
+				for ((source, offset) in listOf(property to 0, "class:\n${property.prependIndent("    ")}" to 1)) {
+					val errors = expected.map { it.copy(line = it.line + offset) }.toTypedArray()
+					val end = source.lines().size
+					assertErrors(source + calls, *errors, error(end + 4, ErrorKind.UNKNOWN_VARIABLE, "missing"), others = others)
+					assertErrors(
+						"$source$function\n§ $value.x(1)",
+						*errors, error(end + 3, ErrorKind.TYPE_MISMATCH, "string", "int"), error(end + 4, ErrorKind.TYPE_MISMATCH, "bool", "int"),
+						others = others,
+					)
+				}
+			}
+			val accessError = if (receiver == "Box") error(3, ErrorKind.UNKNOWN_MEMBER, "Box", "x") else error(3, ErrorKind.UNSUPPORTED_SYNTAX, ".")
+			assertErrors("val $receiver.x: int$get\n§ $value.x(1)", accessError, others = others)
+		}
+		// トップレベルでは、アクセス修飾子も使えない。
+		assertErrors("val private string.x: int$get\n§ \"a\".x(1)", error(1, ErrorKind.MISPLACED_MODIFIER, "private", "val"))
+		// 標準の `format` を呼び出せるときは、今までどおり使う。
+		assertErrors(
+			"val double.format: int = 1$get\nval s: int = 1.5.format(1)\n§ 1.5.format(\"a\")",
+			error(1, ErrorKind.STORED_EXTENSION_PROPERTY, "format"), error(3, ErrorKind.TYPE_MISMATCH, "int", "string"),
+			error(4, ErrorKind.TYPE_MISMATCH, "int", "string"),
+		)
+		assertErrors("val string.format: int = 1$get\n§ \"a\".format(1)", error(1, ErrorKind.STORED_EXTENSION_PROPERTY, "format"))
+	}
+
+	@Test
+	fun `中身に間違いのある拡張プロパティの値に invoke が無くても、呼び出した行にエラーを追加しない`() {
+		val set = "\n    set (value):\n        pass"
+		val others = arrayOf(tag, "Box" to "class:\n    pass")
+		for ((receiver, value) in listOf("Box" to "new Box()", "string" to "\"a\"")) {
+			val invalid = mapOf(
+				"val $receiver.x: int\n    get -> new Tag(\"a\")" to error(2, ErrorKind.TYPE_MISMATCH, "int", "Tag"),
+				"val $receiver.x: int\n    get -> field" to error(2, ErrorKind.UNKNOWN_VARIABLE, "field"),
+				"var $receiver.x: int\n    get -> 1\n    set (value):\n        § field = value" to error(4, ErrorKind.UNKNOWN_VARIABLE, "field"),
+				"var $receiver.x: int\n    get:\n        pass$set" to error(2, ErrorKind.MISSING_RETURN, "x"),
+			)
+			val missing =
+				if (receiver == "Box") error(1, ErrorKind.UNKNOWN_MEMBER, "Box", "x") else error(1, ErrorKind.UNSUPPORTED_SYNTAX, ".")
+			val calls = listOf("§ $value.x(1)", "val s: string = $value.x()", "§ $value.x(missing)")
+			val uses = listOf(calls.joinToString("\n"), "fun f():\n" + calls.joinToString("\n").prependIndent("    "))
+
+			fun check(property: String, errors: List<CompileError>, hasMissing: Boolean) {
+				for (use in uses) for ((declaration, offset) in listOf(property to 0, "class:\n${property.prependIndent("    ")}" to 1)) {
+					for (isUsedFirst in listOf(true, false)) {
+						val useStart = (if (isUsedFirst) 0 else declaration.lines().size) + use.lines().size - calls.size
+						val declarationStart = offset + if (isUsedFirst) use.lines().size else 0
+						val useErrors = calls.indices.flatMap { index ->
+							listOfNotNull(
+								missing.copy(line = useStart + index + 1).takeIf { hasMissing },
+								error(useStart + index + 1, ErrorKind.UNKNOWN_VARIABLE, "missing").takeIf { index == 2 },
+							)
+						}
+						val expected = (errors.map { it.copy(line = it.line + declarationStart) } + useErrors).sortedBy { it.line }
+						val source = if (isUsedFirst) "$use\n$declaration" else "$declaration\n$use"
+						assertErrors(source, *expected.toTypedArray(), others = others)
+					}
+				}
+			}
+			for ((property, error) in invalid) check(property, listOf(error), hasMissing = false)
+			check("var $receiver.x: int\n    get -> 1$set", emptyList(), hasMissing = true)
+		}
+		assertErrors("§ \"a\".format(1)\nval string.format: int\n    get -> \"a\"", error(3, ErrorKind.TYPE_MISMATCH, "int", "string"))
+		// 中身の間違いが、拡張プロパティの値の呼び出しだけなら、その行のエラーを残す。
+		assertErrors("val string.x: int\n    get -> this.x(1)", error(2, ErrorKind.UNSUPPORTED_SYNTAX, "."))
+		assertErrors(
+			"val string.x: int\n    get -> this.y(1)\nval string.y: int\n    get -> this.x(1)",
+			error(2, ErrorKind.UNSUPPORTED_SYNTAX, "."), error(4, ErrorKind.UNSUPPORTED_SYNTAX, "."),
+		)
+	}
 }
 
 /** `string` の拡張プロパティ `x` を、`int` の値として読み取る行。 */

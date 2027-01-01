@@ -339,7 +339,8 @@ internal class Checker(
 	private fun checkAccessors(field: DeclaredField): List<CheckedFunction> {
 		val symbol = field.symbol
 		val isInClass = field.declaration !in scope.script.script.extensionProperties
-		return listOfNotNull(
+		val errorCount = scope.fixedErrorCount
+		val functions = listOfNotNull(
 			field.getter?.let { it to symbol.getter },
 			field.setter?.let { it to symbol.setter },
 		).mapNotNull { (declaration, function) ->
@@ -352,6 +353,9 @@ internal class Checker(
 			val parameters = declaration.parameters.map { Parameter(declaration.line, it, type = null, default = null) }
 			checkBody(declaration.line, function, parameters, declaration.body.orEmpty(), declaration.hasSyntaxError)
 		}
+		// 後で除くかもしれない間違いだけでは、宣言に間違いがあるとは決められない。
+		if (symbol.receiver != null && scope.fixedErrorCount > errorCount) symbol.hasInvalidDeclaration = true
+		return functions
 	}
 
 	/** コンパイラが中身を作る [generated] の関数。 */
@@ -1140,9 +1144,8 @@ internal class Checker(
 		val type = receiver.type
 		val owner = (type as? Type.Reference)?.symbol
 		val field = owner?.findField(name)
-		val isReadable = field?.isStatic == false && canAccess(field.owner, field.access)
 		// 分からない親クラスに、優先するフィールドがあるかもしれない。
-		val mayHideProperty = isReadable || owner != null && hasUnknownMembers(owner)
+		val mayHideProperty = findReadableField(type, name) != null || owner != null && hasUnknownMembers(owner)
 		if (type != Type.UNKNOWN && !type.isNullable && !mayHideProperty) {
 			when (val selection = selectExtensionProperty(name, type)) {
 				is PropertySelection.Selected -> {
@@ -1171,6 +1174,10 @@ internal class Checker(
 		}
 		return Target.Invalid
 	}
+
+	/** [type] の値から、このファイルで読み取れるフィールド [name]。同じ名前の拡張プロパティより優先する。無ければ null。 */
+	private fun findReadableField(type: Type, name: String): FieldSymbol? =
+		(type as? Type.Reference)?.symbol?.findField(name)?.takeIf { !it.isStatic && canAccess(it.owner, it.access) }
 
 	/** [type] の値から使える拡張プロパティ [name] を選んだ結果。報告はしない。 */
 	private fun selectExtensionProperty(name: String, type: Type): PropertySelection {
@@ -2432,6 +2439,20 @@ internal class Checker(
 		}
 	}
 
+	/** [type] の値の、フィールドか拡張プロパティ [name] の値の型。値が無ければ null。[isOptional] なら、使えない値も無いものとする。1 つに決まらないか、分からなければ [Type.UNKNOWN]。 */
+	private fun findCallableType(type: Type, name: String, isOptional: Boolean): Type? {
+		findReadableField(type, name)?.let { return findCallableType(listOf(it)) }
+		return when (val selection = selectExtensionProperty(name, type)) {
+			is PropertySelection.Selected -> findCallableType(listOf(selection.property))
+			is PropertySelection.Ambiguous -> Type.UNKNOWN
+			is PropertySelection.None -> when {
+				selection.isUncertain -> Type.UNKNOWN
+				isOptional -> null
+				else -> findCallableType((type as? Type.Reference)?.symbol?.findMembers(name).orEmpty())
+			}
+		}
+	}
+
 	/** 同じ名前の [members] が表す値の型。[members] が無ければ null、1 つに決まらないか、まだ分からなければ [Type.UNKNOWN]。 */
 	private fun findCallableType(members: List<MemberSymbol>): Type? = when (val member = members.singleOrNull()) {
 		is FieldSymbol -> if (member == untypedField) null else member.knownType ?: Type.UNKNOWN
@@ -2546,7 +2567,7 @@ internal class Checker(
 		return if (receiver != null && readsReceiver) calculateOnce(call.line) { fix -> check(fix(receiver)) } else check(receiver)
 	}
 
-	/** 値 [receiver] のメソッドか拡張関数の呼び出しを調べる。 */
+	/** 値 [receiver] のメソッドか拡張関数か、フィールドか拡張プロパティの値の `invoke` の呼び出しを調べる。 */
 	private fun checkMemberCall(call: Expression.Call, receiver: Operand): CheckedExpression {
 		val name = call.name
 		val type = receiver.type
@@ -2557,27 +2578,31 @@ internal class Checker(
 		val extensions = FoundFunctions(usableExtensions, foundExtensions.isUncertain, foundExtensions.uncertainClasses)
 		val canCall = type != Type.UNKNOWN && !type.isNullable && !found.isUncertain
 		val isUncertain = symbol != null && hasUnknownMembers(symbol)
-		val hasFunction = found.functions.isNotEmpty() || foundExtensions.functions.isNotEmpty()
+		// 標準の `format` は、同じ名前のメソッドの無い値で使う。
+		val canFormat = name == "format" && found.functions.isEmpty() && !found.isUncertain
+		val isFormattable = canFormat && (type == Type.FLOAT || type == Type.DOUBLE)
+		val hasFunction = found.functions.isNotEmpty() || foundExtensions.functions.isNotEmpty() || isFormattable
 		// 間違いのために分からない関数があれば、それを呼び出すつもりだったかもしれない。
-		val invoke = if (symbol == null || !canCall || isUncertain || foundExtensions.isUncertain) null else {
-			val fields = symbol.findMembers(name).filter { !hasFunction || !it.isClassMember && canAccess(it.owner, it.access) }
-			createInvoke(call, findCallableType(fields), isOptional = hasFunction) {
+		val invoke = if (!canCall || isUncertain || foundExtensions.isUncertain) null else {
+			createInvoke(call, findCallableType(type, name, isOptional = hasFunction), isOptional = hasFunction) {
 				readFieldOf(call.line, receiver, name)
 			}
 		}
-		// 標準の `format` は、同じ名前のメソッドの無い値で使う。
-		val canFormat = name == "format" && found.functions.isEmpty() && !found.isUncertain
-		if (canFormat && usableExtensions.isEmpty() && !extensions.isUncertain && invoke == null) return checkFormat(call, readOperand(receiver, required = null))
+		val hasOnlyFormat = canFormat && usableExtensions.isEmpty() && !extensions.isUncertain
+		if (hasOnlyFormat && invoke == null) return checkFormat(call, readOperand(receiver, required = null))
 
 		val methods = found.functions.filter { it.kind != FunctionKind.STATIC && canAccess(it.owner, it.access) }
-		val isFormattable = canFormat && (type == Type.FLOAT || type == Type.DOUBLE)
 		if (!canCall || methods.isEmpty() && usableExtensions.isEmpty() && !isFormattable) {
 			val operands = if (invoke == null || !hasFunction) null else call.arguments.map { createOperand(it.value) }
 			return invoke?.invoke(operands) ?: checkUnusableCall(call, readOperand(receiver, required = null), found, foundExtensions, operands)
 		}
 		val createFallback = when {
 			isFormattable -> { operands: List<Operand> ->
-				if (acceptsFormat(call, operands)) checkFormat(call, readOperand(receiver, required = null), operands) else null
+				val isAccepted = acceptsFormat(call, operands)
+				val invoked = if (isAccepted) null else invoke?.invoke(operands)
+				// ほかに呼び出せるものが無ければ、渡せない原因を、標準の `format` のエラーとして報告する。
+				val usesFormat = isAccepted || invoked == null && hasOnlyFormat
+				if (usesFormat) checkFormat(call, readOperand(receiver, required = null), operands) else invoked
 			}
 			else -> invoke
 		}
@@ -2613,9 +2638,12 @@ internal class Checker(
 			checkAccess(line, extension.owner, name, extension.access)
 			return invalidMember(line, receiver, readArguments(call, operands))
 		}
+		if (function == null) {
+			reportNotCallable(line, type, name) { findMemberOwner(line, receiver)?.let { reportUnknownMember(line, it, name) } }
+			return invalidMember(line, receiver, readArguments(call, operands))
+		}
 		val symbol = findMemberOwner(line, receiver)
-		if (symbol != null && function == null) reportUnknownMember(line, symbol, name)
-		if (symbol == null || function == null || isUncertain(symbol, function.owner, function.access)) {
+		if (symbol == null || isUncertain(symbol, function.owner, function.access)) {
 			return invalidMember(line, receiver, readArguments(call, operands))
 		}
 		if (function.kind == FunctionKind.STATIC) {
@@ -2624,6 +2652,15 @@ internal class Checker(
 		}
 		checkAccess(line, function.owner, name, function.access)
 		return checkFunctionCall(call, function, receiver, operands)
+	}
+
+	/** [type] の値に、[line] の行で呼び出せる [name] が無いことを、[report] で報告する。[name] が拡張プロパティなら、その宣言の間違いを直すと呼び出せるかもしれないので、宣言に間違いがあるときは除く。 */
+	private fun reportNotCallable(line: Int, type: Type, name: String, report: () -> Unit) {
+		val selection = if (findReadableField(type, name) == null) selectExtensionProperty(name, type) else null
+		if (selection !is PropertySelection.Selected) return report()
+		// 報告を除くときは、宣言のあるファイルの間違いのために、このファイルも実行できない。
+		scope.useFunctionOf(line, selection.property.owner)
+		scope.holdErrors(selection.property, report)
 	}
 
 	/** [type] の値を拡張する、このファイルから見える拡張関数 [name]。アクセス修飾子のために使えないものも含む。nullable 型では、null を除いた型の値を拡張するもの。 */
@@ -2763,7 +2800,7 @@ internal class Checker(
 		val line = call.line
 		val type = value.type
 		if (type != Type.UNKNOWN && type != Type.FLOAT && type != Type.DOUBLE) {
-			report(line, ErrorKind.INVALID_OPERAND, call.name, type.sourceName)
+			reportNotCallable(line, type, call.name) { report(line, ErrorKind.INVALID_OPERAND, call.name, type.sourceName) }
 			return CheckedExpression.Invalid(line, listOf(value) + checkUnknownArguments(call))
 		}
 		val result = checkArguments(call, FORMAT_PARAMETERS, operands = operands) { (digits) ->

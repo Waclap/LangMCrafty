@@ -446,6 +446,7 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 		for (declaration in (topLevel + members).filter { it.isValid }.sortedBy { it.line }) {
 			val reference = declaration.receiver ?: continue
 			val name = declaration.name
+			val errorCount = scope.errors.size
 			val receiver = if (reference.isNullable) Type.UNKNOWN else scope.resolveType(reference)
 			val isDuplicate = receiver != Type.UNKNOWN && declared.any { it.symbol.name == name && it.symbol.receiver == receiver }
 			if (reference.isNullable) {
@@ -454,6 +455,8 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 				scope.report(declaration.line, ErrorKind.DUPLICATE_EXTENSION_PROPERTY, "${receiver.sourceName}.$name")
 			}
 			val field = declareExtensionProperty(declaration, receiver, declaration in topLevel)
+			// `get` と `set` の中の間違いは、[Checker] が加える。
+			field.symbol.hasInvalidDeclaration = scope.errors.size > errorCount || declaration.accessors.any { it.hasSyntaxError }
 			declared += field
 			// どの宣言のつもりか分からないので、使う場所の間違いを報告しない。
 			if (receiver != Type.UNKNOWN && !isDuplicate) knownExtensionProperties[declaration] = field.symbol

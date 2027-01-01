@@ -76,6 +76,13 @@ internal class FileScope(private val table: ClassTable, val script: ParsedScript
 	val errors = mutableListOf<CompileError>()
 	val uses = mutableListOf<ClassUse>()
 
+	/** [errors] のうち、拡張プロパティの宣言に間違いがあれば除くものの番号と、その拡張プロパティ。 */
+	private val heldErrors = mutableMapOf<Int, FieldSymbol>()
+
+	/** 除くことのない [errors] の数。 */
+	val fixedErrorCount: Int
+		get() = errors.size - heldErrors.size
+
 	/** このファイルのすべての定数を計算する。 */
 	val constantEvaluator = ConstantEvaluator()
 
@@ -271,4 +278,14 @@ internal class FileScope(private val table: ClassTable, val script: ParsedScript
 	fun report(line: Int, kind: ErrorKind, vararg args: String) {
 		errors += CompileError(script.source.path, line, kind, args.toList())
 	}
+
+	/** [check] が報告した間違いを、拡張プロパティ [property] の宣言に間違いがあれば除くものにする。中身は後で調べることがあるので、[findRemainingErrors] で除く。 */
+	fun holdErrors(property: FieldSymbol, check: () -> Unit) {
+		val start = errors.size
+		check()
+		for (index in start..<errors.size) heldErrors[index] = property
+	}
+
+	/** [holdErrors] で除くものを除いた [errors]。すべてのファイルの中身を調べた後に使う。 */
+	fun findRemainingErrors(): List<CompileError> = errors.filterIndexed { index, _ -> heldErrors[index]?.hasInvalidDeclaration != true }
 }
