@@ -10,6 +10,8 @@ package net.waclap.langmc.compiler
  * @property topLevelFunctions トップレベルの関数。間違いがあって呼び出し方が分からない名前では null。
  * @property topLevelExtensions トップレベルの拡張関数。null の意味は [topLevelFunctions] と同じ。
  * @property fields 読み取れたフィールドの宣言。名前が重複したものも含み、書かれた順に並ぶ。
+ * @property extensionProperties 読み取れた拡張プロパティの宣言。トップレベルとクラスのものを含み、書かれた順に並ぶ。
+ * @property topLevelExtensionProperties トップレベルの拡張プロパティ。null の意味は [topLevelFunctions] と同じ。
  * @property constants 読み取れたクラス定数の宣言。並び方は [fields] と同じ。
  * @property generated コンパイラが中身を作る関数。
  * @property enumFields 列挙型の `name` と `ordinal`。この順に並ぶ。ほかの種類では空。
@@ -22,6 +24,8 @@ internal class Declarations(
 	val topLevelFunctions: Map<String, List<Function>?>,
 	val topLevelExtensions: Map<String, List<Function>?>,
 	val fields: List<DeclaredField>,
+	val extensionProperties: List<DeclaredField>,
+	val topLevelExtensionProperties: Map<String, List<FieldSymbol>?>,
 	val constants: List<DeclaredConstant>,
 	val generated: List<GeneratedFunction>,
 	val enumFields: List<FieldSymbol>,
@@ -135,6 +139,9 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 	/** 間違いがあって、呼び出し方が分からない関数の [Function.name]。読み取れない `fun` の行にあり、関数の名前かもしれないだけの語も含む。 */
 	private val unknownNames = mutableSetOf<String>()
 
+	/** 内容が分かり、名前で使えるようにする拡張プロパティ。 */
+	private val knownExtensionProperties = mutableMapOf<FieldDeclaration, FieldSymbol>()
+
 	/** これまでに [createFunction] で作った関数の数。デフォルト値を計算する関数の名前を、同じ名前の関数の間で区別するために使う。 */
 	private var createdCount = 0
 
@@ -156,11 +163,14 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 		val main = createFunction("main", script.parameters, resolveTypes(script.parameters), listOf(Type.INT))
 		val isCallable = checkParameters(script.parameters, main)
 		scope.file.main = main.takeIf { isCallable && !scope.file.isUnreadable }
-		val (constants, fields) = definition?.fields.orEmpty().filter { it.receiver == null }.partition { it.kind == DeclarationKind.CONST }
+		val (members, memberProperties) = definition?.fields.orEmpty().partition { it.receiver == null }
+		val (constants, fields) = members.partition { it.kind == DeclarationKind.CONST }
 		val components = definition?.components.orEmpty() + createEnumFields(definition)
 		val entries = definition?.entries.orEmpty().map { it.toField() }
 		val declaredFields = declareFields(components.toSet(), entries.toSet(), fields)
 		val declaredConstants = declareConstants(constants, components + entries + fields)
+		val extensionProperties = declareExtensionProperties(script.extensionProperties.toSet(), memberProperties)
+		scope.file.extensionProperties = groupExtensionProperties(memberProperties)
 		val getters = (scope.file.components + enumFields)
 			.mapNotNull { field -> field.getter?.let { GeneratedFunction(GeneratedKind.GETTER, it, field) } }
 		val generated = when (definition?.kind) {
@@ -179,7 +189,9 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 		val init = definition?.init?.let { Function(scope.file, INIT_NAME, emptyList(), emptyList(), FunctionKind.PRIVATE, Access.PRIVATE) }
 		val constructors = definition?.takeUnless { isInterface }?.let(::declareConstructors).orEmpty()
 		return Declarations(
-			main, declared, topLevelFunctions, topLevelExtensions, declaredFields, declaredConstants, getters + generated, enumFields, init, constructors,
+			main, declared, topLevelFunctions, topLevelExtensions,
+			declaredFields, extensionProperties, groupExtensionProperties(script.extensionProperties), declaredConstants,
+			getters + generated, enumFields, init, constructors,
 		)
 	}
 
@@ -191,6 +203,11 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 	private fun groupExtensions(names: List<String>, isIncluded: (Function) -> Boolean): Map<String, List<Function>?> =
 		functions.filter { it.receiver != null && isIncluded(it) }.groupBy { it.sourceName } +
 			names.filter { EXTENSION_PREFIX + it in unknownNames }.associateWith { null }
+
+	/** [declarations] の拡張プロパティを、名前ごとに分ける。内容が分からないものがある名前は null にする。 */
+	private fun groupExtensionProperties(declarations: List<FieldDeclaration>): Map<String, List<FieldSymbol>?> =
+		declarations.groupBy { it.name }
+			.mapValues { (_, same) -> same.mapNotNull(knownExtensionProperties::get).takeIf { it.size == same.size } }
 
 	/** 関数の名前か、間違いがあって、関数の名前かもしれない語。 */
 	private val FunctionHeader.names: List<String>
@@ -380,20 +397,9 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 		val misplacedModifiers = declaration.modifiers.filter { it.access == null && it != Modifier.STATIC && !(it == Modifier.OVERRIDE && isReadOnly) }
 		reportMisplaced(declaration.line, misplacedModifiers, declaration.kind.keyword)
 
-		val accessors = mutableMapOf<AccessorKind, AccessorDeclaration>()
-		for (accessor in declaration.accessors) {
-			val kind = accessor.kind
-			// 読み取りだけを制限することはできない。
-			val misplaced = accessor.modifiers.filter { it.access == null || kind == AccessorKind.GET }
-			reportMisplaced(accessor.line, misplaced, kind.keyword)
-			if (kind in accessors || kind == AccessorKind.SET && isReadOnly) {
-				scope.report(accessor.line, ErrorKind.INVALID_ACCESSOR, kind.keyword)
-			}
-			accessors.putIfAbsent(kind, accessor)
-		}
-
+		val accessors = findAccessors(declaration)
 		val access = declaration.modifiers.access ?: Access.PUBLIC
-		val setterAccess = maxOf(access, accessors[AccessorKind.SET]?.modifiers?.access ?: access)
+		val setterAccess = findSetterAccess(declaration, accessors)
 		val getter = accessors[AccessorKind.GET]?.takeIf { it.body != null }
 		val setter = accessors[AccessorKind.SET]?.takeIf { it.body != null }
 		val symbol = FieldSymbol(
@@ -409,6 +415,85 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 		)
 		if (declaration.type != null) symbol.knownType = scope.resolveType(declaration.type)
 		symbol.isStored = getter == null || declaration.value != null
+		return DeclaredField(declaration, symbol, getter, setter)
+	}
+
+	/** [declaration] の `get` と `set`。同じ種類のものが 2 つ以上あれば、最初のもの。重複、`val` の `set`、使えない修飾子は報告する。 */
+	private fun findAccessors(declaration: FieldDeclaration, isTopLevel: Boolean = false): Map<AccessorKind, AccessorDeclaration> {
+		val accessors = mutableMapOf<AccessorKind, AccessorDeclaration>()
+		for (accessor in declaration.accessors) {
+			val kind = accessor.kind
+			// 読み取りだけを制限することはできない。
+			val misplaced = accessor.modifiers.filter { it.access == null || kind == AccessorKind.GET || isTopLevel }
+			reportMisplaced(accessor.line, misplaced, kind.keyword)
+			if (kind in accessors || kind == AccessorKind.SET && declaration.kind == DeclarationKind.VAL) {
+				scope.report(accessor.line, ErrorKind.INVALID_ACCESSOR, kind.keyword)
+			}
+			accessors.putIfAbsent(kind, accessor)
+		}
+		return accessors
+	}
+
+	/** [declaration] に書き込める範囲。[accessors] は、[findAccessors] の結果。 */
+	private fun findSetterAccess(declaration: FieldDeclaration, accessors: Map<AccessorKind, AccessorDeclaration>): Access {
+		val access = declaration.modifiers.access ?: Access.PUBLIC
+		return maxOf(access, accessors[AccessorKind.SET]?.modifiers?.access ?: access)
+	}
+
+	/** トップレベルの [topLevel] とクラスの中の [members] の拡張プロパティを、書かれた順に決める。 */
+	private fun declareExtensionProperties(topLevel: Set<FieldDeclaration>, members: List<FieldDeclaration>): List<DeclaredField> {
+		val declared = mutableListOf<DeclaredField>()
+		for (declaration in (topLevel + members).filter { it.isValid }.sortedBy { it.line }) {
+			val reference = declaration.receiver ?: continue
+			val name = declaration.name
+			val receiver = if (reference.isNullable) Type.UNKNOWN else scope.resolveType(reference)
+			val isDuplicate = receiver != Type.UNKNOWN && declared.any { it.symbol.name == name && it.symbol.receiver == receiver }
+			if (reference.isNullable) {
+				scope.report(reference.line, ErrorKind.NULLABLE_RECEIVER, "${reference.name}?")
+			} else if (isDuplicate) {
+				scope.report(declaration.line, ErrorKind.DUPLICATE_EXTENSION_PROPERTY, "${receiver.sourceName}.$name")
+			}
+			val field = declareExtensionProperty(declaration, receiver, declaration in topLevel)
+			declared += field
+			// どの宣言のつもりか分からないので、使う場所の間違いを報告しない。
+			if (receiver != Type.UNKNOWN && !isDuplicate) knownExtensionProperties[declaration] = field.symbol
+		}
+		return declared
+	}
+
+	/** [receiver] の型の拡張プロパティ。値を保存しないので、処理の書かれた `get` と、`var` では `set` も必要になる。 */
+	private fun declareExtensionProperty(declaration: FieldDeclaration, receiver: Type, isTopLevel: Boolean): DeclaredField {
+		val name = declaration.name
+		val isReadOnly = declaration.kind == DeclarationKind.VAL
+		if (declaration.value != null) {
+			scope.report(declaration.line, ErrorKind.STORED_EXTENSION_PROPERTY, name)
+		} else if (declaration.type == null) {
+			scope.report(declaration.line, ErrorKind.MISSING_PROPERTY_TYPE, name)
+		}
+		for (kind in if (isReadOnly) listOf(AccessorKind.GET) else AccessorKind.entries) {
+			// 重複したものの 1 つに処理があれば、足りないのではなく、重複だけを報告する。
+			if (declaration.accessors.none { it.kind == kind && it.body != null }) {
+				scope.report(declaration.line, ErrorKind.MISSING_ACCESSOR, name, kind.keyword)
+			}
+		}
+		reportMisplaced(declaration.line, declaration.modifiers.filter { it.access == null || isTopLevel }, declaration.kind.keyword)
+
+		val accessors = findAccessors(declaration, isTopLevel)
+		val getter = accessors[AccessorKind.GET]?.takeIf { it.body != null }
+		val setter = accessors[AccessorKind.SET]?.takeIf { it.body != null }
+		val symbol = FieldSymbol(
+			scope.file,
+			name,
+			declaration.modifiers.access ?: Access.PUBLIC,
+			findSetterAccess(declaration, accessors),
+			isReadOnly,
+			// 処理が書かれていなくても、使う場所では値を保存するフィールドとして扱わない。
+			getterKind = FunctionKind.STATIC,
+			setterKind = FunctionKind.STATIC.takeIf { !isReadOnly || setter != null },
+			setterParameters = setter?.parameters.orEmpty(),
+			receiver = receiver,
+		)
+		symbol.knownType = scope.resolveType(declaration.type)
 		return DeclaredField(declaration, symbol, getter, setter)
 	}
 

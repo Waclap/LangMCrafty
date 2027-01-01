@@ -113,6 +113,9 @@ internal class ClassSymbol(
 	/** クラスの中で定義された拡張関数。null の意味は [functions] と同じ。 */
 	var extensions = emptyMap<String, List<Function>?>()
 
+	/** クラスの中で宣言された拡張プロパティ。[fields] には含まない。null の意味は [functions] と同じ。 */
+	var extensionProperties = emptyMap<String, List<FieldSymbol>?>()
+
 	/** [functions] のうち、呼び出し方が分かるもの。 */
 	val knownFunctions: List<Function>
 		get() = functions.values.filterNotNull().flatten()
@@ -214,7 +217,7 @@ internal class ConstantSymbol(
 internal class UnknownFieldTypeException(val field: FieldSymbol) : Exception(null, null, false, false)
 
 /**
- * クラスのフィールドか、`static` 変数。
+ * クラスのフィールドか、`static` 変数か、拡張プロパティ。
  *
  * @param getterKind 処理の書かれた `get` の種類。無ければ null。
  * @param setterKind 処理の書かれた `set` の種類。無ければ null。
@@ -222,6 +225,7 @@ internal class UnknownFieldTypeException(val field: FieldSymbol) : Exception(nul
  * @property setterAccess 書き込める範囲。
  * @property isStatic インスタンスではなく、クラスに 1 つだけあるか。
  * @property isEnumEntry 列挙型の要素か。
+ * @property receiver 拡張する型。拡張プロパティでなければ null。拡張プロパティの `get` と `set` は [FunctionKind.STATIC] で、対象の値を最初に受け取る。
  */
 internal class FieldSymbol(
 	override val owner: ClassSymbol,
@@ -234,6 +238,7 @@ internal class FieldSymbol(
 	getterKind: FunctionKind? = null,
 	setterKind: FunctionKind? = null,
 	setterParameters: List<String> = emptyList(),
+	val receiver: Type? = null,
 ) : MemberSymbol {
 	/** ソースに書かれた型か、初期値から決めた型。まだ決まっていなければ null。 */
 	var knownType: Type? = null
@@ -243,11 +248,11 @@ internal class FieldSymbol(
 		get() = knownType ?: throw UnknownFieldTypeException(this)
 
 	/** 読み取るときに呼び出す `get`。無ければ null。 */
-	val getter: Function? by lazy { getterKind?.let { Function(owner, "get::$name", emptyList(), listOf(type), it) } }
+	val getter: Function? by lazy { getterKind?.let { Function(owner, "get::$name", emptyList(), listOf(type), it, receiver = receiver) } }
 
 	/** 書き込むときに呼び出す `set`。無ければ null。 */
 	val setter: Function? by lazy {
-		setterKind?.let { Function(owner, "set::$name", setterParameters.map { FunctionParameter(it, type) }, emptyList(), it) }
+		setterKind?.let { Function(owner, "set::$name", setterParameters.map { FunctionParameter(it, type) }, emptyList(), it, receiver = receiver) }
 	}
 
 	/** 値をオブジェクトかクラスに保存するか。[Checker] が `get` と `set` の中で `field` を見つけると、true に変える。 */
@@ -275,7 +280,7 @@ internal enum class FunctionKind { STATIC, VIRTUAL, PRIVATE, CONSTRUCTOR, INITIA
  * @property isAbstract 本体が無く、子クラスで上書きする必要があるか。
  * @property isNative 本体が無く、[StandardLibrary.natives] の処理を実行するか。
  * @property isTopLevel トップレベルに書かれたか。
- * @property receiver 拡張する型。拡張関数でなければ null。拡張関数は [FunctionKind.STATIC] で、`this` の値を、[parameters] の前に渡す。
+ * @property receiver 拡張する型。拡張関数でも、拡張プロパティの `get` と `set` でもなければ null。どちらも [FunctionKind.STATIC] で、`this` の値を、[parameters] の前に渡す。
  * @property isOperator `operator` が付いていて、演算子から呼び出せるか。
  * @property isInfix `infix` が付いていて、`a 名前 b` の形で呼び出せるか。
  */
