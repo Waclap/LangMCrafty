@@ -91,7 +91,7 @@ internal class Parser(private val source: SourceFile) {
 				else -> parseLine(line, isTopLevel = owner == null)
 			}
 			// 関数、クラス、拡張プロパティの中の間違いは、外側の代入や `break` に影響しない。
-			val isDefinition = line.isDefinition || extensionProperties.lastOrNull()?.line == line.number
+			val isDefinition = line.isDefinition || extensionProperties.lastOrNull()?.line == line.number && statement == null
 			if (errors.size > errorCount && !isDefinition || !isAligned) statements += Statement.Invalid(line.number)
 			if (statement != null) statements += statement
 		}
@@ -386,7 +386,9 @@ internal class Parser(private val source: SourceFile) {
 		} catch (e: SyntaxException) {
 			report(e)
 			skipBlock(line)
-			return if (isExtension) listOfNotNull(parser.unreadableExtensionProperty(line)) else unreadableFields(line, parser)
+			// 拡張する型を読み取れなければ、`val a b.c` のような、普通の宣言の間違いかもしれない。
+			val fields = if (parser.receiver == null) unreadableFields(line, parser) else emptyList()
+			return if (isExtension) fields + listOfNotNull(parser.unreadableExtensionProperty(line)) else fields
 		}
 		if (isMisplaced) {
 			report(line.number, ErrorKind.MISPLACED_EXTENSION_PROPERTY, statement.name)
@@ -776,13 +778,17 @@ internal class Parser(private val source: SourceFile) {
 	private fun createParser(line: SourceLine, tokens: List<Token>) =
 		StatementParser(tokens, depth) { number, depth, parseSubject -> parseWhenValue(line, number, depth, parseSubject) }
 
-	/** `$` や `val` などの行を読む。拡張プロパティは [extensionProperties] に加え、[isTopLevel] でなければ、書けない場所にあることを報告する。 */
+	/**
+	 * `$` や `val` などの行を読む。拡張プロパティは [extensionProperties] に加え、[isTopLevel] でなければ、書けない場所にあることを報告する。
+	 * 普通の変数の宣言の間違いかもしれなければ、読み取れなかった変数の宣言も返す。
+	 */
 	private fun parseCode(line: SourceLine, isTopLevel: Boolean): Statement? {
 		val lexer = createLexer(line)
 		val parser = createParser(line, lexer.tokenize())
 		if (parser.isExtensionProperty(line)) {
-			extensionProperties += parseField(line, lexer, parser, isMisplaced = !isTopLevel)
-			return null
+			val (properties, variables) = parseField(line, lexer, parser, isMisplaced = !isTopLevel).partition { it.receiver != null }
+			extensionProperties += properties
+			return if (variables.isEmpty()) null else Statement.InvalidDeclare(line.number, variables.map { it.name })
 		}
 		return try {
 			if (line.head == "constructor" || line.head == "L") throw SyntaxException(line.number, ErrorKind.UNEXPECTED_TOKEN, line.head)

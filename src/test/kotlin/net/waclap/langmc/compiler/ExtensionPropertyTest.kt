@@ -124,6 +124,7 @@ class ExtensionPropertyTest : ClassTestKit() {
 		val headers = mapOf(
 			"val string[].x: int" to "[", "val Box?[].x: int" to "[", "val a.Box<int>.x: int" to "<", "val Map<int, a.Box>.x: int" to "<",
 			"val <T> Box.x: int" to "<", "val string.x<T>: int" to "<", "val ((int) -> int).x: int" to "(",
+			"val ((int, int) -> int).x: int" to "(",
 			"val string.x: int[]" to "[", "val string.x: Box<int>" to "<",
 		)
 		for ((header, text) in headers) assertSyntaxError(header, error(1, ErrorKind.UNSUPPORTED_SYNTAX, text))
@@ -311,6 +312,41 @@ class ExtensionPropertyTest : ClassTestKit() {
 			assertErrors(line, expected)
 			assertErrors("class:\n    $line", expected.copy(line = 2))
 		}
+	}
+
+	@Test
+	fun `間違いのある変数とフィールドの宣言に「．」があっても、使った行にエラーを追加しない`() {
+		val lines = mapOf(
+			"val a b.c" to error(1, ErrorKind.UNEXPECTED_TOKEN, "b"),
+			"val a b.c: int" to error(1, ErrorKind.UNEXPECTED_TOKEN, "b"),
+			"var a += b.c" to error(1, ErrorKind.UNEXPECTED_TOKEN, "+="),
+			"val a -> \"b\".c" to error(1, ErrorKind.UNEXPECTED_TOKEN, "->"),
+		)
+		for ((line, expected) in lines) {
+			val uses = "say §{a}\n§ a.foo()"
+			assertErrors("$line\n$uses", expected)
+			assertErrors("fun f():\n${"$line\n$uses".prependIndent("    ")}", expected.copy(line = 2))
+			assertErrors("class:\n    $line\n    fun f():\n        say §{a} §{this.a}\n        § a.foo()", expected.copy(line = 2))
+		}
+		// 2 つ以上の変数の宣言では、正しい `,` と `(` を間違いとみなさない。
+		val declarations = mapOf("a, b c.d" to "c", "(a, b) c.d" to "c", "(a.x, b) = c" to ".", "(a, b.x) = c" to ".", "(a.x: int, b) = c" to ".")
+		for ((declaration, text) in declarations) {
+			val source = "val $declaration\nsay §{a}"
+			assertErrors(source, error(1, ErrorKind.UNEXPECTED_TOKEN, text))
+			assertErrors("fun f():\n${source.prependIndent("    ")}", error(2, ErrorKind.UNEXPECTED_TOKEN, text))
+		}
+		// 代入されるはずだった変数を使っても、代入されていないとは報告しない。
+		assertErrors(
+			"""
+				val n: int
+				if true:
+				    val a b.c
+				else:
+				    n = 1
+				say §{n}
+			""",
+			error(3, ErrorKind.UNEXPECTED_TOKEN, "b"),
+		)
 	}
 
 	/** `Animal` と、それを継承して `Named` と `Aged` を実装する `Dog`。 */

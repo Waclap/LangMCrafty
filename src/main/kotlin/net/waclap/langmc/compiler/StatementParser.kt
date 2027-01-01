@@ -409,9 +409,19 @@ internal class StatementParser(
 		return parseSingleDeclare(line.number, kind).also { expectEnd() }
 	}
 
-	/** [line] が、拡張プロパティの宣言か。最初の `:` か `=` より前に、型と名前を区切る `.` がある。 */
-	fun isExtensionProperty(line: SourceLine): Boolean =
-		(line.head == "val" || line.head == "var") && propertyStart.any { it.text == "." || it.text == "?." }
+	/**
+	 * [line] が、拡張プロパティの宣言か。最初の `:` か `=` より前に、型と名前を区切る `.` がある。
+	 *
+	 * `val a, b` や `val (a, b)` のような、2 つ以上の変数の宣言は除く。`Map<string, int>.x` の `,` は `<` の後に、
+	 * `((int, int) -> int).x` の `.` は、最初の括弧のすぐ後にある。
+	 */
+	fun isExtensionProperty(line: SourceLine): Boolean {
+		val separators = setOf(".", "?.")
+		if (line.head != "val" && line.head != "var" || propertyStart.none { it.text in separators }) return false
+		val start = tokens.indexOfFirst { it !is Token.Name }
+		if (tokens[start].text == "(") return findClosing(start)?.let { tokens[it + 1].text } in separators
+		return propertyStart.takeWhile { it.text != "," }.any { it.text in separators || it.text == "<" }
+	}
 
 	/** `val` か `var` の行の、型か値より前の部分。 */
 	private val propertyStart: List<Token>
