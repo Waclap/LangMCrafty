@@ -4,6 +4,9 @@
 package net.waclap.langmc.compiler
 
 import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import net.waclap.mcvm.interpreter.McvmRuntimeException
 
 class ExtensionPropertyTest : ClassTestKit() {
 	@Test
@@ -927,6 +930,327 @@ class ExtensionPropertyTest : ClassTestKit() {
 		)
 		// 登録できない宣言では、どの拡張プロパティのつもりか分からないので、何も追加しない。
 		assertErrors("val string?.x: int$get$ASSIGNMENTS", error(1, ErrorKind.NULLABLE_RECEIVER, "string?"))
+	}
+
+	/** 次の値を持つ `Node`。 */
+	private val node = "Node" to """
+		class:
+		    var next: Node? = null
+		    var count: int = 0
+		    val name: string
+		    constructor(name: string, next: Node? = null):
+		        § this.name = name
+		        § this.next = next
+	"""
+
+	/** `Node` のフィールドと同じ型の拡張プロパティ。`get` と `set` を実行したことを say で知らせる。 */
+	private val nodeProperties = """
+		val Node.label: string
+		    get:
+		        say label §{this.name}
+		        return "<§{this.name}>"
+		var Node.size: int
+		    get:
+		        say size §{this.name}
+		        return this.count
+		    set (value):
+		        say set §{this.name} §value
+		        § this.count = value
+		var Node.after: Node?
+		    get:
+		        say after §{this.name}
+		        return this.next
+		    set (value):
+		        § this.next = value
+	""".trimIndent()
+
+	@Test
+	fun `「？．」で読み取ると、null のときに get を実行しない`() {
+		fun source(body: String) = """
+			fun create(value: Node?) -> Node?:
+			    say create
+			    return value
+			val none: Node? = null
+			val some: Node? = new Node("a", new Node("b"))
+		""".trimIndent() + "\n$nodeProperties\n$body"
+		val bodies = mapOf(
+			"say §{none?.label ?: \"none\"} §{none?.size ?: 5} §{none?.after??}" to listOf("say none 5 true"),
+			"§ none?.label\n§ none?.size\n§ none?.after" to emptyList(),
+			"§ some?.label\n§ some?.size\n§ some?.after" to listOf("say label a", "say size a", "say after a"),
+			"say §{some?.label ?: \"none\"} §{some?.size ?: 5} §{some?.after??}" to
+				listOf("say label a", "say size a", "say after a", "say <a> 0 false"),
+			"val x: Node? = some?.after\nsay §{x??}" to listOf("say after a", "say false"),
+			"say §{none?.after?.after?.label ?: \"end\"}" to listOf("say end"),
+			"say §{some?.after?.label ?: \"end\"}" to listOf("say after a", "say label b", "say <b>"),
+			"say §{some?.after?.after?.label ?: \"end\"}" to listOf("say after a", "say after b", "say end"),
+			"say §{create(none)?.size ?: 1} §{create(some)?.size ?: 1}" to listOf("say create", "say create", "say size a", "say 1 0"),
+			// 「？：」の両側の型を揃える。
+			"say §{some?.size ?: 1.5}" to listOf("say size a", "say 0.0"),
+		)
+		for ((body, commands) in bodies) assertCommands(source(body), *commands.toTypedArray(), others = arrayOf(node))
+	}
+
+	@Test
+	fun `null かもしれない値の拡張プロパティを、フィールドと同じエラーにする`() {
+		// 同じ型のフィールドと拡張プロパティで、エラーが変わらないことを確かめる。
+		for ((count, next) in listOf("count" to "next", "size" to "after")) {
+			assertErrors(
+				"""
+					val a: Node? = null
+					§ a.COUNT
+					say §{a.NEXT??}
+					§ a.COUNT = 1
+					§ a.COUNT += 1
+					§ a?.NEXT.COUNT
+					§ a?.NEXT.COUNT = 1
+					§ null.COUNT
+					§ null?.COUNT
+					val x = a?.COUNT
+					say §{a?.COUNT}
+					val y: Node = a?.NEXT
+					val z: string = a?.COUNT ?: 1
+					§ 1?.COUNT
+					§ a?.missing
+					§ a?.COUNT = 1
+					§ a?.COUNT += 1
+					§ a?.COUNT++
+				""".trimIndent().replace("COUNT", count).replace("NEXT", next) + "\n$nodeProperties",
+				error(2, ErrorKind.NULLABLE_VALUE, "Node?"),
+				error(3, ErrorKind.NULLABLE_VALUE, "Node?"),
+				error(4, ErrorKind.NULLABLE_VALUE, "Node?"),
+				error(5, ErrorKind.NULLABLE_VALUE, "Node?"),
+				error(6, ErrorKind.NULLABLE_VALUE, "Node?"),
+				error(7, ErrorKind.NULLABLE_VALUE, "Node?"),
+				error(8, ErrorKind.NULLABLE_VALUE, "null"),
+				error(9, ErrorKind.NULLABLE_VALUE, "null"),
+				error(10, ErrorKind.MISSING_NULL_VALUE),
+				error(11, ErrorKind.MISSING_NULL_VALUE),
+				error(12, ErrorKind.TYPE_MISMATCH, "Node", "Node?"),
+				error(13, ErrorKind.TYPE_MISMATCH, "string", "int"),
+				error(14, ErrorKind.INVALID_OPERAND, "?.", "int"),
+				error(15, ErrorKind.UNKNOWN_MEMBER, "Node", "missing"),
+				error(16, ErrorKind.INVALID_ASSIGNMENT_TARGET, "="),
+				error(17, ErrorKind.INVALID_ASSIGNMENT_TARGET, "+="),
+				error(18, ErrorKind.INVALID_ASSIGNMENT_TARGET, "++"),
+				others = arrayOf(node),
+			)
+		}
+		// プリミティブ型の値には null が無いので、型の間違いだけを報告する。
+		assertErrors(
+			"val string.x: int\n    get -> 1\nval a: string? = null\n§ a.x\n§ a?.x\nval b = a?.x ?: 1",
+			error(3, ErrorKind.NULLABLE_PRIMITIVE, "string"),
+		)
+	}
+
+	@Test
+	fun `null を確認した値の拡張プロパティを、「．」で使う`() {
+		assertCommands(
+			"""
+				var a: Node? = new Node("a", new Node("b"))
+				if a != null:
+				    § a.size = 3
+				    say §{a.size}
+				§ a != null && a.size == 1
+				say §{a?? ? "none" : a.label}
+				if a??:
+				    return 0
+				§ a.size++
+				val next = a.after
+				if next != null:
+				    say §{next.label}
+			""".trimIndent() + "\n$nodeProperties",
+			"say set a 3", "say size a", "say 3",
+			"say size a",
+			"say label a", "say <a>",
+			"say size a", "say set a 4",
+			"say after a", "say label b", "say <b>",
+			others = arrayOf(node),
+		)
+		assertErrors(
+			"""
+				var a: Node? = new Node("a")
+				if a??:
+				    return 0
+				if a.after != null:
+				    say §{a.after.label}
+				§ a = null
+				say §{a.label}
+			""".trimIndent() + "\n$nodeProperties",
+			error(5, ErrorKind.NULLABLE_VALUE, "Node?"), error(7, ErrorKind.NULLABLE_VALUE, "Node?"),
+			others = arrayOf(node),
+		)
+	}
+
+	@Test
+	fun `拡張プロパティを、文字列、コマンド行、制御構文、引数の中で読み取る`() {
+		val properties = "val string.quoted: string\n    get -> \"'\" + this + \"'\"\nval int.next: int\n    get -> this + 1\nval int.isBig: bool\n    get -> this > 2"
+		val bodies = mapOf(
+			"val b = \"x §{a.quoted} §{\"§{n.next}\".quoted}\"\nsay §b" to listOf("say x 'a' '2'"),
+			"val b = \"\"\"x §{a.quoted}\"\"\"\nsay §b" to listOf("say x 'a'"),
+			"say §{a.quoted}§{n.next}" to listOf("say 'a'2"),
+			"§ run(\"say \" + a.quoted)" to listOf("say 'a'"),
+			"when n.next:\n    case 1:\n        say 1\n    case 2:\n        say 2" to listOf("say 2"),
+			"when 2:\n    case 3.next, n.next:\n        say matched" to listOf("say matched"),
+			"val b = when a.quoted:\n    case \"'a'\" -> n.next\n    else -> 0\nsay §b" to listOf("say 2"),
+			"if n.isBig:\n    say big\nelif n.next.next.isBig:\n    say next" to listOf("say next"),
+			"var i = 0\nwhile !i.isBig:\n    § i = i.next\nsay §i" to listOf("say 3"),
+			"say §{n.isBig ? a : a.quoted} §{max(n.next, 1)} §{-n.next} §{n.next * 2.5} §{(double) n.next}" to listOf("say 'a' 2 -2 5.0 2.0"),
+			"fun f(x: int, y: string = a().quoted, z: int = 5.next) -> string:\n    return \"§x §{y.quoted} §z\"\n" +
+				"fun a() -> string:\n    return \"b\"\nsay §{f(1)} §{f(n.next, y = a.quoted)}" to listOf("say 1 ''b'' 6 2 ''a'' 6"),
+			"fun int.f(x: int = 3.next) -> int:\n    return this.next + x\nsay §{n.f()}" to listOf("say 6"),
+		)
+		for ((body, commands) in bodies) assertCommands("$properties\nval a = \"a\"\nval n = 1\n$body", *commands.toTypedArray())
+	}
+
+	@Test
+	fun `拡張プロパティを、クラスのデフォルト値とフィールドの初期値の中で読み取る`() {
+		val quoted = "val string.quoted: string\n    get -> \"'\" + this + \"'\""
+		assertCommands(
+			"""
+				class:
+				    val a: string
+				    val b = "b".quoted
+				    var c = b.quoted
+				    val static D = "d".quoted
+				    constructor(a: string = "a".quoted):
+				        § this.a = a
+				    fun f(x: string = D.quoted) -> string:
+				        return x
+				val test = new Test()
+				say §{test.a} §{test.b} §{test.c} §{Test.D} §{test.f()}
+			""".trimIndent() + "\n$quoted",
+			"say 'a' 'b' ''b'' 'd' ''d''",
+		)
+		assertCommands("data(val a: string, val b: string = \"b\".quoted):\n    pass\nsay §{new Test(\"a\").b}\n$quoted", "say 'b'")
+		assertCommands("enum:\n    A(\"a\".quoted);\n    val text: string\n    constructor(text: string):\n        § this.text = text\nsay §{Test.A.text}\n$quoted", "say 'a'")
+	}
+
+	@Test
+	fun `型を省略したフィールドの型を、ファイルの順番によらず拡張プロパティの型から決める`() {
+		val a = "A" to "val int.half: double\n    get -> this / 2.0d\nclass:\n    val x = new B().y.half\n    val B.twice: int\n        get -> this.y * 2\n    val z = new B().twice"
+		val b = "B" to "class:\n    val y = 1 + 4"
+		assertRuns("User" to "val a = new A()\nsay §{a.x} §{a.z}", a, b, expected = listOf("say 2.5 10"))
+		assertFileErrors(
+			"User" to "val x: string = new A().x\nval z: string = new A().z", a, b,
+			expected = listOf(
+				fileError("User", 1, ErrorKind.TYPE_MISMATCH, "string", "double"),
+				fileError("User", 2, ErrorKind.TYPE_MISMATCH, "string", "int"),
+			),
+		)
+	}
+
+	@Test
+	fun `execute 的構文の中で使うと、get と set を使った場所の文脈で実行する`() {
+		fun contexts(source: String): List<Pair<String, String>> {
+			val kit = ScriptTestKit().apply {
+				expansions["as @a"] = ScriptTestKit.Expansion.Targets("alice", "bob")
+				expansions["at @s"] = ScriptTestKit.Expansion.Targets("here")
+			}
+			load("Test" to source, kit = kit).run()
+			assertEquals(0, kit.sourceDepth)
+			return kit.sourcedEvents
+		}
+
+		val property = "var string.x: int\n    get:\n        say get\n        return 1\n    set (value):\n        say set §value"
+		val body = """
+			§ "a".x = 5
+			as("@a"):
+			    say §{"a".x}
+			    at("@s"):
+			        § "a".x = 2
+			        § "a".x += 2
+			    val b = "a".x = 4
+			§ "a".x
+		""".trimIndent()
+		val expected = listOf("server" to "say set 5") + listOf("alice", "bob").flatMap { name ->
+			listOf(
+				"server/$name" to "say get", "server/$name" to "say 1",
+				"server/$name/here" to "say set 2", "server/$name/here" to "say get", "server/$name/here" to "say set 3",
+				"server/$name" to "say set 4",
+			)
+		} + ("server" to "say get")
+		assertEquals(expected, contexts("$property\n$body"))
+		assertEquals(expected, contexts("class:\n${property.prependIndent("    ")}\n$body"))
+
+		// `get` と `set` の中で変えた文脈は、使った場所に影響しない。
+		assertEquals(
+			listOf("server/alice" to "say in 1", "server/bob" to "say in 1", "server" to "say 1", "server/alice" to "say in 2", "server" to "say end"),
+			contexts(
+				"var int.x: int\n    get:\n        as(\"@a\"):\n            say in §{this}\n        return 1\n" +
+					"    set (value):\n        as(\"@a\"):\n            say in §value\n            return\nsay §{1.x}\n§ 1.x = 2\nsay end",
+			),
+		)
+	}
+
+	@Test
+	fun `拡張プロパティの get と set の中の例外を、書かれているファイルの行で報告する`() {
+		val property = """
+			var int.x: int
+			    get:
+			        say get
+			        return 1 / this
+			    set (value):
+			        say set
+			        § 1 / value
+		""".trimIndent()
+		val uses = mapOf(
+			"say §{0.x}" to 4, "§ 0.x" to 4, "§ 0.x += 1" to 4, "§ 0.x++" to 4,
+			"§ 1.x = 0" to 7, "val b = 1.x = 0" to 7, "§ 1.x -= 1" to 7, "val b = 1.x--" to 7,
+			// 使った場所の計算で起きた例外は、使った行のままにする。
+			"§ 1.x = 1 / 0" to 10, "say §{1 / (1.x - 1)}" to 10,
+		)
+		for ((use, line) in uses) {
+			val files = listOf(
+				// トップレベルの宣言を、同じファイルの 10 行目で使う。
+				listOf("Test" to "$property\n\n\n$use") to ScriptError("ArithmeticException", "division by zero", "lmc/p/Test.lmc", line),
+				// クラスの中の宣言を使う関数を、ほかのファイルから呼び出す。
+				listOf("Test" to "§ Foo.use()", "Foo" to "class:\n${property.prependIndent("    ")}\n    fun static use():\n${use.prependIndent("        ")}") to
+					ScriptError("ArithmeticException", "division by zero", "lmc/p/Foo.lmc", if (line == 10) 10 else line + 1),
+			)
+			for ((sources, expected) in files) {
+				val kit = load(*sources.toTypedArray())
+				val exception = assertFailsWith<McvmRuntimeException> { kit.vm.invokeStatic("Test", "main()I") }
+				assertEquals(expected, kit.compiler.describe(exception), "${sources.last().second}\n$use")
+			}
+		}
+	}
+
+	@Test
+	fun `コンストラクターで、フィールドに値が揃う前の this の拡張プロパティを使えない`() {
+		fun source(body: String) = """
+			var Test.x: int
+			    get -> this.a
+			    set (value):
+			        § this.b = value
+			class:
+			    var a: int
+			    var b: int
+			    constructor(other: Test):
+			BODY
+		""".trimIndent().replace("BODY", body.prependIndent("        "))
+		val uses = listOf(
+			"say §{this.x}", "§ this.x", "val c = this.x", "§ this.x = 1", "val c = this.x = 1", "§ this.x += 1", "§ this.x++", "val c = --this.x",
+			"say §{this?.x ?: 0}",
+		)
+		for (use in uses) {
+			assertErrors(source("§ b = 1\n$use\n§ a = 1"), error(10, ErrorKind.USE_BEFORE_ASSIGNED, "this", "a"))
+			assertErrors(source("§ a = 1\n$use\n§ b = 1"), error(10, ErrorKind.USE_BEFORE_ASSIGNED, "this", "b"))
+			assertErrors(source("§ a = 1\n§ b = 1\n$use"))
+		}
+		assertErrors(source("§ other.x = other.x\n§ a = 1\n§ b = 1"))
+		assertErrors(
+			source("if other.a == 1:\n    § a = 1\n§ b = 1\n§ this.x = 1\n§ a = 1"),
+			error(12, ErrorKind.USE_BEFORE_ASSIGNED, "this", "a"),
+		)
+		// 初期値の中でも、初期値の無いフィールドに値が入る前には使えない。
+		assertErrors(
+			"val Test.x: int\n    get -> this.a\nclass:\n    var a: int\n    var b = this.x\n    constructor():\n        § a = 1",
+			error(5, ErrorKind.USE_BEFORE_ASSIGNED, "this", "a"),
+		)
+		assertCommands(
+			"val Test.x: int\n    get -> this.a\nclass:\n    val a = 2\n    val b = this.x\nsay §{new Test().b}",
+			"say 2",
+		)
 	}
 }
 
