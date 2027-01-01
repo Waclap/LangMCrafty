@@ -59,6 +59,7 @@
   "langmc.error.no_matching_function": "引数 `(%2$s)` を渡せる `%1$s` がありません。候補は `%3$s` です",
   "langmc.error.nullable_receiver": "nullable 型 `%s` には、拡張関数を定義できません。`?` を消し、呼び出す側で null ではないことを確かめるか、`?.` を使ってください",
   "langmc.error.interface_extension": "拡張関数 `%s` は、インターフェースの中には書けません。クラスの中か、ファイルのトップレベルに書いてください",
+  "langmc.error.misplaced_extension_property": "拡張プロパティ `%s` は、ここには書けません。インターフェースではないクラスの中か、ファイルのトップレベルに書いてください",
   "langmc.error.invalid_infix": "`%s` には `infix` を付けられません。`infix` を付けられるのは、`static` ではないメソッドか拡張関数で、引数と戻り値が 1 つずつあるものだけです",
   "langmc.error.missing_function_modifier": "`%2$s` には `%1$s` が付いていないため、この書き方では使えません。`fun %1$s` で定義するか、`a.%2$s(...)` の形で呼び出してください",
   "langmc.error.unknown_operator_function": "`%s` という名前の関数には、`operator` を付けられません。`operator` を消すか、`a + b` に使う `plus` のように、演算子に対応する名前にしてください。`!`、`&&`、`||`、`===`、`!==`、`?.`、`?:`、`??`、`is`、`a ? b : c` の動きは定義できません",

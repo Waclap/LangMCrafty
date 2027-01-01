@@ -22,6 +22,9 @@ internal class Parser(private val source: SourceFile) {
 	/** 読み終えた関数。ブロックの中で定義されたものも含む。クラスの中を読んでいる間は、クラスの関数だけを集める。 */
 	private var functions = mutableListOf<FunctionDeclaration>()
 
+	/** [Script.extensionProperties] になるもの。 */
+	private val extensionProperties = mutableListOf<FieldDeclaration>()
+
 	private var classDeclaration: ClassDeclaration? = null
 
 	private var packageDeclaration: PackageDeclaration? = null
@@ -39,7 +42,7 @@ internal class Parser(private val source: SourceFile) {
 
 	fun parse(): Script {
 		val statements = parseBlock(owner = null)
-		return Script(packageDeclaration, imports, parameters, statements, functions, classDeclaration)
+		return Script(packageDeclaration, imports, parameters, statements, functions, extensionProperties, classDeclaration)
 	}
 
 	/** [owner] のブロックの中身を読む。[owner] が null なら、ファイルの最後まで読む。 */
@@ -85,10 +88,11 @@ internal class Parser(private val source: SourceFile) {
 					skipStatement(line)
 					null
 				}
-				else -> parseLine(line)
+				else -> parseLine(line, isTopLevel = owner == null)
 			}
-			// 関数とクラスの中の間違いは、外側の代入や `break` に影響しない。
-			if (errors.size > errorCount && !line.isDefinition || !isAligned) statements += Statement.Invalid(line.number)
+			// 関数、クラス、拡張プロパティの中の間違いは、外側の代入や `break` に影響しない。
+			val isDefinition = line.isDefinition || extensionProperties.lastOrNull()?.line == line.number
+			if (errors.size > errorCount && !isDefinition || !isAligned) statements += Statement.Invalid(line.number)
 			if (statement != null) statements += statement
 		}
 		return statements
@@ -142,14 +146,14 @@ internal class Parser(private val source: SourceFile) {
 		return false
 	}
 
-	private fun parseLine(line: SourceLine): Statement? = when {
+	private fun parseLine(line: SourceLine, isTopLevel: Boolean = false): Statement? = when {
 		line.head == "*" -> parseCommand(line, line.indent.length + line.head.length)
 		line.head in BRANCH_HEADS -> parseIf(line)
 		line.head in HANDLER_HEADS -> parseTry(line)
 		line.head == "when" -> parseWhen(line)
 		line.head == "while" -> parseWhile(line)
 		line.isCode && line.head in SOURCE_KEYWORDS -> parseSourceBlock(line)
-		line.isCode -> parseCode(line)
+		line.isCode -> parseCode(line, isTopLevel)
 		else -> parseCommand(line, line.indent.length)
 	}
 
@@ -364,31 +368,57 @@ internal class Parser(private val source: SourceFile) {
 		return parseHeader(line, lexer, StatementParser(lexer.tokenize(), depth)) { parseParents() } ?: listOf(null)
 	}
 
-	/** フィールドか定数の宣言と、その `get` と `set` を読む。間違いがあれば、名前かもしれない語のすべてを、読み取れなかった宣言として返す。 */
-	private fun parseField(line: SourceLine): List<FieldDeclaration> {
-		val lexer = createLexer(line)
-		val parser = createParser(line, lexer.tokenize())
+	/**
+	 * フィールド、定数、拡張プロパティのどれかの宣言と、その `get` と `set` を読む。間違いがあれば、名前かもしれない語のすべてを、読み取れなかった宣言として返す。
+	 *
+	 * [isMisplaced] なら、書けない場所の拡張プロパティとして報告し、読み取れなかった宣言にする。
+	 */
+	private fun parseField(
+		line: SourceLine,
+		lexer: Lexer = createLexer(line),
+		parser: StatementParser = createParser(line, lexer.tokenize()),
+		isMisplaced: Boolean = false,
+	): List<FieldDeclaration> {
+		val isExtension = parser.isExtensionProperty(line)
 		val statement = try {
 			checkErrors(lexer)
-			parser.parseField(line)
+			if (isExtension) parser.parseExtensionProperty(line) else parser.parseField(line)
 		} catch (e: SyntaxException) {
 			report(e)
 			skipBlock(line)
-			return unreadableFields(line, parser)
+			return if (isExtension) listOfNotNull(parser.unreadableExtensionProperty(line)) else unreadableFields(line, parser)
 		}
-		parser.recoveredErrors.forEach(::report)
+		if (isMisplaced) {
+			report(line.number, ErrorKind.MISPLACED_EXTENSION_PROPERTY, statement.name)
+		} else {
+			parser.recoveredErrors.forEach(::report)
+		}
 		val accessors = nest(line, line.number) { parseAccessors(line) }
+		if (isMisplaced) return listOfNotNull(parser.unreadableExtensionProperty(line))
 		return listOf(
-			FieldDeclaration(line.number, statement.name, statement.kind, parser.modifiers, statement.type, statement.value, accessors),
+			FieldDeclaration(
+				line.number, statement.name, statement.kind, parser.modifiers, statement.type, statement.value, accessors,
+				receiver = parser.receiver,
+			),
 		)
 	}
 
-	/** インターフェースのプロパティの宣言を読む。値か処理が書かれていれば、報告して、読み取れなかった宣言にする。 */
-	private fun parseProperty(line: SourceLine): List<FieldDeclaration> = parseField(line).map { field ->
-		val invalidLine = if (field.value != null) field.line else field.accessors.firstOrNull()?.line
-		if (invalidLine == null) return@map field
-		report(invalidLine, ErrorKind.INVALID_CLASS_LINE)
-		unreadableField(line, field.name)
+	/** インターフェースの `val` か `var` の行を読む。プロパティに値か処理が書かれていれば、報告して、読み取れなかった宣言にする。 */
+	private fun parseProperty(line: SourceLine): List<FieldDeclaration> {
+		val lexer = createLexer(line)
+		val parser = createParser(line, lexer.tokenize())
+		if (parser.isExtensionProperty(line)) return parseField(line, lexer, parser, isMisplaced = true)
+		if (line.head == "var") {
+			report(line.number, ErrorKind.INVALID_CLASS_LINE)
+			skipBlock(line)
+			return emptyList()
+		}
+		return parseField(line, lexer, parser).map { field ->
+			val invalidLine = if (field.value != null) field.line else field.accessors.firstOrNull()?.line
+			if (invalidLine == null) return@map field
+			report(invalidLine, ErrorKind.INVALID_CLASS_LINE)
+			unreadableField(line, field.name)
+		}
 	}
 
 	/** クラスの中の定数の宣言を読む。`get` か `set` が書かれていれば報告する。 */
@@ -686,6 +716,11 @@ internal class Parser(private val source: SourceFile) {
 					"try" -> parseTry(line)
 					// ほかの場所からの呼び出しに、エラーを追加しない。
 					"fun" -> functions += parseFunction(line, isTopLevel = true)
+					"val", "var" -> {
+						val parser = createParser(line, createLexer(line).tokenize())
+						if (parser.isExtensionProperty(line)) extensionProperties += listOfNotNull(parser.unreadableExtensionProperty(line))
+						skipBlock(line)
+					}
 					else -> skipStatement(line)
 				}
 			}
@@ -741,9 +776,14 @@ internal class Parser(private val source: SourceFile) {
 	private fun createParser(line: SourceLine, tokens: List<Token>) =
 		StatementParser(tokens, depth) { number, depth, parseSubject -> parseWhenValue(line, number, depth, parseSubject) }
 
-	private fun parseCode(line: SourceLine): Statement? {
+	/** `$` や `val` などの行を読む。拡張プロパティは [extensionProperties] に加え、[isTopLevel] でなければ、書けない場所にあることを報告する。 */
+	private fun parseCode(line: SourceLine, isTopLevel: Boolean): Statement? {
 		val lexer = createLexer(line)
 		val parser = createParser(line, lexer.tokenize())
+		if (parser.isExtensionProperty(line)) {
+			extensionProperties += parseField(line, lexer, parser, isMisplaced = !isTopLevel)
+			return null
+		}
 		return try {
 			if (line.head == "constructor" || line.head == "L") throw SyntaxException(line.number, ErrorKind.UNEXPECTED_TOKEN, line.head)
 			if (line.head !in SUPPORTED_HEADS) {
@@ -822,8 +862,8 @@ internal class Parser(private val source: SourceFile) {
 		val HANDLER_HEADS = setOf("catch", "finally")
 		val CASE_HEADS = setOf("case", "else")
 
-		/** クラスには書けて、インターフェースには書けない行の、行頭の語。 */
-		val CLASS_ONLY_HEADS = setOf("L", "var", "constructor")
+		/** クラスには書けて、インターフェースには書けない行の、行頭の語。`var` は、[parseProperty] が調べる。 */
+		val CLASS_ONLY_HEADS = setOf("L", "constructor")
 
 		/** 列挙型に書ける、要素とは違う行の、行頭の語。どれも要素の名前には使えない。 */
 		val ENUM_MEMBER_HEADS = setOf("val", "var", "const", "constructor", "fun", "pass")

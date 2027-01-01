@@ -59,6 +59,7 @@
   "langmc.error.no_matching_function": "No `%s` accepts the arguments `(%s)`. The candidates are `%s`",
   "langmc.error.nullable_receiver": "An extension function cannot be defined for the nullable type `%s`. Remove `?`, and check that the value is not null or use `?.` where you call it",
   "langmc.error.interface_extension": "The extension function `%s` cannot be written in an interface. Write it in a class or at the top level of a file",
+  "langmc.error.misplaced_extension_property": "The extension property `%s` cannot be written here. Write it in a class that is not an interface, or at the top level of a file",
   "langmc.error.invalid_infix": "`infix` cannot be used on `%s`. Only a method that is not `static`, or an extension function, can be `infix`, and it needs exactly one parameter and one return value",
   "langmc.error.missing_function_modifier": "`%2$s` cannot be used in this form, because it is not defined with `%1$s`. Define it with `fun %1$s`, or call it like `a.%2$s(...)`",
   "langmc.error.unknown_operator_function": "A function named `%s` cannot be an `operator`. Remove `operator`, or use the name for an operator, like `plus` for `a + b`. `!`, `&&`, `||`, `===`, `!==`, `?.`, `?:`, `??`, `is`, and `a ? b : c` cannot be defined",

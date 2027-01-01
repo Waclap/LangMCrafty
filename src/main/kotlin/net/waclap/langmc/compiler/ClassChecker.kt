@@ -156,7 +156,7 @@ internal class ClassChecker(private val scope: FileScope, private val natives: S
 		val main = createFunction("main", script.parameters, resolveTypes(script.parameters), listOf(Type.INT))
 		val isCallable = checkParameters(script.parameters, main)
 		scope.file.main = main.takeIf { isCallable && !scope.file.isUnreadable }
-		val (constants, fields) = definition?.fields.orEmpty().partition { it.kind == DeclarationKind.CONST }
+		val (constants, fields) = definition?.fields.orEmpty().filter { it.receiver == null }.partition { it.kind == DeclarationKind.CONST }
 		val components = definition?.components.orEmpty() + createEnumFields(definition)
 		val entries = definition?.entries.orEmpty().map { it.toField() }
 		val declaredFields = declareFields(components.toSet(), entries.toSet(), fields)

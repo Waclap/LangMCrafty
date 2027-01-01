@@ -46,8 +46,9 @@ internal class StatementParser(
 	var modifiers = emptySet<Modifier>()
 		private set
 
-	/** [checkFunctionStart] で読んだ、拡張する型。拡張関数でなければ null。 */
-	private var receiver: TypeReference? = null
+	/** [checkFunctionStart] か [parseExtensionProperty] で読んだ、拡張する型。拡張関数でも拡張プロパティでもなければ null。 */
+	var receiver: TypeReference? = null
+		private set
 
 	fun parseStatement(line: SourceLine): Statement {
 		val declaration = DeclarationKind.of(line.head)
@@ -408,6 +409,36 @@ internal class StatementParser(
 		return parseSingleDeclare(line.number, kind).also { expectEnd() }
 	}
 
+	/** [line] が、拡張プロパティの宣言か。最初の `:` か `=` より前に、型と名前を区切る `.` がある。 */
+	fun isExtensionProperty(line: SourceLine): Boolean =
+		(line.head == "val" || line.head == "var") && propertyStart.any { it.text == "." || it.text == "?." }
+
+	/** `val` か `var` の行の、型か値より前の部分。 */
+	private val propertyStart: List<Token>
+		get() = tokens.takeWhile { it.text != ":" && it.text != "=" }
+
+	/**
+	 * 拡張プロパティの宣言を、[parseField] と同じように読む。拡張する型は [receiver] に入る。
+	 *
+	 * 型も値も省略できる。過不足は、ほかの宣言の間違いと一緒に、後で調べる。
+	 */
+	fun parseExtensionProperty(line: SourceLine): Statement.Declare {
+		val kind = DeclarationKind.of(line.head) ?: error("${line.head} is not a property")
+		parseModifiers(unsupported = emptySet()) { it is Token.Name }
+		receiver = parseReceiver()
+		return parseSingleDeclare(line.number, kind).also { expectEnd() }
+	}
+
+	/** 間違いのある拡張プロパティの行 [line] から読み取れる、拡張する型かもしれない最初の名前と、プロパティの名前だけの宣言。名前が無ければ null。 */
+	fun unreadableExtensionProperty(line: SourceLine): FieldDeclaration? {
+		val names = propertyStart.filterIsInstance<Token.Name>()
+		val first = names.firstOrNull() ?: return null
+		return FieldDeclaration(
+			line.number, names.last().text, DeclarationKind.VAR, emptySet(), type = null, value = null, accessors = emptyList(),
+			isValid = false, receiver = TypeReference(first.line, first.text, isNullable = false),
+		)
+	}
+
 	/** コンストラクターの行を、修飾子から行末の `:` まで読む。 */
 	fun parseConstructorStart(): List<Parameter> {
 		parseModifiers(unsupported = emptySet()) { true }
@@ -469,20 +500,21 @@ internal class StatementParser(
 	/** `fun` の後の修飾子を読み、その後が、まだ対応していない書き方の始まりではないことを確かめる。 */
 	fun checkFunctionStart() {
 		parseModifiers(UNSUPPORTED_FUNCTION_MODIFIERS) { it is Token.Name }
-		val start = current
-		if (start.text in UNSUPPORTED_FUNCTION_STARTS) unsupported(start)
-		receiver = if (start is Token.Name) parseReceiver(start) else null
+		receiver = parseReceiver()
 	}
 
-	/** `fun` の行の [start] から、関数の名前の前に書かれた、拡張する型を読む。書かれていなければ、何も読まずに null を返す。 */
-	private fun parseReceiver(start: Token.Name): TypeReference? {
+	/** 関数かプロパティの名前の前に書かれた、拡張する型を読む。書かれていなければ、何も読まずに null を返す。 */
+	private fun parseReceiver(): TypeReference? {
+		val start = current
+		if (start.text in UNSUPPORTED_RECEIVER_STARTS) unsupported(start)
+		if (start !is Token.Name) return null
 		val end = qualifiedNameEnd(index)
 		// 字句解析では、`Foo?.` の `?.` が 1 つの記号になる。
 		val typeEnd = if (tokens[end].text == "?") end + 1 else end
 		if (tokens[typeEnd].text in UNSUPPORTED_RECEIVER_SUFFIXES) unsupported(tokens[typeEnd])
 		// `string.(` のように、後に名前の無い `.` か、nullable 型の後の `.`。
 		val hasSeparator = tokens[end].text == "?." || tokens[typeEnd].text == "."
-		// 最後の `.` の後は、関数の名前。
+		// 最後の `.` の後は、関数かプロパティの名前。
 		val nameEnd = if (hasSeparator) end else end - 2
 		if (nameEnd <= index) return null
 		if (start.text in INVALID_NAMES && findBuiltInType(start.text) == null) fail(emptySet())
@@ -655,7 +687,7 @@ internal class StatementParser(
 		val type = if (accept(":")) parseType() else null
 		if (current is Token.End) {
 			if (isConst) throw SyntaxException(name.line, ErrorKind.MISSING_CONSTANT_VALUE, name.text)
-			if (type == null) throw SyntaxException(name.line, ErrorKind.MISSING_TYPE_AND_VALUE, name.text)
+			if (type == null && receiver == null) throw SyntaxException(name.line, ErrorKind.MISSING_TYPE_AND_VALUE, name.text)
 			return Statement.Declare(line, name.text, kind, type, value = null)
 		}
 		if (!accept("=")) fail(if (type == null) emptySet() else UNSUPPORTED_TYPE_SUFFIXES)
@@ -1237,10 +1269,10 @@ internal class StatementParser(
 		/** 型の名前の後に続くもののうち、まだ対応していないものの最初の記号。 */
 		val UNSUPPORTED_TYPE_SUFFIXES = setOf("[")
 
-		/** `fun` の後に続くもののうち、まだ対応していないものの最初の記号。型引数と、関数型の拡張関数。 */
-		val UNSUPPORTED_FUNCTION_STARTS = setOf("<", "(")
+		/** 関数か、拡張する型の前に書くもののうち、まだ対応していないものの最初の記号。型引数と、関数型。 */
+		val UNSUPPORTED_RECEIVER_STARTS = setOf("<", "(")
 
-		/** 関数か、拡張する型の名前の後に続くもののうち、まだ対応していないものの最初の記号。型引数と、配列の拡張関数。 */
+		/** 関数か、拡張する型の名前の後に続くもののうち、まだ対応していないものの最初の記号。型引数と、配列。 */
 		val UNSUPPORTED_RECEIVER_SUFFIXES = setOf("[", "<")
 
 		/** `fun` に書ける修飾子のうち、まだ対応していないもの。 */
