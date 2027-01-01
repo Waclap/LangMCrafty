@@ -19,7 +19,7 @@ class ExtensionPropertyTest : ClassTestKit() {
 		""".trimIndent()
 		val members = """
 			val int.quoted: string
-			    get -> "'" + this + "'"
+			    get -> "'§{this}'"
 			var private a.b.Monster.level: int
 			    get:
 			        return 1
@@ -65,12 +65,12 @@ class ExtensionPropertyTest : ClassTestKit() {
 			// 値を返す `get` の中でも、ほかのエラーが出ないようにする。
 			val end = if ("get:" in last) "\n${indent}return 1" else ""
 			assertErrors(
-				"$block\n${property.prependIndent(indent)}$end",
+				"$block\n${property.prependIndent(indent)}$end$USE",
 				error(block.lines().size + 1, ErrorKind.MISPLACED_EXTENSION_PROPERTY, "x"),
 			)
 		}
 		assertErrors("when 1:\n${property.prependIndent("    ")}\n    case 1:\n        pass", error(2, ErrorKind.INVALID_WHEN_LINE))
-		assertErrors("interface:\n    val string?.x: int\n    val a: int", error(2, ErrorKind.MISPLACED_EXTENSION_PROPERTY, "x"))
+		assertErrors("interface:\n    val string?.x: int\n    val a: int$USE", error(2, ErrorKind.MISPLACED_EXTENSION_PROPERTY, "x"))
 	}
 
 	@Test
@@ -168,11 +168,11 @@ class ExtensionPropertyTest : ClassTestKit() {
 			),
 		)
 		for ((declaration, expected) in declarations) {
-			assertErrors(declaration, *expected.toTypedArray())
+			assertErrors(declaration + USE, *expected.toTypedArray())
 			for (definition in listOf("class:", "data(val a: int):", "enum:\n    A;")) {
 				val offset = definition.lines().size
 				assertErrors(
-					"$definition\n${declaration.prependIndent("    ")}",
+					"$definition\n${declaration.prependIndent("    ")}$USE",
 					*expected.map { it.copy(line = it.line + offset) }.toTypedArray(),
 				)
 			}
@@ -308,4 +308,338 @@ class ExtensionPropertyTest : ClassTestKit() {
 			assertErrors("class:\n    $line", expected.copy(line = 2))
 		}
 	}
+
+	/** `Animal` と、それを継承して `Named` と `Aged` を実装する `Dog`。 */
+	private val animals = arrayOf(
+		"Named" to "interface:\n    val name: string",
+		"Aged" to "interface:\n    val age: int",
+		"Animal" to "class open:\n    val legs = 4\n    val private secret = 1\n    val protected limited = 2\n    fun open sound() -> string:\n        return \"...\"",
+		"Dog" to """
+			class:
+			    L extends Animal
+			    L Named
+			    L Aged
+			    val override name: string
+			        get -> "Pochi"
+			    val override age: int
+			        get -> 3
+			    fun override sound() -> string:
+			        return "Wan"
+		""",
+	)
+
+	@Test
+	fun `拡張プロパティを、宣言より前の行、関数、クラスの中で読み取る`() = assertCommands(
+		"""
+			say §{"a".quoted} §{5.next.next} §{true.number} §{new Dog().info} §{new Dog().hello}
+			say §{f("b")} §{new Test(2).total()} §{new Test(3).twice}
+			const MARK = "'"
+			val string.quoted: string
+			    get -> surround(MARK, this)
+			val int.next: int
+			    get:
+			        val result = this + 1
+			        return result
+			val Animal.info: string
+			    get -> "§{this.legs} §{this.sound()}"
+			fun surround(mark: string, text: string) -> string:
+			    return mark + text + mark
+			fun f(text: string) -> string:
+			    return text.quoted.quoted
+			class:
+			    val x: int
+			    constructor(x: int):
+			        § this.x = x
+			    val bool.number: int
+			        get -> this ? one() : 0
+			    val Named.hello: string
+			        get -> "I am §{this.name}" + MARK
+			    val private Test.twice: int
+			        get -> this.x * 2
+			    fun static one() -> int:
+			        return 1
+			    fun total() -> int:
+			        return this.twice + x.next
+		""",
+		"say 'a' 7 1 4 Wan I am Pochi'", "say ''b'' 7 6",
+		others = animals,
+	)
+
+	@Test
+	fun `拡張プロパティを、読み取るたびに計算する`() = assertCommands(
+		"""
+			class:
+			    var x = 0
+			val Test.count: int
+			    get:
+			        § this.x += 1
+			        say count
+			        return this.x
+			fun create() -> Test:
+			    say create
+			    return new Test()
+			val a = new Test()
+			say §{a.count} §{a.count}
+			say §{create().count}
+		""",
+		"say count", "say count", "say 1 2", "say create", "say count", "say 1",
+	)
+
+	@Test
+	fun `使わない拡張プロパティの get と set も出力する`() {
+		val property = "var string.x: int\n    get -> this == \"a\" ? 1 : 2\n    set (value):\n        say §{this} §value"
+		assertCommands("$property\nsay ok", "say ok")
+		assertCommands("class:\n${property.prependIndent("    ")}\nsay ok", "say ok")
+	}
+
+	@Test
+	fun `拡張プロパティを、コンパイル時の型で選ぶ`() = assertCommands(
+		"""
+			val Animal.x: string
+			    get -> "animal"
+			val Dog.x: string
+			    get -> "dog"
+			val Object.x: string
+			    get -> "object"
+			val int.x: string
+			    get -> "int"
+			class:
+			    val double.x: string
+			        get -> "double §{this}"
+			    val double.half: double
+			        get -> this / 2
+			    val Animal.y: string
+			        get -> this.x
+			val dog = new Dog()
+			val animal: Animal = dog
+			val named: Named = dog
+			val i = 3
+			say §{dog.x} §{animal.x} §{named.x} §{new Test().x} §{dog.y}
+			say §{i.x} §{0.5f.x} §{0.5d.x} §{i.half}
+		""",
+		"say dog animal object object animal", "say int double 0.5 double 0.5 1.5",
+		others = animals,
+	)
+
+	@Test
+	fun `数値リテラルを、選んだ拡張する型の値として読む`() = assertCommands(
+		"""
+			val double.isTenth: bool
+			    get -> this == 0.1d
+			val double.sign: int
+			    get -> this < 0 ? -1 : 1
+			val long.twice: long
+			    get -> this * 2l
+			say §{0.1.isTenth} §{(-0.1).isTenth} §{(-1).sign} §{1.sign} §{3000000000l.twice}
+		""",
+		"say true false -1 1 6000000000",
+	)
+
+	@Test
+	fun `1 つに決まらない拡張プロパティを、使った場所でエラーにする`() {
+		val properties = "val Named.x: int\n    get -> 1\nclass:\n    val Aged.x: int\n        get -> 2"
+		assertCommands("$properties\nval dog = new Dog()\nval named: Named = dog\nval aged: Aged = dog\nsay §{named.x} §{aged.x}", "say 1 2", others = animals)
+		assertErrors(
+			"$properties\nval dog = new Dog()\nsay §{dog.x}\nval x: string = dog.x",
+			error(7, ErrorKind.AMBIGUOUS_EXTENSION_PROPERTY, "x", "Named.x, Aged.x"),
+			error(8, ErrorKind.AMBIGUOUS_EXTENSION_PROPERTY, "x", "Named.x, Aged.x"),
+			others = animals,
+		)
+	}
+
+	@Test
+	fun `読み取れるフィールドを、拡張プロパティより優先する`() = assertCommands(
+		"""
+			val Dog.legs: string
+			    get -> "extension"
+			val Dog.name: string
+			    get -> "extension"
+			val Test.x: string
+			    get -> "extension"
+			val Test.y: string
+			    get -> "extension y"
+			val Test.Z: string
+			    get -> "extension Z"
+			class:
+			    val private x = "field"
+			    var static y = "static"
+			    const Z = "constant"
+			val dog = new Dog()
+			val test = new Test()
+			say §{dog.legs} §{dog.name} §{test.x} §{test.y} §{Test.y} §{test.Z} §{Test.Z}
+		""",
+		"say 4 Pochi field extension y static extension Z constant",
+		others = animals,
+	)
+
+	@Test
+	fun `使えない拡張プロパティの読み取りを、エラーにする`() = assertErrors(
+		"""
+			val string.x: int
+			    get -> 1
+			val Animal.y: int
+			    get -> x + this.z
+			class:
+			    val Test.z: int
+			        get -> z
+			    fun f() -> int:
+			        return z
+			say §x
+			say §{1.x}
+			say §{new Animal().x}
+			say §{Test.z}
+			val animal: Animal? = null
+			say §{animal.y}
+			val text: string = "a".x
+		""",
+		error(4, ErrorKind.UNKNOWN_VARIABLE, "x"),
+		error(4, ErrorKind.UNKNOWN_MEMBER, "Animal", "z"),
+		error(7, ErrorKind.UNKNOWN_VARIABLE, "z"),
+		error(9, ErrorKind.UNKNOWN_VARIABLE, "z"),
+		error(10, ErrorKind.UNKNOWN_VARIABLE, "x"),
+		error(11, ErrorKind.UNSUPPORTED_SYNTAX, "."),
+		error(12, ErrorKind.UNKNOWN_MEMBER, "Animal", "x"),
+		error(13, ErrorKind.UNKNOWN_MEMBER, "Test", "z"),
+		error(15, ErrorKind.NULLABLE_VALUE, "Animal?"),
+		error(16, ErrorKind.TYPE_MISMATCH, "string", "int"),
+		others = animals,
+	)
+
+	@Test
+	fun `get と set の中の間違いを、エラーにする`() {
+		val property = """
+			var Animal.x: int
+			    get:
+			        § this.secret
+			        § this.limited
+			        return "a"
+			    set (value):
+			        § field = value
+			        § value = 1
+			        val text: string = value
+			val Animal.y: int
+			    get -> field
+			val Animal.z: int
+			    get:
+			        pass
+			val Animal.w: string
+			    get -> variable
+		""".trimIndent()
+		fun errors(offset: Int) = listOf(
+			error(3, ErrorKind.INACCESSIBLE_MEMBER, "secret", "private"),
+			error(4, ErrorKind.INACCESSIBLE_MEMBER, "limited", "protected"),
+			error(5, ErrorKind.TYPE_MISMATCH, "int", "string"),
+			error(7, ErrorKind.UNKNOWN_VARIABLE, "field"),
+			error(8, ErrorKind.PARAMETER_ASSIGNMENT, "value"),
+			error(9, ErrorKind.TYPE_MISMATCH, "string", "int"),
+			error(11, ErrorKind.UNKNOWN_VARIABLE, "field"),
+			error(13, ErrorKind.MISSING_RETURN, "z"),
+			error(16, ErrorKind.TOP_LEVEL_VARIABLE, "variable"),
+		).map { it.copy(line = it.line + offset) }.toTypedArray()
+		assertErrors("$property\nval variable = \"a\"", *errors(0), others = animals)
+		assertErrors("class:\n${property.prependIndent("    ")}\nval variable = \"a\"", *errors(1), others = animals)
+	}
+
+	@Test
+	fun `クラスの中の拡張プロパティでは、クラスのインスタンスを使えない`() = assertErrors(
+		"""
+			class:
+			    L extends Animal
+			    val x = 1
+			    val Test.y: int
+			        get -> this.x + this.limited + x + g()
+			    fun g() -> int:
+			        return 1
+		""",
+		error(5, ErrorKind.INSTANCE_IN_STATIC, "x"),
+		error(5, ErrorKind.INSTANCE_IN_STATIC, "g"),
+		others = animals,
+	)
+
+	@Test
+	fun `拡張プロパティの中の field を、普通の名前として扱う`() {
+		val property = "var int.x: int\n    get:\n        val field = this * 2\n        return field\n    set (field):\n        say §field"
+		assertCommands("$property\nsay §{3.x}", "say 6")
+		assertCommands("class:\n${property.prependIndent("    ")}\nsay §{3.x}", "say 6")
+		val constant = "val int.x: int\n    get -> this + field"
+		assertCommands("const field = 10\n$constant\nsay §{3.x}", "say 13")
+		assertCommands("const field = 10\nclass:\n${constant.prependIndent("    ")}\nsay §{3.x}", "say 13")
+	}
+
+	@Test
+	fun `型の分からない拡張プロパティを読み取っても、エラーを追加しない`() {
+		val use = "\nval s: string = \"a\".x\nval i: int = \"a\".x + 1\n§ \"a\".x.unknown"
+		val declarations = mapOf(
+			"val string?.x: int\n    get -> this.unknown" to error(1, ErrorKind.NULLABLE_RECEIVER, "string?"),
+			"val Unknown.x: int\n    get -> this.unknown" to error(1, ErrorKind.UNKNOWN_CLASS, "Unknown"),
+			"val string.x = 1\n    get -> \"a\"" to error(1, ErrorKind.STORED_EXTENSION_PROPERTY, "x"),
+			"val string.x\n    get -> \"a\"" to error(1, ErrorKind.MISSING_PROPERTY_TYPE, "x"),
+			"val string.x: Unknown\n    get -> \"a\"" to error(1, ErrorKind.UNKNOWN_CLASS, "Unknown"),
+			"val string[].x: int\n    get -> 1" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "["),
+			"val string.x: int[]\n    get -> 1" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "["),
+			"val string.x:\n    get -> 1" to error(1, ErrorKind.UNEXPECTED_END),
+			"val string.x: int =\n    get -> 1" to error(1, ErrorKind.UNEXPECTED_END),
+			"val string.x: int get -> 1\n    get -> 1" to error(1, ErrorKind.UNEXPECTED_TOKEN, "get"),
+			"val private public string.x: int\n    get -> 1" to error(1, ErrorKind.CONFLICTING_MODIFIERS, "private", "public"),
+		)
+		for ((declaration, expected) in declarations) {
+			val isConflict = expected.kind == ErrorKind.CONFLICTING_MODIFIERS
+			// 型の分かる宣言では、型の間違いを調べる。
+			val reading = if (isConflict) USE else use
+			val misplaced = if (isConflict) arrayOf(error(1, ErrorKind.MISPLACED_MODIFIER, "private", "val")) else emptyArray()
+			assertErrors(declaration + reading, expected, *misplaced)
+			assertErrors("class:\n${declaration.prependIndent("    ")}$reading", expected.copy(line = 2))
+			assertErrors(
+				"interface:\n${declaration.prependIndent("    ")}$use",
+				if (expected.kind in SYNTAX_ERRORS) expected.copy(line = 2) else error(2, ErrorKind.MISPLACED_EXTENSION_PROPERTY, "x"),
+			)
+		}
+	}
+
+	@Test
+	fun `分からない拡張プロパティと同じ名前のものを読み取っても、エラーを追加しない`() {
+		val use = "\nval a: string = \"a\".x\nval b: int = \"a\".x\nsay §{1.x}"
+		assertErrors(
+			"val string.x: int\n    get -> 1\nclass:\n    val string.x: string\n        get -> \"a\"$use",
+			error(4, ErrorKind.DUPLICATE_EXTENSION_PROPERTY, "string.x"),
+		)
+		assertErrors(
+			"class:\n    val string.x: int\n        get -> 1\nval string.x: string\n    get -> \"a\"$use",
+			error(4, ErrorKind.DUPLICATE_EXTENSION_PROPERTY, "string.x"),
+		)
+		assertErrors(
+			"val string.x: int\n    get -> 1\nfun f():\n    val string.x: string$use",
+			error(4, ErrorKind.MISPLACED_EXTENSION_PROPERTY, "x"),
+		)
+		// 読み取れるフィールドは、分からない拡張プロパティより優先する。
+		assertErrors(
+			"val Unknown.x: int\n    get -> 1\nclass:\n    val x = 1\nval a: string = new Test().x",
+			error(1, ErrorKind.UNKNOWN_CLASS, "Unknown"), error(5, ErrorKind.TYPE_MISMATCH, "string", "int"),
+		)
+	}
+
+	@Test
+	fun `分からない親クラスのフィールドかもしれない名前で、エラーを追加しない`() = assertErrors(
+		"""
+			val Animal.x: int
+			    get -> 1
+			val Named.x: int
+			    get -> 1
+			val Animal.y: int
+			    get -> 1
+			class:
+			    L extends Unknown
+			    fun f():
+			        val a: string = this.x
+			        val b: string = this.y
+		""",
+		error(8, ErrorKind.UNKNOWN_CLASS, "Unknown"),
+		others = animals,
+	)
 }
+
+/** `string` の拡張プロパティ `x` を、`int` の値として読み取る行。 */
+private const val USE = "\nsay §{\"a\".x}\nval used: int = \"a\".x + 1"
+
+/** 書けない場所でも、宣言の行の構文の間違いとして報告するもの。 */
+private val SYNTAX_ERRORS = setOf(ErrorKind.UNSUPPORTED_SYNTAX, ErrorKind.UNEXPECTED_END, ErrorKind.UNEXPECTED_TOKEN)

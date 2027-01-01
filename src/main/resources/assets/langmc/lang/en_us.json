@@ -64,6 +64,7 @@
   "langmc.error.missing_property_type": "The extension property `%s` has no type. Write it as `val ExtendedType.name: Type`",
   "langmc.error.missing_accessor": "The extension property `%s` has no `%s` with a body. A `val` needs `get`, and a `var` needs both `get` and `set`",
   "langmc.error.duplicate_extension_property": "The extension property `%s` is already declared in this file. Choose another name",
+  "langmc.error.ambiguous_extension_property": "More than one extension property `%s` applies to this value: `%s`. Cast the value to the exact type, or remove the `import` you do not use",
   "langmc.error.invalid_infix": "`infix` cannot be used on `%s`. Only a method that is not `static`, or an extension function, can be `infix`, and it needs exactly one parameter and one return value",
   "langmc.error.missing_function_modifier": "`%2$s` cannot be used in this form, because it is not defined with `%1$s`. Define it with `fun %1$s`, or call it like `a.%2$s(...)`",
   "langmc.error.unknown_operator_function": "A function named `%s` cannot be an `operator`. Remove `operator`, or use the name for an operator, like `plus` for `a + b`. `!`, `&&`, `||`, `===`, `!==`, `?.`, `?:`, `??`, `is`, and `a ? b : c` cannot be defined",

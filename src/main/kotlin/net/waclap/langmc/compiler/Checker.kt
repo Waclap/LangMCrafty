@@ -28,10 +28,10 @@ internal class Checker(
 	/** `this` の値を入れた変数。インスタンスの中のコードでなければ null。 */
 	private var self: LocalVariable? = null
 
-	/** 拡張関数の中で、`this` の値を入れた変数。ほかの場所では null。名前だけで書いたメンバーは、この値のものとして探さない。 */
+	/** 拡張関数と、拡張プロパティの `get` と `set` の中で、`this` の値を入れた変数。ほかの場所では null。名前だけで書いたメンバーは、この値のものとして探さない。 */
 	private var extensionThis: LocalVariable? = null
 
-	/** 調べている `get` か `set` のフィールド。ほかの場所では null。 */
+	/** 調べている `get` か `set` のフィールド。拡張プロパティは値を保存しないので、その中と、ほかの場所では null。 */
 	private var accessorField: FieldSymbol? = null
 
 	/** 初期値を調べている、型を省略したフィールド。ほかの場所では null。初期値から型を決めるので、その中で呼び出せる値とはみなさない。 */
@@ -96,7 +96,7 @@ internal class Checker(
 		topLevelConstants = constants
 		val functions = listOf(main) + createShortMains(function) + checkDefaults(script.parameters, function, isInClass = false) +
 			declarations.functions.flatMap { (declaration, function) -> checkFunction(declaration, function) } +
-			declarations.fields.flatMap(::checkAccessors) + declarations.generated.mapNotNull(::createGenerated)
+			(declarations.fields + declarations.extensionProperties).flatMap(::checkAccessors) + declarations.generated.mapNotNull(::createGenerated)
 		// `field` を使うかどうかで、値を保存するフィールドが決まる。
 		val (staticFields, storedFields) = declarations.fields.filter { it.symbol.isStored }.partition { it.symbol.isStatic }
 		scope.file.staticFields = staticFields.map { it.symbol }
@@ -338,14 +338,17 @@ internal class Checker(
 	/** [field] の `get` と `set` を調べる。 */
 	private fun checkAccessors(field: DeclaredField): List<CheckedFunction> {
 		val symbol = field.symbol
+		val isInClass = field.declaration !in scope.script.script.extensionProperties
 		return listOfNotNull(
 			field.getter?.let { it to symbol.getter },
 			field.setter?.let { it to symbol.setter },
 		).mapNotNull { (declaration, function) ->
 			if (function == null) return@mapNotNull null
-			enter(function.kind, isInClass = true)
-			constants -= STORED_VALUE_NAME
-			accessorField = symbol
+			enter(function.kind, isInClass, symbol.receiver)
+			if (symbol.receiver == null) {
+				constants -= STORED_VALUE_NAME
+				accessorField = symbol
+			}
 			val parameters = declaration.parameters.map { Parameter(declaration.line, it, type = null, default = null) }
 			checkBody(declaration.line, function, parameters, declaration.body.orEmpty(), declaration.hasSyntaxError)
 		}
@@ -1132,11 +1135,33 @@ internal class Checker(
 	private fun readConstant(line: Int, constant: ConstantSymbol): CheckedExpression =
 		constant.value?.let { CheckedExpression.Constant(line, it.type, it.value) } ?: CheckedExpression.Invalid(line)
 
-	/** 値 [receiver] の型の、[line] の行に書かれたフィールド [name]。使えなければ、報告済みの場合を除いて報告し、[Target.Invalid] を返す。 */
-	private fun findFieldOf(line: Int, receiver: CheckedExpression, name: String): Target {
-		val symbol = findMemberOwner(line, receiver) ?: return Target.Invalid
-		val field = symbol.findField(name)
-		if (field?.isStatic == false && !isUncertain(symbol, field.owner, field.access)) return Target.Field(receiver, field, isStoredValue = false)
+	/** 値 [receiver] の、[line] の行に書かれたフィールドか拡張プロパティ [name]。使えなければ、報告済みの場合を除いて報告し、[Target.Invalid] を返す。 */
+	private fun findFieldOf(line: Int, receiver: Operand, name: String): Target {
+		val type = receiver.type
+		val owner = (type as? Type.Reference)?.symbol
+		val field = owner?.findField(name)
+		val isReadable = field?.isStatic == false && canAccess(field.owner, field.access)
+		// 分からない親クラスに、優先するフィールドがあるかもしれない。
+		val mayHideProperty = isReadable || owner != null && hasUnknownMembers(owner)
+		if (type != Type.UNKNOWN && !type.isNullable && !mayHideProperty) {
+			when (val selection = selectExtensionProperty(name, type)) {
+				is PropertySelection.Selected -> {
+					val property = selection.property
+					val target = property.receiver ?: error("$name is not an extension property")
+					return Target.Field(convertValue(line, readOperand(receiver, target), target), property, isStoredValue = false)
+				}
+				is PropertySelection.Ambiguous -> {
+					val candidates = selection.properties.joinToString { "${it.receiver?.sourceName}.$name" }
+					report(line, ErrorKind.AMBIGUOUS_EXTENSION_PROPERTY, name, candidates)
+					return Target.Invalid
+				}
+				is PropertySelection.None -> if (selection.isUncertain) return Target.Invalid
+			}
+		}
+
+		val value = readOperand(receiver, required = null)
+		val symbol = findMemberOwner(line, value) ?: return Target.Invalid
+		if (field?.isStatic == false && !isUncertain(symbol, field.owner, field.access)) return Target.Field(value, field, isStoredValue = false)
 		val member = field ?: symbol.findMembers(name).firstOrNull()
 		if (member != null && isUncertain(symbol, member.owner, member.access)) return Target.Invalid
 		if (member == null) {
@@ -1145,6 +1170,20 @@ internal class Checker(
 			reportStaticThroughInstance(line, member.owner, name)
 		}
 		return Target.Invalid
+	}
+
+	/** [type] の値から使える拡張プロパティ [name] を選んだ結果。報告はしない。 */
+	private fun selectExtensionProperty(name: String, type: Type): PropertySelection {
+		val sources = listOf(declarations.topLevelExtensionProperties, scope.file.extensionProperties).filter { name in it }.map { it[name] }
+		// 読み取れなかった宣言の方を使うつもりだったかもしれない。
+		if (null in sources) return PropertySelection.None(isUncertain = true)
+		val properties = sources.filterNotNull().flatten()
+		val candidates = properties.mapNotNull { it.getter }.map { Candidate(it, listOfNotNull(it.receiver)) }
+		return when (val result = selectFunction(candidates, listOf(type))) {
+			is SelectionResult.Selected -> PropertySelection.Selected(properties.first { it.getter == result.function })
+			is SelectionResult.Ambiguous -> PropertySelection.Ambiguous(properties.filter { it.getter in result.functions })
+			SelectionResult.None -> PropertySelection.None(isUncertain = false)
+		}
 	}
 
 	/** `instance.名前` の [expression] が表す定義フィールド。使えなければ、報告済みの場合を除いて報告し、[Target.Invalid] を返す。 */
@@ -1218,6 +1257,12 @@ internal class Checker(
 		}
 	}
 
+	/** [line] の行に書かれた、値 [receiver] のフィールドか拡張プロパティ [name] の値。 */
+	private fun readFieldOf(line: Int, receiver: Operand, name: String): CheckedExpression {
+		val target = findFieldOf(line, receiver, name)
+		return if (target is Target.Field) readField(line, target) else invalidMember(line, readOperand(receiver, required = null))
+	}
+
 	private fun isSelf(expression: CheckedExpression?): Boolean =
 		expression is CheckedExpression.Variable && expression.variable == self
 
@@ -1272,7 +1317,7 @@ internal class Checker(
 			val className = findClassName(target.receiver)
 			val member = when {
 				target.receiver is Expression.Instance -> findComponent(target)
-				className == null -> findFieldOf(line, checkOperand(target.receiver), target.name)
+				className == null -> findFieldOf(line, createOperand(target.receiver), target.name)
 				else -> findClassMember(target, className)
 			}
 			return if (member is Target.Constant) invalidConstantTarget(line, target.name) else member
@@ -1328,10 +1373,12 @@ internal class Checker(
 				readTarget(expression.line, findComponent(expression))
 			} else if (className != null) {
 				readTarget(expression.line, findClassMember(expression, className))
+			} else if (expression.receiver.isNumberLiteral && !expression.isSafe) {
+				// 数値リテラルは、選んだ拡張プロパティの型の値として読む。
+				readFieldOf(expression.line, createOperand(expression.receiver), expression.name)
 			} else {
 				checkReceiver(expression.line, expression.receiver, expression.isSafe) { receiver ->
-					val target = findFieldOf(expression.line, receiver, expression.name)
-					if (target is Target.Field) readField(expression.line, target) else invalidMember(expression.line, receiver)
+					readFieldOf(expression.line, createOperand(expression.receiver, receiver), expression.name)
 				}
 			}
 		}
@@ -2510,9 +2557,7 @@ internal class Checker(
 		val invoke = if (symbol == null || !canCall || isUncertain || foundExtensions.isUncertain) null else {
 			val fields = symbol.findMembers(name).filter { !hasFunction || !it.isClassMember && canAccess(it.owner, it.access) }
 			createInvoke(call, findCallableType(fields), isOptional = hasFunction) {
-				val value = readOperand(receiver, required = null)
-				val field = findFieldOf(call.line, value, name)
-				if (field is Target.Field) readField(call.line, field) else invalidMember(call.line, value)
+				readFieldOf(call.line, receiver, name)
 			}
 		}
 		// 標準の `format` は、同じ名前のメソッドの無い値で使う。
@@ -2829,7 +2874,7 @@ internal class Checker(
 private sealed interface Target {
 	class Variable(val variable: LocalVariable, val name: String) : Target
 
-	/** インスタンス [receiver] の [field]。`static` 変数では、[receiver] は null。[isStoredValue] なら、`get` と `set` の中の `field` や `instance.名前` のように、`get` と `set` を通さず、保存されている値を使う。 */
+	/** インスタンス [receiver] の [field] か、[receiver] を対象の値とする拡張プロパティ [field]。`static` 変数では、[receiver] は null。[isStoredValue] なら、`get` と `set` の中の `field` や `instance.名前` のように、`get` と `set` を通さず、保存されている値を使う。 */
 	data class Field(val receiver: CheckedExpression?, val field: FieldSymbol, val isStoredValue: Boolean) : Target
 
 	/** [receiver] の値の `a[i]`。読み取りでは `get`、代入では `set` を呼び出す。 */
@@ -2840,6 +2885,17 @@ private sealed interface Target {
 
 	/** 間違いを報告済みで、何に代入するつもりだったか分からない。 */
 	data object Invalid : Target
+}
+
+/** [Checker] が、対象の値の型から拡張プロパティを選んだ結果。 */
+private sealed interface PropertySelection {
+	class Selected(val property: FieldSymbol) : PropertySelection
+
+	/** 1 つに決まらない。[properties] は、残った候補。 */
+	class Ambiguous(val properties: List<FieldSymbol>) : PropertySelection
+
+	/** 当てはまるものが無い。[isUncertain] は、間違いのある宣言のために、ほかにも同じ名前の拡張プロパティがあるかもしれなければ true。 */
+	class None(val isUncertain: Boolean) : PropertySelection
 }
 
 /**
