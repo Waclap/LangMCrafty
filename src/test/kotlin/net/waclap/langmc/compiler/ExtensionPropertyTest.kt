@@ -636,10 +636,306 @@ class ExtensionPropertyTest : ClassTestKit() {
 		error(8, ErrorKind.UNKNOWN_CLASS, "Unknown"),
 		others = animals,
 	)
+
+	@Test
+	fun `拡張プロパティに代入すると、set を呼び出す`() {
+		fun source(body: String) = """
+			var Test.x: int
+			    get:
+			        say get
+			        return this.value
+			    set (value):
+			        say set §{this.value} §value
+			        § this.value = value
+			class:
+			    var value = 5
+			    var private Test.y: double
+			        get -> this.value
+			        set private (value):
+			            say y §value
+			    fun f():
+			        § this.x = 8
+			        § this.y = 9
+			fun create() -> Test:
+			    say create
+			    return new Test()
+			val a = new Test()
+		""".trimIndent() + "\n$body"
+		val bodies = mapOf(
+			"§ a.x = 1" to listOf("say set 5 1"),
+			"val b = a.x = 1\nsay §b" to listOf("say set 5 1", "say 1"),
+			"§ a.x += 2" to listOf("say get", "say set 5 7"),
+			"val b = a.x += 2\nsay §b" to listOf("say get", "say set 5 7", "say 7"),
+			"§ a.x++" to listOf("say get", "say set 5 6"),
+			"§ --a.x" to listOf("say get", "say set 5 4"),
+			"val b = a.x++\nsay §b §{a.value}" to listOf("say get", "say set 5 6", "say 5 6"),
+			"val b = --a.x\nsay §b §{a.value}" to listOf("say get", "say set 5 4", "say 4 4"),
+			"val b = a.y = 1\nsay §b" to listOf("say y 1.0", "say 1.0"),
+			"§ a.f()" to listOf("say set 5 8", "say y 9.0"),
+		)
+		for ((body, commands) in bodies) assertCommands(source(body), *commands.toTypedArray())
+		// 対象の値は、1 回だけ計算する。
+		for (use in listOf("§ create().x = 1", "val b = create().x = 1")) assertCommands(source(use), "say create", "say set 5 1")
+		for (use in listOf("§ create().x += 1", "val b = create().x += 1", "§ create().x++", "val b = create().x++", "val b = ++create().x")) {
+			assertCommands(source(use), "say create", "say get", "say set 5 6")
+		}
+	}
+
+	@Test
+	fun `定数の拡張プロパティに代入する`() {
+		val properties = """
+			var string.x: int
+			    get -> 5
+			    set (value):
+			        say §{this} §value
+			var double.x: int
+			    get -> this == 0.1d ? 1 : 2
+			    set (value):
+			        say §{this == 0.1d} §{this} §value
+			const TEXT = "b"
+		""".trimIndent()
+		val bodies = mapOf(
+			"§ \"a\".x = 1" to listOf("say a 1"),
+			"val b = \"a\".x = 1\nsay §b" to listOf("say a 1", "say 1"),
+			"§ \"a\".x += 1" to listOf("say a 6"),
+			"val b = \"a\".x += 1\nsay §b" to listOf("say a 6", "say 6"),
+			"§ \"a\".x++" to listOf("say a 6"),
+			"val b = \"a\".x++\nsay §b" to listOf("say a 6", "say 5"),
+			"val b = --\"a\".x\nsay §b" to listOf("say a 4", "say 4"),
+			"§ TEXT.x = 1" to listOf("say b 1"),
+			"§ 1.x += 1" to listOf("say false 1.0 3"),
+			"§ 0.1.x = 4" to listOf("say true 0.1 4"),
+			"val b = 0.1.x++\nsay §b" to listOf("say true 0.1 2", "say 1"),
+		)
+		for ((body, commands) in bodies) assertCommands("$properties\n$body", *commands.toTypedArray())
+	}
+
+	@Test
+	fun `代入する値の計算で対象の変数が変わっても、元の値の set を呼び出す`() = assertCommands(
+		"""
+			var string.x: int
+			    get -> 1
+			    set (value):
+			        say §{this} §value
+			fun f(text: string) -> int:
+			    return 2
+			var a = "a"
+			§ a.x = f((a = "b"))
+			§ a.x += f((a = "c"))
+			say §a
+		""",
+		"say a 2", "say b 3", "say c",
+	)
+
+	@Test
+	fun `拡張プロパティの値の演算子の関数を使う`() = assertCommands(
+		"""
+			val string.list: Test
+			    get -> new Test(1)
+			var string.item: Test
+			    get -> new Test(1)
+			    set (value):
+			        say §{this} §{value.size}
+			class:
+			    val size: int
+			    constructor(size: int):
+			        § this.size = size
+			    fun operator plusAssign(other: string):
+			        say add §other
+			    fun operator plus(other: int) -> Test:
+			        return new Test(size + other)
+			    fun operator inc() -> Test:
+			        return new Test(size + 1)
+			§ "a".list += "b"
+			§ "a".item += 4
+			val b = "a".item++
+			say §{b.size}
+		""",
+		"say add b", "say a 5", "say a 2", "say 1",
+	)
+
+	@Test
+	fun `書き込めない拡張プロパティへの代入を、エラーにする`() {
+		val property = "val string.x: int\n    get -> 1"
+		val uses = listOf(
+			"§ \"a\".x = 1", "§ \"a\".x += 1", "§ \"a\".x++", "val b = \"a\".x = 1", "val b = \"a\".x += 1", "val b = \"a\".x++", "val b = --\"a\".x",
+			"val a = \"a\"\n§ a.x = 1", "val a = \"a\"\nval b = a.x++",
+		)
+		for (use in uses) {
+			assertErrors("$property\n$use", error(2 + use.lines().size, ErrorKind.READ_ONLY_VARIABLE, "x"))
+			assertErrors("class:\n${property.prependIndent("    ")}\n$use", error(3 + use.lines().size, ErrorKind.READ_ONLY_VARIABLE, "x"))
+		}
+		assertErrors(
+			"""
+				var string.x: int
+				    get -> 1
+				    set (value):
+				        pass
+				§ "a".x = "b"
+				§ "a".x += true
+				var Animal.x: int
+				    get -> 1
+				    set (value):
+				        pass
+				val a: Animal? = null
+				§ a.x = 1
+				§ a.x++
+			""",
+			error(5, ErrorKind.TYPE_MISMATCH, "int", "string"),
+			error(6, ErrorKind.INVALID_OPERANDS, "+", "int", "bool"),
+			error(12, ErrorKind.NULLABLE_VALUE, "Animal?"),
+			error(13, ErrorKind.NULLABLE_VALUE, "Animal?"),
+			others = animals,
+		)
+	}
+
+	@Test
+	fun `コンストラクターの中でも、val の拡張プロパティには代入できない`() {
+		val property = "\n    val Test.x: int\n        get -> 1"
+		for (use in listOf("this.x = 1", "val b = this.x = 1")) {
+			val statement = if (use.startsWith("val")) use else "§ $use"
+			assertErrors(
+				"class:\n    val a: int\n    constructor():\n        $statement\n        § a = 1$property",
+				error(4, ErrorKind.READ_ONLY_VARIABLE, "x"),
+			)
+		}
+		assertErrors(
+			"class:\n    val a: int\n    constructor():\n        § a = 1\n        § this.x += 1\n        § this.x++$property",
+			error(5, ErrorKind.READ_ONLY_VARIABLE, "x"), error(6, ErrorKind.READ_ONLY_VARIABLE, "x"),
+		)
+		assertErrors(
+			"data(val a: int):\n    init:\n        § this.x = 1$property",
+			error(3, ErrorKind.READ_ONLY_VARIABLE, "x"),
+		)
+	}
+
+	@Test
+	fun `読み取れても書き込めないフィールドへの代入を、拡張プロパティへの代入とみなさない`() {
+		val box = "Box" to "class:\n    val a = 1\n    var b: int = 1\n        set private\n    val c: int\n        get -> 1"
+		val properties = listOf("a", "b", "c").joinToString("\n") { "var Box.$it: int\n    get -> 2\n    set (value):\n        say §value" }
+		assertErrors(
+			"$properties\nval box = new Box()\n§ box.a = 1\n§ box.b = 1\n§ box.c = 1\n§ box.a += 1\n§ box.b++",
+			error(14, ErrorKind.READ_ONLY_VARIABLE, "a"),
+			error(15, ErrorKind.INACCESSIBLE_MEMBER, "b", "private"),
+			error(16, ErrorKind.READ_ONLY_VARIABLE, "c"),
+			error(17, ErrorKind.READ_ONLY_VARIABLE, "a"),
+			error(18, ErrorKind.INACCESSIBLE_MEMBER, "b", "private"),
+			others = arrayOf(box),
+		)
+	}
+
+	@Test
+	fun `読み取りと代入で、同じ拡張プロパティを選ぶ`() {
+		val properties = """
+			var Animal.x: int
+			    get -> 1
+			    set (value):
+			        say animal §value
+			val Dog.x: int
+			    get -> 2
+			var Dog.y: int
+			    get -> 3
+			    set (value):
+			        say dog §value
+			val Animal.y: int
+			    get -> 4
+			val dog = new Dog()
+			val animal: Animal = dog
+		""".trimIndent()
+		assertCommands("$properties\n§ animal.x = 5\n§ animal.x += 5\n§ dog.y = 5\n§ dog.y += 5", "say animal 5", "say animal 6", "say dog 5", "say dog 8", others = animals)
+		assertErrors(
+			"$properties\n§ dog.x = 5\n§ dog.x += 5\n§ dog.x++\n§ animal.y = 5",
+			*(15..17).map { error(it, ErrorKind.READ_ONLY_VARIABLE, "x") }.toTypedArray(), error(18, ErrorKind.READ_ONLY_VARIABLE, "y"),
+			others = animals,
+		)
+	}
+
+	@Test
+	fun `1 つに決まらない拡張プロパティへの代入を、エラーにする`() {
+		val accessors = ": int\n    get -> 1\n    set (value):\n        pass"
+		val uses = listOf("§ dog.x = 1", "§ dog.x += 1", "§ dog.x++", "val b = dog.x = 1")
+		assertErrors(
+			"var Named.x$accessors\nvar Aged.x$accessors\nval dog = new Dog()\n${uses.joinToString("\n")}",
+			*uses.indices.map { error(10 + it, ErrorKind.AMBIGUOUS_EXTENSION_PROPERTY, "x", "Named.x, Aged.x") }.toTypedArray(),
+			others = animals,
+		)
+	}
+
+	@Test
+	fun `間違いのある拡張プロパティに代入しても、エラーを追加しない`() {
+		val get = "\n    get -> 1"
+		val set = "\n    set (value):\n        pass"
+		val declarations = mapOf(
+			"var string?.x: int$get$set" to listOf(error(1, ErrorKind.NULLABLE_RECEIVER, "string?")),
+			"var Unknown.x: int$get$set" to listOf(error(1, ErrorKind.UNKNOWN_CLASS, "Unknown")),
+			"var string.x: int = 1$get$set" to listOf(error(1, ErrorKind.STORED_EXTENSION_PROPERTY, "x")),
+			"var string.x = 1$get$set" to listOf(error(1, ErrorKind.STORED_EXTENSION_PROPERTY, "x")),
+			"var string.x$get$set" to listOf(error(1, ErrorKind.MISSING_PROPERTY_TYPE, "x")),
+			"var string.x: Unknown$get$set" to listOf(error(1, ErrorKind.UNKNOWN_CLASS, "Unknown")),
+			"var string.x: int" to listOf(error(1, ErrorKind.MISSING_ACCESSOR, "x", "get"), error(1, ErrorKind.MISSING_ACCESSOR, "x", "set")),
+			"var string.x: int$get" to listOf(error(1, ErrorKind.MISSING_ACCESSOR, "x", "set")),
+			"var string.x: int$set" to listOf(error(1, ErrorKind.MISSING_ACCESSOR, "x", "get")),
+			"var string.x: int$get\n    set" to listOf(error(3, ErrorKind.UNEXPECTED_END)),
+			"var string.x: int$get\n    set:\n        pass" to listOf(error(3, ErrorKind.UNEXPECTED_TOKEN, ":")),
+			"var string.x: int$get\n    set ():\n        pass" to listOf(error(3, ErrorKind.UNEXPECTED_TOKEN, ")")),
+			"var string.x: int$get\n    set (a, b):\n        pass" to listOf(error(3, ErrorKind.UNEXPECTED_TOKEN, ",")),
+			"var string.x: int$get\n    set -> 1" to listOf(error(3, ErrorKind.UNEXPECTED_TOKEN, "->")),
+			"var string.x: int$get$set$set" to listOf(error(5, ErrorKind.INVALID_ACCESSOR, "set")),
+			"var string.x: int$get$get$set" to listOf(error(3, ErrorKind.INVALID_ACCESSOR, "get")),
+			"var string.x: int$get\n    set static (value):\n        pass" to listOf(error(3, ErrorKind.MISPLACED_MODIFIER, "static", "set")),
+			"var static string.x: int$get$set" to listOf(error(1, ErrorKind.MISPLACED_MODIFIER, "static", "var")),
+			"var string[].x: int$get$set" to listOf(error(1, ErrorKind.UNSUPPORTED_SYNTAX, "[")),
+			"var string.x: int[]$get$set" to listOf(error(1, ErrorKind.UNSUPPORTED_SYNTAX, "[")),
+			"var string.x:$get$set" to listOf(error(1, ErrorKind.UNEXPECTED_END)),
+			"var string.x: int =$get$set" to listOf(error(1, ErrorKind.UNEXPECTED_END)),
+			"var string.x: int get -> 1$get$set" to listOf(error(1, ErrorKind.UNEXPECTED_TOKEN, "get")),
+		)
+		for ((declaration, expected) in declarations) {
+			assertErrors(declaration + ASSIGNMENTS, *expected.toTypedArray())
+			assertErrors("class:\n${declaration.prependIndent("    ")}$ASSIGNMENTS", *expected.map { it.copy(line = it.line + 1) }.toTypedArray())
+		}
+
+		val property = "var string.x: int$get$set"
+		for (block in listOf("fun f():", "if true:", "class:\n    fun f():", "interface:")) {
+			val indent = block.lines().last().takeWhile { it == ' ' } + "    "
+			assertErrors(
+				"$block\n${property.prependIndent(indent)}$ASSIGNMENTS",
+				error(block.lines().size + 1, ErrorKind.MISPLACED_EXTENSION_PROPERTY, "x"),
+			)
+		}
+		assertErrors("$property\nclass:\n${property.prependIndent("    ")}$ASSIGNMENTS", error(6, ErrorKind.DUPLICATE_EXTENSION_PROPERTY, "string.x"))
+	}
+
+	@Test
+	fun `間違いのある val の拡張プロパティへの代入では、val に代入していることだけを追加する`() {
+		val get = "\n    get -> 1"
+		val readOnly = mapOf(
+			"val string.x: int = 1$get" to error(1, ErrorKind.STORED_EXTENSION_PROPERTY, "x"),
+			"val string.x: int" to error(1, ErrorKind.MISSING_ACCESSOR, "x", "get"),
+			"val string.x: int$get\n    set (value):\n        pass" to error(3, ErrorKind.INVALID_ACCESSOR, "set"),
+		)
+		for ((declaration, expected) in readOnly) {
+			val first = declaration.lines().size + 1
+			val assignments = ASSIGNMENTS.trim().lines().indices.map { error(first + it, ErrorKind.READ_ONLY_VARIABLE, "x") }
+			assertErrors(declaration + ASSIGNMENTS, expected, *assignments.toTypedArray())
+		}
+		// 型が分からなければ、`+=` は、代入しない `plusAssign` の呼び出しかもしれない。
+		assertErrors(
+			"val string.x$get$ASSIGNMENTS",
+			error(1, ErrorKind.MISSING_PROPERTY_TYPE, "x"),
+			*listOf(3, 5, 6, 8, 9).map { error(it, ErrorKind.READ_ONLY_VARIABLE, "x") }.toTypedArray(),
+		)
+		// 登録できない宣言では、どの拡張プロパティのつもりか分からないので、何も追加しない。
+		assertErrors("val string?.x: int$get$ASSIGNMENTS", error(1, ErrorKind.NULLABLE_RECEIVER, "string?"))
+	}
 }
 
 /** `string` の拡張プロパティ `x` を、`int` の値として読み取る行。 */
 private const val USE = "\nsay §{\"a\".x}\nval used: int = \"a\".x + 1"
+
+/** `string` の拡張プロパティ `x` に、`int` の値を代入する行。 */
+private const val ASSIGNMENTS =
+	"\n§ \"a\".x = 1\n§ \"a\".x += 1\n§ \"a\".x++\nval b: int = \"a\".x = 1\nval c: int = \"a\".x += 1\nval d: int = \"a\".x++\nval e: int = --\"a\".x"
 
 /** 書けない場所でも、宣言の行の構文の間違いとして報告するもの。 */
 private val SYNTAX_ERRORS = setOf(ErrorKind.UNSUPPORTED_SYNTAX, ErrorKind.UNEXPECTED_END, ErrorKind.UNEXPECTED_TOKEN)

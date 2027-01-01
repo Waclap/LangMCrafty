@@ -1267,7 +1267,7 @@ internal class Checker(
 		expression is CheckedExpression.Variable && expression.variable == self
 
 	/**
-	 * [target] に [value] を入れる。[target] の `receiver` は、[value] の計算で変わらない変数にする。
+	 * [target] に [value] を入れる。[target] の `receiver` は、[value] の計算で変わらない変数か定数にする。
 	 *
 	 * [isValueUsed] が false なら、式の値が無いことがある。
 	 */
@@ -1275,8 +1275,12 @@ internal class Checker(
 		val (receiver, field, isStoredValue) = target
 		val setter = field.setter
 		return when {
-			receiver != null && receiver !is CheckedExpression.Variable -> error("The receiver of ${field.name} is not a variable")
-			setter == null || isStoredValue -> CheckedExpression.AssignField(line, receiver, field, value)
+			// 拡張プロパティには保存先が無い。`set` が無いことは、[checkAssignable] が報告している。
+			setter == null && field.receiver != null -> CheckedExpression.Invalid(line, listOfNotNull(receiver?.takeUnless(::isSelf), value))
+			setter == null || isStoredValue -> {
+				if (receiver != null && receiver !is CheckedExpression.Variable) error("The receiver of ${field.name} is not a variable")
+				CheckedExpression.AssignField(line, receiver, field, value)
+			}
 			!isValueUsed -> CheckedExpression.Call(line, setter, listOfNotNull(receiver, value))
 			else -> {
 				// 式の値は、`get` で読み直さず、代入した値にする。
@@ -1303,7 +1307,8 @@ internal class Checker(
 		if (target !is Target.Field) return target
 		val field = target.field
 		checkAccess(line, field.owner, field.name, field.setterAccess)
-		val isInConstructor = function?.kind == FunctionKind.CONSTRUCTOR && isSelf(target.receiver) && field.owner == scope.file
+		val isInConstructor =
+			function?.kind == FunctionKind.CONSTRUCTOR && isSelf(target.receiver) && field.owner == scope.file && field.receiver == null
 		// `init:` の中では、定義フィールドの値を何回でも変えられる。
 		val isInInit = function != null && function == declarations.init && isSelf(target.receiver) && field in scope.file.components
 		if (field.isReadOnly && !isInConstructor && !isInInit) report(line, ErrorKind.READ_ONLY_VARIABLE, field.name)
