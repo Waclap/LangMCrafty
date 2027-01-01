@@ -1144,28 +1144,42 @@ internal class Checker(
 		val type = receiver.type
 		val owner = (type as? Type.Reference)?.symbol
 		val field = owner?.findField(name)
-		// 分からない親クラスに、優先するフィールドがあるかもしれない。
-		val mayHideProperty = findReadableField(type, name) != null || owner != null && hasUnknownMembers(owner)
-		if (type != Type.UNKNOWN && !type.isNullable && !mayHideProperty) {
-			when (val selection = selectExtensionProperty(name, type)) {
+		val member = field ?: owner?.findMembers(name)?.firstOrNull()
+		if (type != Type.UNKNOWN && !type.isNullable && findReadableField(type, name) == null) {
+			val selection = selectExtensionProperty(name, type)
+			// 分からない親クラスに、優先するフィールドがあるかもしれない。
+			if (selection !is PropertySelection.None && owner != null && hasUnknownMembers(owner)) return Target.Invalid
+			when (selection) {
 				is PropertySelection.Selected -> {
 					val property = selection.property
+					scope.useFunctionOf(line, property.owner)
 					val target = property.receiver ?: error("$name is not an extension property")
 					return Target.Field(convertValue(line, readOperand(receiver, target), target), property, isStoredValue = false)
 				}
 				is PropertySelection.Ambiguous -> {
-					val candidates = selection.properties.joinToString { "${it.receiver?.sourceName}.$name" }
+					val candidates = selection.properties.joinToString { describe(it.owner, "${it.receiver?.sourceName}.$name") }
 					report(line, ErrorKind.AMBIGUOUS_EXTENSION_PROPERTY, name, candidates)
 					return Target.Invalid
 				}
-				is PropertySelection.None -> if (selection.isUncertain) return Target.Invalid
+				is PropertySelection.None -> {
+					val found = selection.found
+					// 使えないメンバーがあれば、同じ名前の宣言に間違いがあるときだけ、その拡張プロパティのつもりだったとみなす。
+					if (selection.hasUnknownDeclaration || member == null && found.isUncertain) {
+						useUncertainClasses(line, found.uncertainClasses)
+						return Target.Invalid
+					}
+					val hidden = found.properties.firstOrNull()
+					if (member == null && hidden != null) {
+						if (owner?.hasUnknownMembers != true) checkAccess(line, hidden.owner, name, hidden.access)
+						return Target.Invalid
+					}
+				}
 			}
 		}
 
 		val value = readOperand(receiver, required = null)
 		val symbol = findMemberOwner(line, value) ?: return Target.Invalid
 		if (field?.isStatic == false && !isUncertain(symbol, field.owner, field.access)) return Target.Field(value, field, isStoredValue = false)
-		val member = field ?: symbol.findMembers(name).firstOrNull()
 		if (member != null && isUncertain(symbol, member.owner, member.access)) return Target.Invalid
 		if (member == null) {
 			reportUnknownMember(line, symbol, name)
@@ -1181,15 +1195,23 @@ internal class Checker(
 
 	/** [type] の値から使える拡張プロパティ [name] を選んだ結果。報告はしない。 */
 	private fun selectExtensionProperty(name: String, type: Type): PropertySelection {
-		val sources = listOf(declarations.topLevelExtensionProperties, scope.file.extensionProperties).filter { name in it }.map { it[name] }
-		// 読み取れなかった宣言の方を使うつもりだったかもしれない。
-		if (null in sources) return PropertySelection.None(isUncertain = true)
-		val properties = sources.filterNotNull().flatten()
+		val topLevel = declarations.topLevelExtensionProperties
+		val visible = scope.findExtensionProperties(name)
+		val applicable = (topLevel[name].orEmpty() + visible.properties).filter { type isExtendedBy it.receiver }
+		fun isUnknown(properties: Map<String, List<FieldSymbol>?>) = name in properties && properties[name] == null
+		val isUnknownHere = isUnknown(topLevel) || isUnknown(scope.file.extensionProperties)
+		val none = PropertySelection.None(
+			FoundProperties(applicable, visible.isUncertain || isUnknownHere, visible.uncertainClasses),
+			hasUnknownDeclaration = isUnknownHere || visible.uncertainClasses.any { isUnknown(it.extensionProperties) },
+		)
+		// このファイルの、読み取れなかった宣言の方を使うつもりだったかもしれない。
+		if (isUnknownHere) return none
+		val properties = applicable.filter { canAccess(it.owner, it.access) }
 		val candidates = properties.mapNotNull { it.getter }.map { Candidate(it, listOfNotNull(it.receiver)) }
 		return when (val result = selectFunction(candidates, listOf(type))) {
 			is SelectionResult.Selected -> PropertySelection.Selected(properties.first { it.getter == result.function })
 			is SelectionResult.Ambiguous -> PropertySelection.Ambiguous(properties.filter { it.getter in result.functions })
-			SelectionResult.None -> PropertySelection.None(isUncertain = false)
+			SelectionResult.None -> none
 		}
 	}
 
@@ -1816,7 +1838,7 @@ internal class Checker(
 		val marked = functions.filter { if (modifier == Modifier.OPERATOR) it.isOperator else it.isInfix }
 		val isUncertain = symbol != null && hasUnknownMembers(symbol)
 		if (found.isUncertain || marked.isEmpty() && (isUncertain || extensions.isUncertain)) {
-			useUncertainClasses(line, extensions)
+			useUncertainClasses(line, extensions.uncertainClasses)
 			return invalidCall()
 		}
 		val usable = marked.filter { canAccess(it.owner, it.access) }
@@ -2320,7 +2342,7 @@ internal class Checker(
 		if (result == SelectionResult.None) result = selectFunction(findCandidates(extensions.functions), listOfNotNull(receiver?.type) + types)
 		if (result is SelectionResult.Selected) return create(result.function, operands)
 		if (result == SelectionResult.None) createFallback?.invoke(operands)?.let { return it }
-		useUncertainClasses(line, extensions)
+		useUncertainClasses(line, extensions.uncertainClasses)
 		// 間違いを直すと、選べるようになるかもしれない。
 		val isUnknown = isIncomplete || types.any { it == Type.UNKNOWN || (it as? Type.Reference)?.symbol?.hasUnknownInheritance == true }
 		if (!isUnknown) {
@@ -2334,14 +2356,16 @@ internal class Checker(
 		return CheckedExpression.Invalid(line, listOfNotNull(receiverValue).filterNot(::isSelf) + operands.map { readOperand(it, Type.UNKNOWN) })
 	}
 
-	/** 渡せるものが無かった [extensions] を定義しているかもしれないクラスを、[line] の行で使ったことにする。そのクラスの間違いのために決められないので、このファイルも実行できない。 */
-	private fun useUncertainClasses(line: Int, extensions: FoundFunctions) {
-		scope.uses += extensions.uncertainClasses.map { ClassUse(line, it) }
+	/** 使える拡張関数か拡張プロパティを定義しているかもしれない [classes] を、[line] の行で使ったことにする。そのクラスの間違いのために決められないので、このファイルも実行できない。 */
+	private fun useUncertainClasses(line: Int, classes: List<ClassSymbol>) {
+		scope.uses += classes.map { ClassUse(line, it) }
 	}
 
 	/** エラーに表示する、[functions] の一覧。 */
-	private fun describe(functions: List<Function>): String =
-		functions.joinToString { if (it.owner == scope.file) it.sourceSignature else "${it.owner.name}.${it.sourceSignature}" }
+	private fun describe(functions: List<Function>): String = functions.joinToString { describe(it.owner, it.sourceSignature) }
+
+	/** エラーに表示する、[owner] のメンバー [signature]。ほかのファイルのものには、クラス名を付ける。 */
+	private fun describe(owner: ClassSymbol, signature: String): String = if (owner == scope.file) signature else "${owner.name}.$signature"
 
 	/** 使えないメンバーの式。[parts] は、[receiver] の後に計算する式。 */
 	private fun invalidMember(line: Int, receiver: CheckedExpression, parts: List<CheckedExpression> = emptyList()) =
@@ -2445,10 +2469,15 @@ internal class Checker(
 		return when (val selection = selectExtensionProperty(name, type)) {
 			is PropertySelection.Selected -> findCallableType(listOf(selection.property))
 			is PropertySelection.Ambiguous -> Type.UNKNOWN
-			is PropertySelection.None -> when {
-				selection.isUncertain -> Type.UNKNOWN
-				isOptional -> null
-				else -> findCallableType((type as? Type.Reference)?.symbol?.findMembers(name).orEmpty())
+			is PropertySelection.None -> {
+				val members = (type as? Type.Reference)?.symbol?.findMembers(name).orEmpty()
+				when {
+					selection.found.isUncertain -> Type.UNKNOWN
+					isOptional -> null
+					// 使えない拡張プロパティしか無いことは、値を読むときに報告する。
+					members.isEmpty() && selection.found.properties.isNotEmpty() -> Type.UNKNOWN
+					else -> findCallableType(members)
+				}
 			}
 		}
 	}
@@ -2630,7 +2659,7 @@ internal class Checker(
 		val name = call.name
 		val type = receiver.type
 		val hasUnknownExtension = extensions.isUncertain && type != Type.UNKNOWN && !type.isNullable
-		if (hasUnknownExtension) useUncertainClasses(line, extensions)
+		if (hasUnknownExtension) useUncertainClasses(line, extensions.uncertainClasses)
 		if (found.isUncertain || hasUnknownExtension) return invalidMember(line, receiver, readArguments(call, operands))
 		val function = found.functions.firstOrNull()
 		val extension = extensions.functions.firstOrNull()
@@ -2667,12 +2696,12 @@ internal class Checker(
 	private fun findExtensions(name: String, type: Type): FoundFunctions {
 		val topLevel = declarations.topLevelExtensions
 		val found = scope.findExtensions(name)
-		val functions = (topLevel[name].orEmpty() + found.functions).filter { function ->
-			val receiver = function.receiver
-			receiver != null && (type.withoutNull == receiver || type.withoutNull widensTo receiver)
-		}
+		val functions = (topLevel[name].orEmpty() + found.functions).filter { type.withoutNull isExtendedBy it.receiver }
 		return FoundFunctions(functions, found.isUncertain || name in topLevel && topLevel[name] == null, found.uncertainClasses)
 	}
+
+	/** この型の値に、[receiver] を拡張する拡張関数と拡張プロパティが当てはまるか。 */
+	private infix fun Type.isExtendedBy(receiver: Type?): Boolean = receiver != null && (this == receiver || this widensTo receiver)
 
 	/** クラス [className] を通した、`main` か `static` の関数の呼び出しを調べる。 */
 	private fun checkClassCall(call: Expression.Call, className: String): CheckedExpression {
@@ -2936,8 +2965,8 @@ private sealed interface PropertySelection {
 	/** 1 つに決まらない。[properties] は、残った候補。 */
 	class Ambiguous(val properties: List<FieldSymbol>) : PropertySelection
 
-	/** 当てはまるものが無い。[isUncertain] は、間違いのある宣言のために、ほかにも同じ名前の拡張プロパティがあるかもしれなければ true。 */
-	class None(val isUncertain: Boolean) : PropertySelection
+	/** 使えるものが無い。[found] は、対象の値の型に当てはまるもので、アクセス修飾子のために使えないものも含む。[hasUnknownDeclaration] は、同じ名前の、間違いがあって内容の分からない宣言があるか。 */
+	class None(val found: FoundProperties, val hasUnknownDeclaration: Boolean) : PropertySelection
 }
 
 /**

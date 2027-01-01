@@ -179,6 +179,9 @@ internal class ClassSymbol(
  */
 internal class FoundFunctions(val functions: List<Function>, val isUncertain: Boolean, val uncertainClasses: List<ClassSymbol> = emptyList())
 
+/** 同じ名前の拡張プロパティ。[isUncertain] と [uncertainClasses] の意味は [FoundFunctions] と同じ。 */
+internal class FoundProperties(val properties: List<FieldSymbol>, val isUncertain: Boolean, val uncertainClasses: List<ClassSymbol>)
+
 /** クラスの中で、名前を共有するフィールドと定数。 */
 internal sealed interface MemberSymbol {
 	val owner: ClassSymbol

@@ -6,6 +6,7 @@ package net.waclap.langmc.compiler
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 import net.waclap.mcvm.interpreter.McvmRuntimeException
 
 class ExtensionPropertyTest : ClassTestKit() {
@@ -1656,6 +1657,331 @@ class ExtensionPropertyTest : ClassTestKit() {
 			"val string.x: int\n    get -> this.y(1)\nval string.y: int\n    get -> this.x(1)",
 			error(2, ErrorKind.UNSUPPORTED_SYNTAX, "."), error(4, ErrorKind.UNSUPPORTED_SYNTAX, "."),
 		)
+	}
+
+	@Test
+	fun `クラス名だけで使えるクラスの拡張プロパティを、4 種類の取り込みで使う`() {
+		val library = libraryWith(SourceFile("lmc.lang.Texts", "Texts.lmc", library("lmc.lang", "standard").withDollars()))
+		val kit = load(
+			"p.User" to """
+				package p
+				import a.Named
+				import b.*
+				say §{"x".named} §{"x".star} §{"x".same} §{"x".standard} §{"x".own}
+				§ "x".named = "1"
+				§ "x".star += "2"
+				class:
+				    val string.own: string
+				        get -> this.star
+			""",
+			"a.Named" to library("a", "named"),
+			"b.Star" to library("b", "star"),
+			"p.Same" to library("p", "same"),
+			kit = ScriptTestKit(library = library),
+		)
+		kit.vm.invokeStatic("p.User", "main()I")
+		assertEquals(listOf("say named x star x same x standard x star x", "say named x 1", "say star x star x2"), kit.commands)
+	}
+
+	@Test
+	fun `import していないクラスと、ほかのファイルのトップレベルの拡張プロパティは使えない`() {
+		val top = "val string.top: string\n    get -> this\nval Animal.top: string\n    get -> \"\""
+		assertFileErrors(
+			"User" to "import a.Named\nsay §{\"x\".other} §{\"x\".top}\nsay §{new Animal().top}\n§ \"x\".other = \"\"\n§ new Animal().top += 1\n§ \"x\".other(1)\n§ new Animal().top(1)",
+			"a.Named" to library("a", "named") + "\nval string.top: string\n    get -> this",
+			"a.Other" to library("a", "other"),
+			"Top" to top,
+			"Animal" to "class:\n    pass",
+			expected = listOf(2, 4, 6).map { fileError("User", it, ErrorKind.UNSUPPORTED_SYNTAX, ".") } +
+				listOf(3, 5, 7).map { fileError("User", it, ErrorKind.UNKNOWN_MEMBER, "Animal", "top") },
+		)
+	}
+
+	@Test
+	fun `クラス名の優先順位で隠れたクラスの拡張プロパティを、候補に含めない`() {
+		assertRuns(
+			"User" to "import a.Lib\nimport b.*\nsay §{\"x\".f}",
+			"Lib" to library("", "f", "same"), "a.Lib" to library("a", "f", "named"), "b.Lib" to library("b", "f", "star"),
+			expected = listOf("say named x"),
+		)
+		assertRuns(
+			"User" to "import b.*\nsay §{\"x\".f}",
+			"Lib" to library("", "f", "same"), "b.Lib" to library("b", "f", "star"),
+			expected = listOf("say same x"),
+		)
+	}
+
+	@Test
+	fun `アクセス修飾子で使えない拡張プロパティを、候補から除く`() {
+		val lib = "a.Lib" to """
+			package a
+			import Animal
+			import Dog
+			import Tag
+			import Box
+			class open:
+			    val private Dog.x: string
+			        get -> "private"
+			    val Animal.x: string
+			        get -> "public"
+			    var protected string.y: string
+			        get -> "protected"
+			        set (value):
+			            say y §value
+			    var private string.z: Tag
+			        get -> new Tag("z")
+			        set (value):
+			            pass
+			    val private string.n: int
+			        get -> 1
+			    val private Box.secret: int
+			        get -> 1
+			    val private Box.shared: int
+			        get -> 1
+			    val private Box.w: int
+			        get -> 1
+			    fun static text() -> string:
+			        return new Dog().x + "z".z.name
+		"""
+		val files = arrayOf(
+			lib,
+			"Animal" to "class open:\n    pass",
+			"Dog" to "class:\n    L extends Animal",
+			"Tag" to "class:\n    val name: string\n    constructor(name: string):\n        § this.name = name\n    fun operator invoke(n: int):\n        pass",
+			"Box" to "class:\n    val private secret = 1\n    var static shared = 1",
+			"a.Hidden" to "package a\nclass private:\n    val string.hidden: int\n        get -> 1",
+		)
+		assertRuns(
+			"User" to "import a.Lib\nsay §{new Dog().x} §{Lib.text()} §{new Child().child()}",
+			"Child" to "import a.Lib\nclass:\n    L extends Lib\n    fun child() -> string:\n        § \"x\".y = \"1\"\n        return \"x\".y",
+			*files,
+			expected = listOf("say y 1", "say public privatez protected"),
+		)
+		val uses = listOf(
+			"say §{\"x\".y}", "§ \"x\".y = \"\"", "§ \"x\".y += \"\"", "§ \"x\".y(1)",
+			"val a: int = \"x\".z", "§ \"x\".z = 1", "§ \"x\".z++", "§ \"x\".z(1)", "§ \"x\".z(\"a\")", "§ \"x\".n(1)", "§ new Box().w = 1",
+			"§ 1.z(1)", "say §{\"x\".hidden}", "say §{new Lib().z}",
+			"say §{new Box().secret}", "say §{new Box().shared}",
+		)
+		val inaccessible = listOf("y" to "protected", "y" to "protected", "y" to "protected", "y" to "protected") +
+			List(5) { "z" to "private" } + listOf("n" to "private", "w" to "private")
+		assertFileErrors(
+			"User" to "import a.*\n${uses.joinToString("\n")}",
+			*files,
+			expected = inaccessible.mapIndexed { index, (name, access) -> fileError("User", index + 2, ErrorKind.INACCESSIBLE_MEMBER, name, access) } + listOf(
+				fileError("User", 13, ErrorKind.UNSUPPORTED_SYNTAX, "."),
+				fileError("User", 14, ErrorKind.UNSUPPORTED_SYNTAX, "."),
+				fileError("User", 15, ErrorKind.UNKNOWN_MEMBER, "a.Lib", "z"),
+				fileError("User", 16, ErrorKind.INACCESSIBLE_MEMBER, "secret", "private"),
+				fileError("User", 17, ErrorKind.STATIC_THROUGH_INSTANCE, "shared", "Box.shared"),
+			),
+		)
+	}
+
+	@Test
+	fun `set のアクセス修飾子を、拡張プロパティを宣言したクラスを基準に調べる`() {
+		val lib = "Lib" to """
+			class open:
+			    var Box.a: int
+			        get -> 1
+			        set private (value):
+			            say a §value
+			    var Box.b: int
+			        get -> 2
+			        set protected (value):
+			            say b §value
+			    fun static write(box: Box):
+			        § box.a = 5
+			        § box.a += 5
+			        § box.b++
+		"""
+		val writes = listOf("§ box.a = 1", "§ box.a += 1", "§ box.a++", "§ box.b = 1", "§ box.b += 1", "§ --box.b")
+		fun method(lines: List<String>, name: String = "write") = "    fun static $name(box: Box):\n" + lines.joinToString("\n").prependIndent("        ")
+		assertRuns(
+			"User" to "val box = new Box()\nsay §{box.a} §{box.b}\n§ Lib.write(box)\n§ Child.writeChild(box)",
+			lib,
+			"Child" to "class:\n    L extends Lib\n${method(writes.drop(3), "writeChild")}",
+			"Box" to "class:\n    pass",
+			expected = listOf("say 1 2", "say a 5", "say a 6", "say b 3", "say b 1", "say b 3", "say b 1"),
+		)
+		// 対象の値のクラスと、その子クラスからも、書き込めない。
+		val privateErrors = List(3) { Triple(it, "a", "private") }
+		val allErrors = privateErrors + List(3) { Triple(it + 3, "b", "protected") }
+		fun errors(name: String, start: Int, expected: List<Triple<Int, String, String>>) =
+			expected.map { (index, property, access) -> fileError(name, start + index, ErrorKind.INACCESSIBLE_MEMBER, property, access) }
+		assertFileErrors(
+			"User" to "val box = new Box()\n${writes.joinToString("\n")}",
+			lib,
+			"Box" to "class open:\n${method(writes)}",
+			"BoxChild" to "class:\n    L extends Box\n${method(writes, "writeChild")}",
+			"Child" to "class:\n    L extends Lib\n${method(writes, "writeChild")}",
+			expected = errors("User", 2, allErrors) + errors("Box", 3, allErrors) + errors("BoxChild", 4, allErrors) + errors("Child", 4, privateErrors),
+		)
+	}
+
+	@Test
+	fun `読み取れないフィールドと同じ名前の拡張プロパティを使う`() {
+		val box = "Box" to """
+			class open:
+			    var private x = 1
+			    var protected y = 2
+			    val private tag = 3
+			    fun text() -> string:
+			        return "§{this.x} §{this.y} §{this.tag}"
+		"""
+		val property = { name: String -> "var Box.$name: int\n    get -> 10\n    set (value):\n        say $name §value" }
+		val properties = "${property("x")}\n${property("y")}\nval Box.tag: Tag\n    get -> new Tag(\"property\")"
+		val uses = "val box = new Box()\nsay §{box.x} §{box.y}\n§ box.x = 5\n§ box.y += 5\n§ box.x++\nsay §{box.tag(1)}\nsay §{box.text()}"
+		val expected = listOf("say 10 10", "say x 5", "say y 15", "say x 11", "say call property", "say property1", "say 1 2 3")
+		assertRuns("User" to "$uses\n$properties", box, tag, expected = expected)
+		assertRuns("User" to uses, "Lib" to "class:\n${properties.prependIndent("    ")}", box, tag, expected = expected)
+		// 子クラスからは、`protected` のフィールドを読み取れる。
+		assertRuns(
+			"User" to "§ new Child().f()",
+			"Child" to "class:\n    L extends Box\n    fun f():\n        say §{this.x} §{this.y}",
+			"Lib" to "class:\n${properties.prependIndent("    ")}", box, tag,
+			expected = listOf("say 10 2"),
+		)
+	}
+
+	@Test
+	fun `2 つのクラスの拡張プロパティの重なりを、使ったときだけ報告する`() {
+		val property = { type: String, name: String, value: String ->
+			"    var $type.$name: string\n        get -> \"$value\"\n        set (value):\n            pass"
+		}
+		val files = arrayOf(
+			"a.Lib" to "package a\nimport Animal\nclass:\n${property("string", "quoted", "a")}\n${property("Animal", "g", "animal")}",
+			"B" to "class:\n${property("string", "quoted", "b")}\n${property("Dog", "g", "dog")}",
+			"Animal" to "class open:\n    pass",
+			"Dog" to "class:\n    L extends Animal",
+		)
+		assertRuns("User" to "import a.*\nsay §{new Dog().g} §{new Animal().g}", *files, expected = listOf("say dog animal"))
+		val quoted = "B.string.quoted, a.Lib.string.quoted"
+		assertErrors(
+			"import a.*\nsay §{\"x\".quoted}\n§ \"x\".quoted = \"\"\n§ \"x\".quoted += \"\"\n§ \"x\".quoted(1)\n§ 1.quoted\nsay §{new Dog().g}\nclass:\n${property("Dog", "g", "own")}",
+			*(2..5).map { error(it, ErrorKind.AMBIGUOUS_EXTENSION_PROPERTY, "quoted", quoted) }.toTypedArray(),
+			error(6, ErrorKind.UNSUPPORTED_SYNTAX, "."),
+			error(7, ErrorKind.AMBIGUOUS_EXTENSION_PROPERTY, "g", "Dog.g, B.Dog.g"),
+			others = files,
+		)
+	}
+
+	@Test
+	fun `読み取れないファイルに拡張プロパティがあるかもしれないときは、エラーを追加せずに止める`() {
+		val unreadable = "a.Lib" to "package a\nclass:\n    1 2"
+		val duplicated =
+			"a.Lib" to "package a\nclass:\n    val string.x: int\n        get -> 1\n    val string.x: string\n        get -> \"\"\n    val Unknown.x: int\n        get -> 1"
+		val uses = listOf(
+			"val s: string = \"a\".x", "val i: int = \"a\".x", "§ \"a\".x = 1", "§ \"a\".x += 1", "§ \"a\".x++", "§ \"a\".x(1)", "§ 1.x(1)",
+			"§ new Foo().x(1)",
+		)
+		// 使えないフィールドがあっても、同じ名前の拡張プロパティの宣言に間違いがあれば、そのつもりだったかもしれない。
+		val fieldUses = listOf("say §{new Foo().x}", "§ new Foo().x = 1")
+		val others = arrayOf("Foo" to "class:\n    var private x = 1", "Bar" to "class:\n    pass")
+		for ((broken, brokenUses) in listOf(unreadable to uses, duplicated to uses + fieldUses)) {
+			val brokenErrors = compileErrors(broken)
+			for (use in brokenUses) {
+				val source = "import a.*\n$use\nval Bar.x: int\n    get -> 1"
+				assertFileErrors("User" to source, *others, broken, expected = brokenErrors)
+
+				val kit = ScriptTestKit()
+				val errors = kit.compile(kit.project("lmc/broken", broken), kit.project("lmc/user", "User" to source.withDollars(), *others))
+				assertEquals(
+					listOf(CompileError("lmc/user/User.lmc", 2, ErrorKind.PROJECT_STOPPED, listOf("a.Lib", "lmc/broken"))),
+					errors["lmc/user"], use,
+				)
+			}
+		}
+		assertFileErrors(
+			"User" to "import a.*\n${fieldUses.joinToString("\n")}", *others, unreadable,
+			expected = compileErrors(unreadable) + listOf(2, 3).map { fileError("User", it, ErrorKind.INACCESSIBLE_MEMBER, "x", "private") },
+		)
+		// `import` の間違いを直すと、使えるかもしれない。
+		assertErrors("import Missing\n${uses.joinToString("\n")}", error(1, ErrorKind.UNKNOWN_CLASS, "Missing"), others = others)
+	}
+
+	@Test
+	fun `読み取れないファイルがあっても、当てはまるフィールドと拡張プロパティを使うファイルは止めない`() {
+		val kit = ScriptTestKit()
+		val source = """
+			import a.*
+			say §{new Foo().x} §{"a".x}
+			§ "a".x = 2
+			var string.x: int
+			    get -> 1
+			    set (value):
+			        say set §value
+		"""
+		val errors = kit.compile(
+			kit.project("lmc/broken", "a.Lib" to "package a\nval x = ("),
+			kit.project("lmc/user", "User" to source.trimIndent(), "Foo" to "class:\n    val x = 5"),
+		)
+		assertTrue(errors.getValue("lmc/broken").isNotEmpty())
+		assertEquals(emptyList(), errors["lmc/user"])
+		kit.vm.confirm()
+		kit.vm.invokeStatic("User", "main()I")
+		assertEquals(listOf("say 5 1", "say set 2"), kit.commands)
+	}
+
+	@Test
+	fun `ほかのファイルの間違いのある拡張プロパティを使っても、エラーを追加しない`() {
+		val get = "\n    get -> 1"
+		val set = "\n    set (value):\n        pass"
+		val declarations = mapOf(
+			"var string?.x: int$get$set" to error(1, ErrorKind.NULLABLE_RECEIVER, "string?"),
+			"var Unknown.x: int$get$set" to error(1, ErrorKind.UNKNOWN_CLASS, "Unknown"),
+			"var string.x: int = 1$get$set" to error(1, ErrorKind.STORED_EXTENSION_PROPERTY, "x"),
+			"var string.x$get$set" to error(1, ErrorKind.MISSING_PROPERTY_TYPE, "x"),
+			"var string.x: Unknown$get$set" to error(1, ErrorKind.UNKNOWN_CLASS, "Unknown"),
+			"var string.x: int$get" to error(1, ErrorKind.MISSING_ACCESSOR, "x", "set"),
+			"var static string.x: int$get$set" to error(1, ErrorKind.MISPLACED_MODIFIER, "static", "var"),
+			"var string.x: int$get$get$set" to error(3, ErrorKind.INVALID_ACCESSOR, "get"),
+			"var string[].x: int$get$set" to error(1, ErrorKind.UNSUPPORTED_SYNTAX, "["),
+			"var string.x: int\n    get -> \"a\"$set" to error(2, ErrorKind.TYPE_MISMATCH, "int", "string"),
+			"var string.x: int\n    get -> field$set" to error(2, ErrorKind.UNKNOWN_VARIABLE, "field"),
+			"var string.x: int\n    get:\n        pass$set" to error(2, ErrorKind.MISSING_RETURN, "x"),
+			"var string.x: int$get\n    set (value):\n        § missing" to error(4, ErrorKind.UNKNOWN_VARIABLE, "missing"),
+		)
+		val calls = "\n§ \"a\".x(1)\n§ \"a\".x(1).unknown"
+		for ((declaration, expected) in declarations) {
+			assertFileErrors(
+				"User" to USE.trim() + ASSIGNMENTS + calls,
+				"Lib" to "class:\n${declaration.prependIndent("    ")}",
+				expected = listOf(expected.copy(path = "lmc/p/Lib.lmc", line = expected.line + 1)),
+			)
+		}
+		// 間違いが無ければ、呼び出せないことを報告する。
+		assertFileErrors(
+			"User" to "§ \"a\".x(1)", "Lib" to "class:\n    val string.x: int\n        get -> 1",
+			expected = listOf(fileError("User", 1, ErrorKind.UNSUPPORTED_SYNTAX, ".")),
+		)
+	}
+
+	@Test
+	fun `分からない親クラスのフィールドかもしれない名前で、static 変数の使い方と使えない拡張プロパティを報告しない`() {
+		val uses = "        val a: string = this.y\n        § this.y = 1\n        § this.y(1)\n        say §{this.z}\n        § this.z = 1\n        § this.z(1)"
+		assertErrors(
+			"val Test.y: int\n    get -> 1\nclass:\n    L extends Unknown\n    var static y = 1\n    fun f():\n$uses",
+			error(4, ErrorKind.UNKNOWN_CLASS, "Unknown"),
+			others = arrayOf("Lib" to "class:\n    val private Test.z: int\n        get -> 1"),
+		)
+		// 1 つに決まらないときも、報告しない。
+		assertErrors(
+			"val Named.y: int\n    get -> 1\nval Aged.y: int\n    get -> 1\nclass:\n    L extends Unknown\n    var static y = 1\n    fun f():\n        say §{this.y}",
+			error(6, ErrorKind.UNKNOWN_CLASS, "Unknown"),
+			others = animals,
+		)
+		// 当てはまる拡張プロパティが無ければ、今までどおり報告する。
+		assertErrors(
+			"class:\n    L extends Unknown\n    var static y = 1\n    fun f():\n        say §{this.y}",
+			error(2, ErrorKind.UNKNOWN_CLASS, "Unknown"), error(5, ErrorKind.STATIC_THROUGH_INSTANCE, "y", "Test.y"),
+		)
+	}
+
+	/** パッケージ [packageName] に置く、[label] と値を返す `string` の拡張プロパティ [name] を持つクラス。 */
+	private fun library(packageName: String, name: String, label: String = name): String {
+		val header = if (packageName.isEmpty()) "" else "package $packageName\n"
+		return "${header}class:\n    var string.$name: string\n        get -> \"$label \" + this\n        set (value):\n            say $label §{this} §value"
 	}
 }
 
