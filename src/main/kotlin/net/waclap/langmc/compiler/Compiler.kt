@@ -137,6 +137,12 @@ enum class ErrorKind {
 	NO_MATCHING_FUNCTION,
 	NULLABLE_RECEIVER,
 	INTERFACE_EXTENSION,
+	MISPLACED_EXTENSION_PROPERTY,
+	STORED_EXTENSION_PROPERTY,
+	MISSING_PROPERTY_TYPE,
+	MISSING_ACCESSOR,
+	DUPLICATE_EXTENSION_PROPERTY,
+	AMBIGUOUS_EXTENSION_PROPERTY,
 	INVALID_INFIX,
 	MISSING_FUNCTION_MODIFIER,
 	UNKNOWN_OPERATOR_FUNCTION,
@@ -319,7 +325,8 @@ class Compiler internal constructor(
 		inferFieldTypes(declarations, createChecker)
 		val implementationCheckers = declarations.mapValues { (scope, declared) -> ImplementationChecker(scope, declared) }
 		for (checker in implementationCheckers.values) checker.check()
-		val checkedFiles = scopes.map { check(it, declarations.getValue(it)) }
+		val checkedFiles = scopes.associateWith { Checker(it, declarations.getValue(it), host).check() }
+			.map { (scope, functions) -> createCheckedFile(scope, functions) }
 		for (scope in parentsFirst) scope.file.indexFields()
 		val files = checkSizes(checkedFiles).associateBy { it.symbol }
 		val filesByProject = files.values.groupBy { it.project }
@@ -392,12 +399,11 @@ class Compiler internal constructor(
 			get() = symbol.project
 	}
 
-	private fun check(scope: FileScope, declarations: Declarations): CheckedFile {
-		val source = scope.script.source
-		val functions = Checker(scope, declarations, host).check()
+	/** [scope] のファイルの結果。すべてのファイルの中身を調べた後に使う。 */
+	private fun createCheckedFile(scope: FileScope, functions: List<CheckedFunction>): CheckedFile {
 		// 1 つの行の複数の場所で同じ間違いが見つかったときは、1 件にまとめる。
-		val errors = (scope.script.errors + scope.errors).distinct().sortedBy { it.line }
-		return CheckedFile(scope.file, source, scope.uses, functions, errors)
+		val errors = (scope.script.errors + scope.findRemainingErrors()).distinct().sortedBy { it.line }
+		return CheckedFile(scope.file, scope.script.source, scope.uses, functions, errors)
 	}
 
 	/** 間違いの無いファイルに、大きすぎて実行できない関数のエラーを加える。 */

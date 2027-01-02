@@ -76,6 +76,13 @@ internal class FileScope(private val table: ClassTable, val script: ParsedScript
 	val errors = mutableListOf<CompileError>()
 	val uses = mutableListOf<ClassUse>()
 
+	/** [errors] のうち、拡張プロパティの宣言に間違いがあれば除くものの番号と、その拡張プロパティ。 */
+	private val heldErrors = mutableMapOf<Int, FieldSymbol>()
+
+	/** 除くことのない [errors] の数。 */
+	val fixedErrorCount: Int
+		get() = errors.size - heldErrors.size
+
 	/** このファイルのすべての定数を計算する。 */
 	val constantEvaluator = ConstantEvaluator()
 
@@ -178,25 +185,36 @@ internal class FileScope(private val table: ClassTable, val script: ParsedScript
 	 *
 	 * すべてのファイルの宣言を調べた後に使う。
 	 */
-	fun findExtensions(name: String): FoundFunctions = foundExtensions.getOrPut(name) { findVisible(name) { it.extensions } }
+	fun findExtensions(name: String): FoundFunctions = foundExtensions.getOrPut(name) { findVisible(name, { it.extensions }, ::FoundFunctions) }
+
+	/** [findExtensionProperties] で探した結果。 */
+	private val foundExtensionProperties = mutableMapOf<String, FoundProperties>()
+
+	/** [visibleClasses] の拡張プロパティ [name]。[findExtensions] と同じように、使えないものも含み、すべてのファイルの宣言を調べた後に使う。 */
+	fun findExtensionProperties(name: String): FoundProperties =
+		foundExtensionProperties.getOrPut(name) { findVisible(name, { it.extensionProperties }, ::FoundProperties) }
 
 	/** [visibleClasses] の、`:{...}` で呼び出す関数。[findExtensions] と同じように、使えないものも含み、すべてのファイルの宣言を調べた後に使う。 */
 	val literals: FoundFunctions by lazy {
-		val found = findVisible(LITERAL) { it.functions }
+		val found = findVisible(LITERAL, { it.functions }, ::FoundFunctions)
 		FoundFunctions(found.functions.filter { it.isOperator }, found.isUncertain, found.uncertainClasses)
 	}
 
-	/** [visibleClasses] の、[functionsOf] で選んだ関数のうち、名前が [name] のもの。 */
-	private fun findVisible(name: String, functionsOf: (ClassSymbol) -> Map<String, List<Function>?>): FoundFunctions {
-		val functions = visibleClasses.flatMap { functionsOf(it)[name].orEmpty() }
-		fun isUnknown(symbol: ClassSymbol) = functionsOf(symbol).let { name in it && it[name] == null }
+	/** [visibleClasses] の、[membersOf] で選んだ関数か拡張プロパティのうち、名前が [name] のもの。[create] には、[FoundFunctions] と同じ順の値を渡す。 */
+	private fun <T, R> findVisible(
+		name: String,
+		membersOf: (ClassSymbol) -> Map<String, List<T>?>,
+		create: (List<T>, Boolean, List<ClassSymbol>) -> R,
+	): R {
+		val members = visibleClasses.flatMap { membersOf(it)[name].orEmpty() }
+		fun isUnknown(symbol: ClassSymbol) = membersOf(symbol).let { name in it && it[name] == null }
 		// このファイルの読み取れない宣言は、名前が分かる。
 		val uncertain = visibleClasses.filter { it != file && (it.isUnreadable || isUnknown(it)) }
 		val isUncertain = uncertain.isNotEmpty() || isUnknown(file) || hasUnknownImport || null in namedImports.values
-		return FoundFunctions(functions, isUncertain, uncertain)
+		return create(members, isUncertain, uncertain)
 	}
 
-	/** [findExtensions] か [literals] で見つけた [symbol] の関数を、[line] の行で使ったことを記録する。 */
+	/** [findExtensions]、[findExtensionProperties]、[literals] のどれかで見つけた [symbol] の関数か拡張プロパティを、[line] の行で使ったことを記録する。 */
 	fun useFunctionOf(line: Int, symbol: ClassSymbol) {
 		uses += ClassUse(line, symbol)
 		if (symbol == file || symbol.shortName in namedImports) return
@@ -271,4 +289,14 @@ internal class FileScope(private val table: ClassTable, val script: ParsedScript
 	fun report(line: Int, kind: ErrorKind, vararg args: String) {
 		errors += CompileError(script.source.path, line, kind, args.toList())
 	}
+
+	/** [check] が報告した間違いを、拡張プロパティ [property] の宣言に間違いがあれば除くものにする。中身は後で調べることがあるので、[findRemainingErrors] で除く。 */
+	fun holdErrors(property: FieldSymbol, check: () -> Unit) {
+		val start = errors.size
+		check()
+		for (index in start..<errors.size) heldErrors[index] = property
+	}
+
+	/** [holdErrors] で除くものを除いた [errors]。すべてのファイルの中身を調べた後に使う。 */
+	fun findRemainingErrors(): List<CompileError> = errors.filterIndexed { index, _ -> heldErrors[index]?.hasInvalidDeclaration != true }
 }

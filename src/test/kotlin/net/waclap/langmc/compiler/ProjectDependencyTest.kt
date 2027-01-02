@@ -184,6 +184,113 @@ class ProjectDependencyTest {
 		assertEquals(listOf("B"), listOf("A", "B", "lmc.lang.L").filter { kit.vm.findClass(it) != null })
 	}
 
+	@Test
+	fun `ワールド側から共通側の拡張プロパティを使え、共通側からはワールド側のものを候補にしない`() {
+		val shared = arrayOf(
+			"p.Box" to "package p\nclass:\n    var x = 1",
+			"p.Shared" to "package p\nclass:\n    var Box.twice: int\n        get -> this.x * 2\n        set (value):\n            § this.x = value / 2",
+		)
+		// 共通側から見えると、`twice` が 1 つに決まらなくなる。
+		val world = "p.World" to
+			"package p\nclass:\n    var Box.twice: int\n        get -> 0\n        set (value):\n            pass\n    var Box.g: int\n        get -> this.x\n        set (value):\n            § this.x = value"
+		val use = "val box = new Box()\n§ box.twice = 10\nsay §{box.x} §{box.twice}\n§ box.twice += 4\nsay §{box.x}"
+
+		val errors = kit.compile(
+			kit.project("lmc/shared", "p.A" to "package p\n$use", *shared),
+			kit.project("world/w", "p.B" to "package p\nval box = new Box()\n§ box.g = 3\nsay §{box.g}", world),
+			kit.project("world/user", "User" to "import p.Box\nimport p.Shared\n$use"),
+		)
+		assertEquals(emptyList(), errors.values.flatten())
+		kit.vm.confirm()
+		for (name in listOf("p.A", "p.B", "User")) kit.vm.invokeStatic(name, "main()I")
+		assertEquals(listOf("say 5 10", "say 7", "say 3", "say 5 10", "say 7"), kit.commands)
+
+		fun sharedError(line: Int) = CompileError("lmc/shared/p/A.lmc", line, ErrorKind.UNKNOWN_MEMBER, listOf("p.Box", "g"))
+		val invalid = ScriptTestKit().compile(
+			kit.project("lmc/shared", "p.A" to "package p\nsay §{new Box().g}\n§ new Box().g = 1\n§ new Box().g(1)", *shared),
+			kit.project("world/w", world),
+		)
+		assertEquals(
+			mapOf(
+				"lmc/shared" to listOf(sharedError(2), sharedError(3), sharedError(4)),
+				// 拡張する型の `p.Box` が、共通側のクラスである。
+				"world/w" to listOf(stopped("world/w/p/World.lmc", 3, "p.Box", "lmc/shared")),
+			),
+			invalid,
+		)
+	}
+
+	@Test
+	fun `エラーのあるプロジェクトの拡張プロパティを使うプロジェクトを止め、使った行を示す`() {
+		val library = """
+			package a
+			class:
+			    var string.x: int
+			        get -> 1
+			        set (value):
+			            pass
+			    val string.tag: b.Tag
+			        get -> new b.Tag()
+		""".trimIndent()
+		val uses = listOf("say §{\"s\".x}", "§ \"s\".x = 1", "§ \"s\".x += 1", "§ \"s\".x++", "§ \"s\".tag(1)")
+		for (use in uses) {
+			val kit = ScriptTestKit()
+			val errors = kit.compile(
+				kit.project("lmc/broken", "a.Lib" to library, "a.Broken" to "package a\n§ missing"),
+				kit.project("lmc/tag", "b.Tag" to "package b\nclass:\n    fun operator invoke(a: int):\n        say tag §a"),
+				kit.project("lmc/user", "User" to "import a.*\nsay a\n$use\n$use"),
+				kit.project("world/next", "Next" to "§ User.main()"),
+				kit.project("lmc/good", "Good" to "import a.*\nsay good"),
+			)
+			assertEquals(
+				mapOf(
+					"lmc/broken" to listOf(CompileError("lmc/broken/a/Broken.lmc", 2, ErrorKind.UNKNOWN_VARIABLE, listOf("missing"))),
+					"lmc/tag" to emptyList(),
+					"lmc/user" to listOf(stopped("lmc/user/User.lmc", 3, "a.Lib", "lmc/broken")),
+					"world/next" to listOf(stopped("world/next/Next.lmc", 1, "User", "lmc/broken")),
+					"lmc/good" to emptyList(),
+				),
+				errors, use,
+			)
+			assertEquals(listOf("b.Tag", "Good"), listOf("a.Lib", "a.Broken", "b.Tag", "User", "Next", "Good").filter { kit.vm.findClass(it) != null }, use)
+		}
+	}
+
+	@Test
+	fun `間違いのある拡張プロパティを invoke の無い値として呼び出すプロジェクトも止める`() {
+		val declarations = mapOf(
+			"val string.x: int = 1\n        get -> 1" to CompileError("lmc/broken/a/Lib.lmc", 3, ErrorKind.STORED_EXTENSION_PROPERTY, listOf("x")),
+			"val string.x: int\n        get -> missing" to CompileError("lmc/broken/a/Lib.lmc", 4, ErrorKind.UNKNOWN_VARIABLE, listOf("missing")),
+		)
+		for ((declaration, expected) in declarations) {
+			val projects = listOf(
+				kit.project("lmc/broken", "a.Lib" to "package a\nclass:\n    $declaration"),
+				kit.project("lmc/user", "User" to "import a.*\nsay a\n§ \"s\".x(1)"),
+			)
+			for (ordered in listOf(projects, projects.reversed())) {
+				val kit = ScriptTestKit()
+				assertEquals(
+					mapOf("lmc/broken" to listOf(expected), "lmc/user" to listOf(stopped("lmc/user/User.lmc", 3, "a.Lib", "lmc/broken"))),
+					kit.compile(*ordered.toTypedArray()), declaration,
+				)
+				assertEquals(null, kit.vm.findClass("User"))
+			}
+		}
+	}
+
+	@Test
+	fun `拡張プロパティを使わないときは、拡張関数と同じように、名前を指定した import だけで止める`() {
+		for (member in listOf("fun string.x() -> int:\n        return 1", "val string.x: int\n        get -> 1")) {
+			val errors = ScriptTestKit().compile(
+				kit.project("lmc/broken", "a.Lib" to "package a\nclass:\n    $member", "a.Broken" to "package a\n§ missing"),
+				kit.project("lmc/named", "Named" to "import a.Lib\nsay a"),
+				kit.project("lmc/all", "All" to "import a.*\nsay a"),
+			)
+			assertEquals(listOf(stopped("lmc/named/Named.lmc", 1, "a.Lib", "lmc/broken")), errors["lmc/named"], member)
+			assertEquals(emptyList(), errors["lmc/all"], member)
+		}
+	}
+
 	private fun stopped(path: String, line: Int, className: String, cause: String) =
 		CompileError(path, line, ErrorKind.PROJECT_STOPPED, listOf(className, cause))
 

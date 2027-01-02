@@ -6,6 +6,8 @@ package net.waclap.langmc.compiler
 /**
  * 1 つのファイル。[statements] は、トップレベルのコード。[functions] は、トップレベルの `fun`。[classDeclaration] は、最初のクラスの定義で、無ければ null。
  *
+ * [extensionProperties] は、拡張プロパティの宣言。クラスの中のものは [ClassDeclaration.fields] に入る。書けない場所のものは、読み取れなかった宣言としてここに入る。
+ *
  * [packageDeclaration] は、書かれていなければ null。[imports] は、書かれた順に並ぶ。[parameters] は `args` の引数で、`args` が無いか、間違いがあれば空。
  */
 internal class Script(
@@ -14,6 +16,7 @@ internal class Script(
 	val parameters: List<Parameter>,
 	val statements: List<Statement>,
 	val functions: List<FunctionDeclaration>,
+	val extensionProperties: List<FieldDeclaration>,
 	val classDeclaration: ClassDeclaration?,
 )
 
@@ -62,6 +65,8 @@ internal class EnumEntry(val line: Int, val name: String, val arguments: List<Ar
  * フィールドか、クラスの中の定数の宣言。[type] と [value] は、省略されていれば null。
  *
  * [isValid] が false なら、間違いがあって読み取れなかった宣言で、[name] を使う場所でエラーを追加しないために残す。
+ *
+ * [receiver] は、拡張プロパティの、名前の前に書かれた型。拡張プロパティでなければ null。
  */
 internal class FieldDeclaration(
 	val line: Int,
@@ -72,6 +77,7 @@ internal class FieldDeclaration(
 	val value: Expression?,
 	val accessors: List<AccessorDeclaration>,
 	val isValid: Boolean = true,
+	val receiver: TypeReference? = null,
 ) {
 	/** 定義フィールドに値を渡す、コンストラクターの引数。 */
 	fun toParameter() = Parameter(line, name, type, value)
